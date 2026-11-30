@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Host-only systemd entry point. Explicit private approval, pinned backend, no retry."""
+import argparse
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import tempfile
+
+PROJECT = "foliosentry-prod"
+IMAGE = re.compile(r"sha256:[0-9a-f]{64}")
+CONTAINER = re.compile(r"[0-9a-f]{64}")
+RESULT = re.compile(
+    r"MD06_STATUS=(COMPLETE|STOPPED_ON_ERROR|NO_TARGETS|ALREADY_ATTEMPTED_OR_BUSY)"
+    r" ATTEMPTS=([0-9]+) INSERTED=([0-9]+) UNCHANGED=([0-9]+) EMPTY=([0-9]+)"
+)
+KEYS = {"enabled", "allow_new_token", "backend_image"}
+
+
+def private(info, kind, mode):
+    return kind(info.st_mode) and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == mode
+
+
+def read_config(directory):
+    if not private(directory.lstat(), stat.S_ISDIR, 0o700):
+        raise ValueError("UNSAFE_CONFIG_DIR")
+    fd = os.open(directory / "md06-schedule.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not private(info, stat.S_ISREG, 0o600) or info.st_nlink != 1 or info.st_size > 4096:
+            raise ValueError("UNSAFE_CONFIG")
+        data = json.load(stream)
+    if not isinstance(data, dict) or set(data) != KEYS:
+        raise ValueError("INVALID_CONFIG")
+    if type(data["enabled"]) is not bool or type(data["allow_new_token"]) is not bool:
+        raise ValueError("INVALID_FLAGS")
+    if not isinstance(data["backend_image"], str) or IMAGE.fullmatch(data["backend_image"]) is None:
+        raise ValueError("INVALID_IMAGE")
+    return data
+
+
+def docker(args):
+    return subprocess.run(["docker", *args], text=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, check=False)
+
+
+def checked(run, args):
+    result = run(args)
+    if result.returncode != 0:
+        raise ValueError("DOCKER_PREFLIGHT_FAILED")
+    return result.stdout.strip()
+
+
+def collect(market, config, run=docker):
+    if market not in ("KR", "US"):
+        raise ValueError("INVALID_MARKET")
+    if not config["enabled"]:
+        return "DISABLED", None, 2
+    if os.geteuid() == 0:
+        raise ValueError("ROOT_FORBIDDEN")
+    ids = checked(run, ["ps", "--no-trunc", "-q",
+        "--filter", f"label=com.docker.compose.project={PROJECT}",
+        "--filter", "label=com.docker.compose.service=backend"]).splitlines()
+    if len(ids) != 1 or CONTAINER.fullmatch(ids[0]) is None:
+        raise ValueError("BACKEND_NOT_UNIQUE")
+    cid = ids[0]
+    expected_user = f"{os.geteuid()}:{os.getegid()}"
+    check = checked(run, ["inspect", "--format",
+        '{{.Image}}|{{.State.Health.Status}}|{{.Config.User}}|'
+        '{{index .Config.Labels "com.docker.compose.project"}}|'
+        '{{index .Config.Labels "com.docker.compose.service"}}', cid])
+    if check != "|".join((config["backend_image"], "healthy", expected_user, PROJECT, "backend")):
+        raise ValueError("BACKEND_IDENTITY_MISMATCH")
+    result = run(["exec", "--user", expected_user,
+        "-e", "FOLIOSENTRY_MD06_AUTO_COLLECT_ENABLED=yes",
+        "-e", "FOLIOSENTRY_MD06_STORAGE_ENABLED=yes",
+        "-e", "FOLIOSENTRY_MD06_NEW_TOKEN_ISSUE_ALLOWED=" + ("yes" if config["allow_new_token"] else "no"),
+        cid, "python", "-m", "app.md06_daily_collector", "--market", market,
+        "--confirm-reference-collection"])
+    line = result.stdout.strip()
+    match = RESULT.fullmatch(line)
+    if match:
+        status = match.group(1)
+        counts = dict(zip(("attempts", "inserted", "unchanged", "empty"),
+                          (int(v) for v in match.groups()[1:])))
+        if result.returncode == (1 if status == "STOPPED_ON_ERROR" else 0):
+            return status, counts, result.returncode
+    if result.returncode == 0 and line == "MD06_STATUS=OUTSIDE_WINDOW":
+        return "OUTSIDE_WINDOW", None, 0
+    # Never echo unknown subprocess output (may include private values).
+    return "REVIEW_REQUIRED", None, 1
+
+
+def write_status(directory, market, status, counts):
+    # Latest invocation only; original durable per-date attempt markers remain
+    # authoritative for duplicate prevention, not proof of success.
+    payload = {"market": market, "recorded_at": datetime.now(timezone.utc).isoformat(),
+               "status": status, "counts": counts}
+    fd, tmp = tempfile.mkstemp(prefix=".md06-status-", dir=directory)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            json.dump(payload, stream, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, directory / f"md06-last-{market}.json")
+        dirfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(dirfd)
+        finally:
+            os.close(dirfd)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--market", choices=("KR", "US"), required=True)
+    parser.add_argument("--confirm-scheduled-collection", action="store_true")
+    args = parser.parse_args()
+    if not args.confirm_scheduled_collection:
+        print("MD06_SCHEDULE_DISABLED")
+        return 2
+    directory = Path.home() / ".config" / "folio-sentry"
+    try:
+        config = read_config(directory)
+        if not config["enabled"]:
+            print("MD06_SCHEDULE_DISABLED")
+            return 2
+    except Exception:
+        print("MD06_SCHEDULE_CONFIG_UNAVAILABLE_OR_UNSAFE")
+        return 2
+    try:
+        status, counts, code = collect(args.market, config)
+    except Exception:
+        status, counts, code = "PREFLIGHT_FAILED", None, 1
+    try:
+        write_status(directory, args.market, status, counts)
+    except Exception:
+        print("MD06_SCHEDULE_STATUS_WRITE_FAILED")
+        return 1
+    print("MD06_SCHEDULE_MARKET=" + args.market)
+    print("MD06_SCHEDULE_STATUS=" + status)
+    if counts is not None:
+        print(" ".join(k.upper() + "=" + str(v) for k, v in counts.items()))
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
