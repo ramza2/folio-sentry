@@ -1,0 +1,11 @@
+[Unit]
+Description=FolioSentry reference daily collection (%i)
+ConditionPathIsDirectory=%h/folio-sentry
+
+[Service]
+Type=oneshot
+UMask=0077
+WorkingDirectory=%h/folio-sentry
+ExecStart=/usr/bin/python3 %h/folio-sentry/scripts/run-reference-collection.py --market %i --confirm-scheduled-collection
+TimeoutStartSec=15min
+Restart=no
