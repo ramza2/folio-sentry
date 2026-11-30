@@ -495,3 +495,12 @@ Figma Make 시안 승인 이후에만 `AGENTS.md`와 `docs/API_CONTRACT.md`를 �
 - [ ] SIG01 integrated isolated image build and approval-gated rollout with scheduler image pin coordination; keep MD05/MD07 and existing backup/collection policies.
 - [ ] First automatic KR/US collection verification (2026-12-02 planned), actual indicator/chart browser acceptance. Insufficient or unverified inputs must not be represented as signals.
 - [ ] Separate signal policy/quality gates, news and alerts.
+
+## SIG01 production and SIG02A research strategy
+- [x] SIG01B PR #45 merge and postmerge CI all 8 jobs PASS.
+- [x] SIG01 candidate permission correction, non-root offline checks, rollback images preserved.
+- [x] SIG01 owner-approved production deploy and display activation, FOLIOSENTRY_SIG01_DEPLOY_ACTIVATE_PASS; main 165f8e8, quality02 unchanged, scheduler image pin updated and exact next scheduled runs preserved.
+- [ ] First automatic KR/US stored history evidence and populated chart/indicator browser acceptance, planned 2026-12-02.
+- [x] SIG02A pure deterministic reference trend assessment with explanatory scores, warmup/staleness and unconditional trade/alert block; synthetic tests written.
+- [ ] SIG02A CI/review/merge; optional reference diagnostic API/UI; backtest and separately decide quality and notification policy.
+- [ ] NEWS01 news integration, ALERT01 delivery and deduplication, end-to-end acceptance. No automated orders.
