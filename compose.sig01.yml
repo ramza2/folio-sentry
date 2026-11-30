@@ -1,0 +1,5 @@
+# Owner-approved reference indicator display only; no collection or signals.
+services:
+  backend:
+    environment:
+      FOLIOSENTRY_SIG01_REFERENCE_INDICATORS_ENABLED: "${FOLIOSENTRY_SIG01_REFERENCE_INDICATORS_ENABLED:-no}"
