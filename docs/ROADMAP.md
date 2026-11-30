@@ -472,8 +472,18 @@ Figma Make 시안 승인 이후에만 `AGENTS.md`와 `docs/API_CONTRACT.md`를 �
 - [x] MD07 main CI and candidate images verified; existing MD06 production and quality02 schema retained.
 - [x] Resume preflight: zero stored bars and attempts; expired KIS cache, issuance interval satisfied.
 - [x] Implement separate private opt-in, pinned backend systemd user scheduler with KR/US timezone-aware timers, no catch-up or retry, latest invocation outcome and offline tests.
-- [ ] CI/review/merge and MiniPC unit verification; install disabled before approval to enable.
-- [ ] Owner approval for ongoing collection of registered active instruments and independent automatic token renewal.
-- [ ] MD07 rollout/display activation; verify scheduler pin against deployed backend image and preserve MD05 shared state.
+- [x] PR #43 CI/review/merge and MiniPC unit verification; installed disabled before activation.
+- [x] Owner approval for ongoing collection of registered active instruments and independent automatic token renewal.
+- [x] MD07 rollout/display activation; scheduler pin matches deployed backend and MD05 shared state retained.
 - [ ] Actual first scheduled KR/US collection, DB counts and browser chart acceptance; check empty/failure states.
 - [ ] Richer run history/correction policy, technical indicators and signal eligibility policy.
+
+## MD07/MD06C operating activation and SIG01A — 2026-11-30
+- [x] PR #43 approved merge main@d4b8fb4; postmerge #46346331927 all 8 jobs PASS.
+- [x] MiniPC MD07 backend/frontend rollout, quality02 unchanged, history display active, anonymous history access denied, HTTPS/MD05 regression PASS.
+- [x] Scheduler units installed, local 7 tests PASS, KR/US timers enabled, automatic token renewal approved/enabled; exact backend image pin and backup timer preserved. FOLIOSENTRY_MD07_MD06C_DEPLOY_ACTIVATE_PASS.
+- [ ] 2026-12-01 first automatic KR/US collection and persisted actual OHLCV acceptance, inspect 2026-12-02; live KIS response/row coverage and populated chart not yet verified.
+- [x] SIG01A pure reference-only indicator engine and synthetic tests: SMA5/20/60, EMA12/26, RSI14, MACD12/26/9, Bollinger20/2, volume SMA20/ratio, cross events. No eligibility promotion, no DB writes or external requests.
+- [ ] SIG01A CI/review/merge approval; SIG01B integrate validated scoped stored history, reference indicator DTO/API and chart view with explicit display gate. Future backend rollout must preserve scheduler and update backend image pin.
+- [ ] SIG02 reference strategy policy, buy/sell signal and alert design after live collection acceptance; no automatic orders.
+- [ ] NEWS01 and ALERT01.
