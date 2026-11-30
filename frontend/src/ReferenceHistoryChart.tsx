@@ -1,6 +1,36 @@
 import { useEffect, useState } from "react";
 import { loadReferenceHistory, priceUnits, type RealTracked, type ReferenceHistory,
   type ReferenceHistoryDays } from "./realPortfolioApi";
+import { indicatorUnits, loadIndicatorCapability, loadReferenceAnalysis, type IndicatorField,
+  type IndicatorPoint, type ReferenceAnalysis } from "./referenceAnalysis";
+
+const PRICE_LINES: { key: IndicatorField; label: string; color: string }[] = [
+  { key: "sma5", label: "MA 5", color: "#ca8a04" },
+  { key: "sma20", label: "MA 20", color: "#a855f7" },
+  { key: "sma60", label: "MA 60", color: "#059669" },
+  { key: "ema12", label: "EMA 12", color: "#0891b2" },
+  { key: "ema26", label: "EMA 26", color: "#db2777" },
+  { key: "bollinger_upper20", label: "BB 상단", color: "#64748b" },
+  { key: "bollinger_lower20", label: "BB 하단", color: "#64748b" },
+];
+function displayIndicator(value: string | null) {
+  if (value === null) return "데이터 부족";
+  const [whole, fraction = ""] = value.split(".");
+  const tail = fraction.slice(0, 6).replace(/0+$/, "");
+  return whole + (tail ? "." + tail : "");
+}
+function segments(points: IndicatorPoint[], key: IndicatorField, x: (i: number) => number,
+  y: (value: string) => number): string[] {
+  const result: string[] = [];
+  let path = "";
+  points.forEach((p,i) => {
+    const v = p[key];
+    if (v === null) { if (path) result.push(path); path = ""; return; }
+    path += (path ? " L" : "M") + x(i) + "," + y(v);
+  });
+  if (path) result.push(path);
+  return result;
+}
 
 function format(value: string) {
   const [whole, fraction = ""] = value.split(".");
@@ -11,23 +41,39 @@ function receipt(value: string) {
   return new Date(value).toLocaleString("ko-KR", { timeZone: "Asia/Seoul", hour12: false }) + " KST";
 }
 
-function Candles({ history, selected, select }: {
+function Candles({ history, selected, select, points, lines, volumeAverage }: {
   history: ReferenceHistory; selected: number; select: (index: number) => void;
+  points: IndicatorPoint[]; lines: IndicatorField[]; volumeAverage: boolean;
 }) {
   const bars = history.bars;
-  const low = bars.reduce((a, b) => priceUnits(b.low) < a ? priceUnits(b.low) : a, priceUnits(bars[0].low));
-  const high = bars.reduce((a, b) => priceUnits(b.high) > a ? priceUnits(b.high) : a, priceUnits(bars[0].high));
-  const maxVolume = bars.reduce((a, b) => BigInt(b.volume) > a ? BigInt(b.volume) : a, 0n);
+  const candleLow = bars.reduce((a, b) => priceUnits(b.low) < a ? priceUnits(b.low) : a, priceUnits(bars[0].low));
+  const candleHigh = bars.reduce((a, b) => priceUnits(b.high) > a ? priceUnits(b.high) : a, priceUnits(bars[0].high));
+  let low = candleLow, high = candleHigh;
+  let maxVolume = bars.reduce((a, b) => BigInt(b.volume) > a ? BigInt(b.volume) : a, 0n) * 100000000n;
+  for (const p of points) {
+    for (const key of lines) {
+      const value = p[key];
+      if (value !== null) {
+        const v = indicatorUnits(value);
+        if (v < low) low = v;
+        if (v > high) high = v;
+      }
+    }
+    if (volumeAverage && p.volume_sma20 !== null) {
+      const v = indicatorUnits(p.volume_sma20);
+      if (v > maxVolume) maxVolume = v;
+    }
+  }
   const ratio = (value: bigint, span: bigint) => span === 0n ? 0.5 : Number(value * 1000000n / span) / 1000000;
-  const y = (price: string) => 195 - 175 * ratio(priceUnits(price) - low, high - low);
+  const y = (price: string) => 195 - 175 * ratio(indicatorUnits(price) - low, high - low);
   const dx = 700 / bars.length;
   const width = Math.min(22, Math.max(2, dx * 0.63));
   return (
     <svg viewBox="0 0 760 280" role="img"
       aria-label="저장된 참고 일봉 캔들 및 거래량 차트"
       style={{ display: "block", width: "100%", minWidth: 0, height: "auto" }}>
-      <text x="20" y="11" fill="currentColor" fontSize="11">최고 {format(bars.find(b => priceUnits(b.high) === high)!.high)} {history.currency}</text>
-      <text x="720" y="207" textAnchor="end" fill="currentColor" fontSize="11">최저 {format(bars.find(b => priceUnits(b.low) === low)!.low)}</text>
+      <text x="20" y="11" fill="currentColor" fontSize="11">캔들 최고 {format(bars.find(b => priceUnits(b.high) === candleHigh)!.high)} {history.currency}</text>
+      <text x="720" y="207" textAnchor="end" fill="currentColor" fontSize="11">캔들 최저 {format(bars.find(b => priceUnits(b.low) === candleLow)!.low)}</text>
       <text x="20" y="207" fill="currentColor" fontSize="10">거래량</text>
       {[20, 64, 108, 152, 195, 258].map(v =>
         <line key={v} x1="20" x2="720" y1={v} y2={v} stroke="currentColor" opacity={0.15}/>)}
@@ -36,7 +82,7 @@ function Candles({ history, selected, select }: {
         const color = priceUnits(bar.close) >= priceUnits(bar.open) ? "#d34b59" : "#3c83d6";
         const top = Math.min(y(bar.open), y(bar.close));
         const h = Math.max(1.4, Math.abs(y(bar.open) - y(bar.close)));
-        const volume = maxVolume === 0n ? 0 : 46 * ratio(BigInt(bar.volume), maxVolume);
+        const volume = maxVolume === 0n ? 0 : 46 * ratio(BigInt(bar.volume) * 100000000n, maxVolume);
         return <g key={bar.session_date} onClick={() => select(i)} style={{ cursor: "pointer" }}>
           <title>{bar.session_date + " 종가 " + format(bar.close) + " " + history.currency}</title>
           {i === selected && <rect x={x-dx/2} y="12" width={dx} height="248" rx="2"
@@ -47,11 +93,56 @@ function Candles({ history, selected, select }: {
           <rect x={x-dx/2} y="12" width={dx} height="248" fill="transparent"/>
         </g>;
       })}
+      <g pointerEvents="none">
+        {PRICE_LINES.filter(line => lines.includes(line.key)).flatMap(line =>
+          segments(points, line.key, i => 20 + dx*(i+0.5), y).map((d,i) =>
+            <path key={line.key+i} d={d} fill="none" stroke={line.color} strokeWidth="1.8"/>))}
+        {volumeAverage && segments(points, "volume_sma20", i => 20 + dx*(i+0.5),
+          v => 258 - 46 * ratio(indicatorUnits(v), maxVolume)).map((d,i) =>
+            <path key={i} d={d} fill="none" stroke="#ca8a04" strokeWidth="1.6"/>)}
+      </g>
       <text x="20" y="273" fill="currentColor" fontSize="11">{bars[0].session_date}</text>
       {bars.length > 1 && <text x="720" y="273" textAnchor="end" fill="currentColor" fontSize="11">{bars[bars.length-1].session_date}</text>}
     </svg>
   );
 }
+
+function Oscillator({ points, kind, selected }: {
+  points: IndicatorPoint[]; kind: "RSI" | "MACD"; selected: number;
+}) {
+  const keys: IndicatorField[] = kind === "RSI" ? ["rsi14"] : ["macd", "macd_signal9", "macd_histogram"];
+  const values = points.flatMap(p => keys.flatMap(k => p[k] === null ? [] : [Number(p[k])]));
+  if (!values.length) return <p className="real-muted">{kind} · 데이터 부족</p>;
+  const lo = kind === "RSI" ? 0 : Math.min(0, ...values);
+  const hi = kind === "RSI" ? 100 : Math.max(0, ...values);
+  const dx = 700 / points.length;
+  const x = (i: number) => 20 + dx*(i+0.5);
+  const y = (v: string) => hi === lo ? 65 : 110 - 90 * (Number(v)-lo)/(hi-lo);
+  const colors = kind === "RSI" ? ["#a855f7"] : ["#0891b2", "#ca8a04", "#64748b"];
+  return <svg viewBox="0 0 760 130" role="img" aria-label={kind + " 참고 지표 차트"}
+    style={{display:"block",width:"100%",height:"auto"}}>
+    <text x="20" y="12" fontSize="11" fill="currentColor">{kind === "RSI" ? "RSI 14 · 30 / 70" : "MACD · Signal · Histogram"}</text>
+    {(kind === "RSI" ? [30,70] : [0]).map(v => <line key={v} x1="20" x2="720"
+      y1={y(String(v))} y2={y(String(v))} stroke="currentColor" opacity=".3" strokeDasharray="4 3"/>)}
+    <line x1={x(selected)} x2={x(selected)} y1="20" y2="110" stroke="currentColor" opacity=".25"/>
+    {kind === "MACD" && points.map((p,i) => p.macd_histogram === null ? null :
+      <rect key={p.session_date} x={x(i)-Math.min(dx*.3,8)}
+        y={Math.min(y("0"), y(p.macd_histogram))}
+        width={Math.min(dx*.6,16)} height={Math.abs(y("0")-y(p.macd_histogram))}
+        fill={Number(p.macd_histogram)>=0 ? "#d34b59" : "#3c83d6"} opacity=".5"/>)}
+    {keys.filter(k=>k!=="macd_histogram").flatMap((key,i) =>
+      segments(points,key,x,y).map((d,j)=><path key={key+j} d={d} fill="none" stroke={colors[i]} strokeWidth="1.8"/>))}
+    <text x="744" y="24" textAnchor="end" fill="currentColor" fontSize="10">{Number(hi.toPrecision(5))}</text>
+    <text x="744" y="111" textAnchor="end" fill="currentColor" fontSize="10">{Number(lo.toPrecision(5))}</text>
+  </svg>;
+}
+
+const DETAIL_FIELDS: [IndicatorField, string][] = [
+  ["sma5","MA 5"], ["sma20","MA 20"], ["sma60","MA 60"], ["ema12","EMA 12"], ["ema26","EMA 26"],
+  ["rsi14","RSI 14"], ["macd","MACD"], ["macd_signal9","MACD Signal"], ["macd_histogram","MACD Histogram"],
+  ["bollinger_middle20","볼린저 중앙"], ["bollinger_upper20","볼린저 상단"], ["bollinger_lower20","볼린저 하단"],
+  ["volume_sma20","거래량 MA 20"], ["volume_ratio20","거래량 비율"],
+];
 
 export default function ReferenceHistoryChart({ item, close }: {
   item: RealTracked; close: () => void;
@@ -62,15 +153,38 @@ export default function ReferenceHistoryChart({ item, close }: {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [refresh, setRefresh] = useState(0);
+  const [capability, setCapability] = useState(false);
+  const [analysisMode, setAnalysisMode] = useState(false);
+  const [analysis, setAnalysis] = useState<ReferenceAnalysis | null>(null);
+  const [lines, setLines] = useState<IndicatorField[]>(["sma5","sma20"]);
+  const [volumeAverage, setVolumeAverage] = useState(false);
+  const [rsi, setRsi] = useState(true);
+  const [macd, setMacd] = useState(true);
+  useEffect(() => {
+    const controller = new AbortController();
+    setCapability(false);
+    setAnalysisMode(false);
+    void loadIndicatorCapability(controller.signal).then(value => {
+      if (!controller.signal.aborted) setCapability(value);
+    }).catch(() => { /* Older or disabled backend: keep existing history usable. */ });
+    return () => controller.abort();
+  }, [item.id]);
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true);
     setHistory(null);
+    setAnalysis(null);
     setError("");
-    void loadReferenceHistory(item.id, item.instrument.currency, days, controller.signal)
-      .then(data => {
+    const request = analysisMode && capability
+      ? loadReferenceAnalysis(item.id, item.instrument.currency, days, controller.signal)
+          .then(result => ({ data: result.history, result }))
+      : loadReferenceHistory(item.id, item.instrument.currency, days, controller.signal)
+          .then(data => ({ data, result: null }));
+    void request
+      .then(({data,result}) => {
         if (controller.signal.aborted) return;
         setHistory(data);
+        setAnalysis(result);
         setSelected(Math.max(0, data.bars.length-1));
       })
       .catch(reason => {
@@ -78,9 +192,11 @@ export default function ReferenceHistoryChart({ item, close }: {
       })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [item.id, item.instrument.currency, days, refresh]);
+  }, [item.id, item.instrument.currency, days, refresh, capability, analysisMode]);
   const data = history?.days === days && history.tracked_id === item.id ? history : null;
   const bar = data?.bars[selected];
+  const activeAnalysis = analysisMode && capability && analysis?.history === data ? analysis : null;
+  const point = activeAnalysis?.points[selected];
   return (
     <section className="card real-card" aria-label="저장된 참고 일봉 차트">
       <div className="real-section-title">
@@ -92,6 +208,7 @@ export default function ReferenceHistoryChart({ item, close }: {
         {([30,90] as const).map(d => <button type="button" key={d} aria-pressed={days === d}
           className={days === d ? "active" : ""} onClick={() => setDays(d)}>{d}일</button>)}
         <button type="button" disabled={loading} onClick={() => setRefresh(n => n+1)}>저장 이력 새로고침</button>
+        {capability && <button type="button" aria-pressed={analysisMode} onClick={() => setAnalysisMode(v=>!v)}>{analysisMode ? "기술적 지표 닫기" : "기술적 지표"}</button>}
       </div>
       {loading && <p role="status">저장된 일봉을 확인 중입니다.</p>}
       {!loading && error && <p className="real-error" role="alert">{error}</p>}
@@ -104,7 +221,25 @@ export default function ReferenceHistoryChart({ item, close }: {
         </div>
         {!data.bars.length ? <div className="real-empty">저장된 참고 일봉이 없습니다. 수집 여부 및 결과를 확인하세요. 이 화면에서는 KIS를 호출하지 않습니다.</div> :
           <>
-            <Candles history={data} selected={selected} select={setSelected}/>
+            {activeAnalysis && <div>
+              <p className="real-muted">참고 분석 전용 · 매매 신호 아님 · 저장 행 기준 · 90일 달력 범위 {activeAnalysis.input_rows}건으로 계산합니다. 거래일 연속성·확정 여부·기업행사는 검증되지 않았습니다. 표시값은 최대 소수 6자리까지 잘라 표시합니다.</p>
+              <div className="real-filter" role="group" aria-label="기술적 지표 선택">
+                {PRICE_LINES.map(line => <label key={line.key} style={{color:line.color}}>
+                  <input type="checkbox" checked={lines.includes(line.key)} onChange={e=>setLines(old=>e.target.checked ? [...old,line.key] : old.filter(k=>k!==line.key))}/>{line.label}
+                </label>)}
+                <label><input type="checkbox" checked={volumeAverage} onChange={e=>setVolumeAverage(e.target.checked)}/>거래량 MA 20</label>
+                <label><input type="checkbox" checked={rsi} onChange={e=>setRsi(e.target.checked)}/>RSI</label>
+                <label><input type="checkbox" checked={macd} onChange={e=>setMacd(e.target.checked)}/>MACD</label>
+              </div>
+            </div>}
+            <Candles history={data} selected={selected} select={setSelected}
+              points={activeAnalysis?.points ?? []} lines={activeAnalysis ? lines : []} volumeAverage={!!activeAnalysis && volumeAverage}/>
+            {activeAnalysis && rsi && <Oscillator points={activeAnalysis.points} kind="RSI" selected={selected}/>}
+            {activeAnalysis && macd && <Oscillator points={activeAnalysis.points} kind="MACD" selected={selected}/>}
+            {point && <div className="real-item-values" aria-label="선택 일봉 참고 기술적 지표">
+              {DETAIL_FIELDS.map(([key,label])=><span key={key}>{label} <b>{displayIndicator(point[key])}</b></span>)}
+              <span>MA 5/20 교차 <b>{point.sma5_20_cross === null ? "데이터 부족" : point.sma5_20_cross === "UP" ? "상향 교차(골든크로스)" : point.sma5_20_cross === "DOWN" ? "하향 교차(데드크로스)" : "교차 없음"}</b></span>
+            </div>}
             <label>거래일 선택 <select value={selected} onChange={e => setSelected(Number(e.target.value))}>
               {data.bars.map((b,i) => <option key={b.session_date} value={i}>{b.session_date}</option>)}
             </select></label>
