@@ -467,3 +467,13 @@ Figma Make 시안 승인 이후에만 `AGENTS.md`와 `docs/API_CONTRACT.md`를 �
 - [ ] PR CI/review/merge; deploy updated backend/frontend and approve display gate.
 - [ ] MD06C scheduler installation/activation and persisted outcome status; no automatic collection currently enabled.
 - [ ] Chart live browser acceptance (empty and populated states), technical indicator and signal policy separately.
+
+## MD06C scheduler wiring — 2026-11-30
+- [x] MD07 main CI and candidate images verified; existing MD06 production and quality02 schema retained.
+- [x] Resume preflight: zero stored bars and attempts; expired KIS cache, issuance interval satisfied.
+- [x] Implement separate private opt-in, pinned backend systemd user scheduler with KR/US timezone-aware timers, no catch-up or retry, latest invocation outcome and offline tests.
+- [ ] CI/review/merge and MiniPC unit verification; install disabled before approval to enable.
+- [ ] Owner approval for ongoing collection of registered active instruments and independent automatic token renewal.
+- [ ] MD07 rollout/display activation; verify scheduler pin against deployed backend image and preserve MD05 shared state.
+- [ ] Actual first scheduled KR/US collection, DB counts and browser chart acceptance; check empty/failure states.
+- [ ] Richer run history/correction policy, technical indicators and signal eligibility policy.
