@@ -487,3 +487,11 @@ Figma Make 시안 승인 이후에만 `AGENTS.md`와 `docs/API_CONTRACT.md`를 �
 - [ ] SIG01A CI/review/merge approval; SIG01B integrate validated scoped stored history, reference indicator DTO/API and chart view with explicit display gate. Future backend rollout must preserve scheduler and update backend image pin.
 - [ ] SIG02 reference strategy policy, buy/sell signal and alert design after live collection acceptance; no automatic orders.
 - [ ] NEWS01 and ALERT01.
+
+## SIG01B reference chart integration
+- [x] SIG01A merged and postmerge CI #46359291310 passed.
+- [x] Implement independent default-off owner-only GET capability and combined history/indicator snapshot, stable 90-day calculation window for 30/90 display, frontend validation and optional overlays/panels/selected details.
+- [ ] SIG01B CI, review and merge.
+- [ ] SIG01 integrated isolated image build and approval-gated rollout with scheduler image pin coordination; keep MD05/MD07 and existing backup/collection policies.
+- [ ] First automatic KR/US collection verification (2026-12-02 planned), actual indicator/chart browser acceptance. Insufficient or unverified inputs must not be represented as signals.
+- [ ] Separate signal policy/quality gates, news and alerts.
