@@ -1,5 +1,7 @@
 """Owner-only stored reference history. No KIS I/O, writes, or finality claims."""
+from dataclasses import asdict
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 import os
 from typing import Literal
 from uuid import UUID
@@ -15,6 +17,8 @@ from app.market_data import InstrumentIdentity, MarketDataContractError
 from app.portfolio_api import error
 from app.portfolio_models import Instrument, TrackedInstrument
 from app.price_models import PriceBar
+from app.price_quality import UnverifiedPriceBar
+from app.reference_indicators import calculate_reference_indicators, POLICY_VERSION, IndicatorError
 
 router = APIRouter(prefix="/api/v1")
 
@@ -123,3 +127,61 @@ def reference_history(tracked_id: UUID, days: int = 90):
         return error(422, "MD07_UNSUPPORTED_INSTRUMENT", "지원하지 않는 종목입니다.")
     except (SQLAlchemyError, ValueError):
         return error(503, "MD07_HISTORY_UNAVAILABLE", "저장된 참고 일봉을 확인할 수 없습니다.")
+
+
+def indicators_enabled():
+    return enabled() and os.getenv("FOLIOSENTRY_SIG01_REFERENCE_INDICATORS_ENABLED") == "yes"
+
+
+@router.get("/market-data/indicator-capabilities")
+def indicator_capabilities():
+    return {"reference_indicators_enabled": indicators_enabled()}
+
+
+@router.get("/tracked/{tracked_id}/reference-indicators")
+def reference_indicators(tracked_id: UUID, days: int = 90):
+    """Single stored snapshot for candles and reference indicators.
+
+    Compute on the same 90-calendar-day input for either display range.
+    Never expose a signal-eligible result. No provider or storage writes.
+    """
+    if days not in (30, 90):
+        return error(422, "SIG01_RANGE_INVALID", "30일 또는 90일을 선택하세요.")
+    if not indicators_enabled():
+        return error(503, "SIG01_DISABLED", "참고 기술적 지표가 아직 활성화되지 않았습니다.")
+    history = reference_history(tracked_id, 90)
+    if not isinstance(history, dict):
+        return history
+    try:
+        rows = tuple(UnverifiedPriceBar(
+            session_date=b["session_date"], price_basis="RAW",
+            open=Decimal(b["open"]), high=Decimal(b["high"]),
+            low=Decimal(b["low"]), close=Decimal(b["close"]),
+            volume=int(b["volume"]), fetched_at=b["fetched_at"],
+        ) for b in history["bars"])
+        series = calculate_reference_indicators(rows, latest_allowed_date=history["end_date"])
+        start = history["end_date"] - timedelta(days=days-1)
+        bars = [b for b in history["bars"] if b["session_date"] >= start]
+        points = [
+            {k: format(v, "f") if isinstance(v, Decimal) else v
+             for k, v in asdict(p).items()}
+            for p in series.points if p.session_date >= start
+        ]
+        visible = {
+            **history, "days": days, "start_date": start, "bars": bars,
+            "stored_rows": len(bars), "status": "STORED_REFERENCE" if bars else "EMPTY",
+            "latest_session_date": bars[-1]["session_date"] if bars else None,
+            "latest_receipt": max((b["fetched_at"] for b in bars), default=None),
+        }
+        # Apply the existing history contract even though this route has an envelope.
+        return {
+            "history": ReferenceHistory.model_validate(visible),
+            "policy_version": POLICY_VERSION,
+            "reference_only": True, "analysis_eligible": False, "signal_eligible": False,
+            "coverage_verified": False, "finality_verified": False,
+            "corporate_actions_verified": False,
+            "input_rows": len(rows), "input_start_date": history["start_date"],
+            "points": points,
+        }
+    except (IndicatorError, ValueError, ArithmeticError, TypeError):
+        return error(503, "SIG01_UNAVAILABLE", "저장된 참고 일봉의 기술적 지표를 계산할 수 없습니다.")
