@@ -19,6 +19,10 @@ from app.portfolio_models import Instrument, TrackedInstrument
 from app.price_models import PriceBar
 from app.price_quality import UnverifiedPriceBar
 from app.reference_indicators import calculate_reference_indicators, POLICY_VERSION, IndicatorError
+from app.reference_strategy import (
+    POLICY_VERSION as ASSESSMENT_POLICY_VERSION,
+    assess_reference_trend,
+)
 
 router = APIRouter(prefix="/api/v1")
 
@@ -185,3 +189,62 @@ def reference_indicators(tracked_id: UUID, days: int = 90):
         }
     except (IndicatorError, ValueError, ArithmeticError, TypeError):
         return error(503, "SIG01_UNAVAILABLE", "저장된 참고 일봉의 기술적 지표를 계산할 수 없습니다.")
+
+
+def assessment_enabled():
+    return enabled() and os.getenv("FOLIOSENTRY_SIG02_REFERENCE_ASSESSMENT_ENABLED") == "yes"
+
+
+@router.get("/market-data/assessment-capabilities")
+def assessment_capabilities():
+    return {"reference_assessment_enabled": assessment_enabled()}
+
+
+@router.get("/tracked/{tracked_id}/reference-assessment")
+def reference_assessment(tracked_id: UUID):
+    """Latest-bar reference trend assessment from the same 90-day stored snapshot.
+
+    Scores are uncalibrated rule counts, never probabilities or trade advice.
+    No provider calls, DB writes, alerts, or eligibility promotion.
+    """
+    if not assessment_enabled():
+        return error(503, "SIG02_DISABLED", "참고 추세 평가가 아직 활성화되지 않았습니다.")
+    history = reference_history(tracked_id, 90)
+    if not isinstance(history, dict):
+        return history
+    try:
+        rows = tuple(UnverifiedPriceBar(
+            session_date=b["session_date"], price_basis="RAW",
+            open=Decimal(b["open"]), high=Decimal(b["high"]),
+            low=Decimal(b["low"]), close=Decimal(b["close"]),
+            volume=int(b["volume"]), fetched_at=b["fetched_at"],
+        ) for b in history["bars"])
+        result = assess_reference_trend(rows, latest_allowed_date=history["end_date"])
+        return {
+            "tracked_id": tracked_id,
+            "policy_version": ASSESSMENT_POLICY_VERSION,
+            "reference_only": True,
+            "analysis_eligible": False,
+            "signal_eligible": False,
+            "trade_signal": None,
+            "alert_allowed": False,
+            "coverage_verified": False,
+            "finality_verified": False,
+            "corporate_actions_verified": False,
+            "status": result.status,
+            "session_date": result.session_date,
+            "end_date": history["end_date"],
+            "input_rows": result.input_rows,
+            "input_start_date": history["start_date"],
+            "up_score": result.up_score,
+            "down_score": result.down_score,
+            "reasons": [
+                {"code": r.code, "direction": r.direction,
+                 "weight": r.weight, "family": r.family}
+                for r in result.reasons
+            ],
+            "cautions": list(result.cautions),
+            "blockers": list(result.blockers),
+        }
+    except (IndicatorError, ValueError, ArithmeticError, TypeError):
+        return error(503, "SIG02_UNAVAILABLE", "저장된 참고 일봉의 추세 평가를 계산할 수 없습니다.")

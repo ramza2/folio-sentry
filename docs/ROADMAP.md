@@ -502,5 +502,12 @@ Figma Make 시안 승인 이후에만 `AGENTS.md`와 `docs/API_CONTRACT.md`를 �
 - [x] SIG01 owner-approved production deploy and display activation, FOLIOSENTRY_SIG01_DEPLOY_ACTIVATE_PASS; main 165f8e8, quality02 unchanged, scheduler image pin updated and exact next scheduled runs preserved.
 - [ ] First automatic KR/US stored history evidence and populated chart/indicator browser acceptance, planned 2026-12-02.
 - [x] SIG02A pure deterministic reference trend assessment with explanatory scores, warmup/staleness and unconditional trade/alert block; synthetic tests written.
-- [ ] SIG02A CI/review/merge; optional reference diagnostic API/UI; backtest and separately decide quality and notification policy.
+- [x] SIG02A CI/review/merge (PR #46, main@55dbec4).
 - [ ] NEWS01 news integration, ALERT01 delivery and deduplication, end-to-end acceptance. No automated orders.
+
+## SIG02B reference assessment API/UI
+- [x] Owner-only capability + assessment GET using the shared 90-day stored snapshot; default-off compose.sig02.yml.
+- [x] Real-instrument chart panel: Korean status, scores only when present, reasons/cautions/as-of, insufficient/stale hide scores; SIG01 chart preserved.
+- [x] Strict frontend response validation and synthetic backend/frontend tests; AGENTS/ROADMAP updated.
+- [ ] SIG02B CI/review/merge; approval-gated MiniPC rollout with MD05/MD07/SIG01 overlays preserved and scheduler image pin coordination.
+- [ ] Display activation and separately decide quality/backtest/notification policy. No automated orders or alerts in this step.

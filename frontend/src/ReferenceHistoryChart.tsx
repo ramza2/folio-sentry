@@ -3,6 +3,10 @@ import { loadReferenceHistory, priceUnits, type RealTracked, type ReferenceHisto
   type ReferenceHistoryDays } from "./realPortfolioApi";
 import { indicatorUnits, loadIndicatorCapability, loadReferenceAnalysis, type IndicatorField,
   type IndicatorPoint, type ReferenceAnalysis } from "./referenceAnalysis";
+import {
+  cautionLabel, loadAssessmentCapability, loadReferenceAssessment, reasonLabel,
+  scoresVisible, statusLabel, type ReferenceAssessment,
+} from "./referenceAssessment";
 
 const PRICE_LINES: { key: IndicatorField; label: string; color: string }[] = [
   { key: "sma5", label: "MA 5", color: "#ca8a04" },
@@ -156,6 +160,11 @@ export default function ReferenceHistoryChart({ item, close }: {
   const [capability, setCapability] = useState(false);
   const [analysisMode, setAnalysisMode] = useState(false);
   const [analysis, setAnalysis] = useState<ReferenceAnalysis | null>(null);
+  const [assessmentCapability, setAssessmentCapability] = useState(false);
+  const [assessmentMode, setAssessmentMode] = useState(false);
+  const [assessment, setAssessment] = useState<ReferenceAssessment | null>(null);
+  const [assessmentLoading, setAssessmentLoading] = useState(false);
+  const [assessmentError, setAssessmentError] = useState("");
   const [lines, setLines] = useState<IndicatorField[]>(["sma5","sma20"]);
   const [volumeAverage, setVolumeAverage] = useState(false);
   const [rsi, setRsi] = useState(true);
@@ -164,8 +173,15 @@ export default function ReferenceHistoryChart({ item, close }: {
     const controller = new AbortController();
     setCapability(false);
     setAnalysisMode(false);
+    setAssessmentCapability(false);
+    setAssessmentMode(false);
+    setAssessment(null);
+    setAssessmentError("");
     void loadIndicatorCapability(controller.signal).then(value => {
       if (!controller.signal.aborted) setCapability(value);
+    }).catch(() => { /* Older or disabled backend: keep existing history usable. */ });
+    void loadAssessmentCapability(controller.signal).then(value => {
+      if (!controller.signal.aborted) setAssessmentCapability(value);
     }).catch(() => { /* Older or disabled backend: keep existing history usable. */ });
     return () => controller.abort();
   }, [item.id]);
@@ -193,10 +209,38 @@ export default function ReferenceHistoryChart({ item, close }: {
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
   }, [item.id, item.instrument.currency, days, refresh, capability, analysisMode]);
+  useEffect(() => {
+    if (!assessmentMode || !assessmentCapability) {
+      setAssessment(null);
+      setAssessmentError("");
+      setAssessmentLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    setAssessmentLoading(true);
+    setAssessment(null);
+    setAssessmentError("");
+    void loadReferenceAssessment(item.id, controller.signal)
+      .then(result => {
+        if (controller.signal.aborted) return;
+        setAssessment(result);
+      })
+      .catch(reason => {
+        if (!controller.signal.aborted) {
+          setAssessmentError(reason instanceof Error ? reason.message : "참고 추세 평가 조회 실패");
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setAssessmentLoading(false);
+      });
+    return () => controller.abort();
+  }, [item.id, assessmentMode, assessmentCapability, refresh]);
   const data = history?.days === days && history.tracked_id === item.id ? history : null;
   const bar = data?.bars[selected];
   const activeAnalysis = analysisMode && capability && analysis?.history === data ? analysis : null;
   const point = activeAnalysis?.points[selected];
+  const activeAssessment = assessmentMode && assessmentCapability &&
+    assessment?.tracked_id === item.id ? assessment : null;
   return (
     <section className="card real-card" aria-label="저장된 참고 일봉 차트">
       <div className="real-section-title">
@@ -209,9 +253,45 @@ export default function ReferenceHistoryChart({ item, close }: {
           className={days === d ? "active" : ""} onClick={() => setDays(d)}>{d}일</button>)}
         <button type="button" disabled={loading} onClick={() => setRefresh(n => n+1)}>저장 이력 새로고침</button>
         {capability && <button type="button" aria-pressed={analysisMode} onClick={() => setAnalysisMode(v=>!v)}>{analysisMode ? "기술적 지표 닫기" : "기술적 지표"}</button>}
+        {assessmentCapability && <button type="button" aria-pressed={assessmentMode}
+          onClick={() => setAssessmentMode(v => !v)}>
+          {assessmentMode ? "추세 평가 닫기" : "참고 추세 평가"}
+        </button>}
       </div>
       {loading && <p role="status">저장된 일봉을 확인 중입니다.</p>}
       {!loading && error && <p className="real-error" role="alert">{error}</p>}
+      {assessmentMode && assessmentCapability && <>
+        {assessmentLoading && <p role="status">참고 추세 평가를 확인 중입니다.</p>}
+        {!assessmentLoading && assessmentError && <p className="real-error" role="alert">{assessmentError}</p>}
+        {!assessmentLoading && activeAssessment && <div aria-label="참고 추세 평가">
+          <p className="real-muted">참고용 추세 평가 · 매매 신호/확률/알림 아님 · 확정 종가·거래일 완전성·기업행사 미검증. 점수는 규칙별 가중치 합계이며 승률이나 투자 권유가 아닙니다.</p>
+          <div className="real-item-values">
+            <span>추세 상태 <b>{statusLabel(activeAssessment.status)}</b></span>
+            <span>기준 거래일 <b>{activeAssessment.session_date ?? "—"}</b></span>
+            <span>계산 입력 <b>{activeAssessment.input_rows}건</b></span>
+            <span>허용 최신일 <b>{activeAssessment.end_date}</b></span>
+            {scoresVisible(activeAssessment.status) && activeAssessment.up_score !== null &&
+              activeAssessment.down_score !== null && <>
+              <span>상승 근거 점수 <b>{activeAssessment.up_score}</b></span>
+              <span>하락 근거 점수 <b>{activeAssessment.down_score}</b></span>
+            </>}
+          </div>
+          {!scoresVisible(activeAssessment.status) &&
+            <p className="real-muted">데이터 부족 또는 참고값이 오래되어 점수를 표시하지 않습니다.</p>}
+          {scoresVisible(activeAssessment.status) && activeAssessment.reasons.length > 0 &&
+            <div className="real-item-values" aria-label="판단 근거">
+              {activeAssessment.reasons.map((reason, index) =>
+                <span key={reason.code + index}>{reasonLabel(reason.code)}
+                  <b> {reason.direction === "UP" ? "상승" : reason.direction === "DOWN" ? "하락" : "중립"} · 가중 {reason.weight}</b>
+                </span>)}
+            </div>}
+          {activeAssessment.cautions.length > 0 &&
+            <div className="real-item-values" aria-label="주의 사항">
+              {activeAssessment.cautions.map(code =>
+                <span key={code}>주의 <b>{cautionLabel(code)}</b></span>)}
+            </div>}
+        </div>}
+      </>}
       {!loading && data && <>
         <div className="real-item-values">
           <span>조회 범위 <b>{data.start_date} ~ {data.end_date}</b></span>
