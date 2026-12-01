@@ -264,7 +264,7 @@ export default function ReferenceHistoryChart({ item, close }: {
         {assessmentLoading && <p role="status">참고 추세 평가를 확인 중입니다.</p>}
         {!assessmentLoading && assessmentError && <p className="real-error" role="alert">{assessmentError}</p>}
         {!assessmentLoading && activeAssessment && <div aria-label="참고 추세 평가">
-          <p className="real-muted">참고용 추세 평가 · 매매 신호/확률/알림 아님 · 확정 종가·거래일 완전성·기업행사 미검증. 점수는 규칙 근거 개수이며 승률이나 투자 권유가 아닙니다.</p>
+          <p className="real-muted">참고용 추세 평가 · 매매 신호/확률/알림 아님 · 확정 종가·거래일 완전성·기업행사 미검증. 점수는 규칙별 가중치 합계이며 승률이나 투자 권유가 아닙니다.</p>
           <div className="real-item-values">
             <span>추세 상태 <b>{statusLabel(activeAssessment.status)}</b></span>
             <span>기준 거래일 <b>{activeAssessment.session_date ?? "—"}</b></span>

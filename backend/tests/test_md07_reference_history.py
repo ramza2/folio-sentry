@@ -1,5 +1,5 @@
 """Synthetic, authenticated reference-history API tests; no provider I/O."""
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
@@ -14,11 +14,26 @@ from app.price_models import PriceBar
 
 client = TestClient(app)
 
+# Fixed clock: 2026-11-28 12:00 KST so history end_date is always 2026-11-27.
+FIXED_NOW = datetime(2026, 11, 28, 3, 0, tzinfo=timezone.utc)
+FIXED_END = date(2026, 11, 27)
+FIXED_START = FIXED_END - timedelta(days=89)
+
 
 @pytest.fixture
 def enabled(monkeypatch):
     monkeypatch.setenv("FOLIOSENTRY_MD07_REFERENCE_HISTORY_DISPLAY_ENABLED", "yes")
     monkeypatch.setattr(history, "get_engine", portfolio_api.get_engine)
+
+
+@pytest.fixture
+def frozen_history_clock(monkeypatch):
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return FIXED_NOW if tz is None else FIXED_NOW.astimezone(tz)
+
+    monkeypatch.setattr(history, "datetime", FrozenDateTime)
 
 
 def tracked():
@@ -211,20 +226,15 @@ def test_assessment_empty_insufficient_and_history_gate(enabled, monkeypatch):
 
 
 def test_assessment_uses_same_90_day_snapshot_and_blocks_scores_when_stale(
-        enabled, monkeypatch):
+        enabled, frozen_history_clock, monkeypatch):
     monkeypatch.setenv("FOLIOSENTRY_SIG02_REFERENCE_ASSESSMENT_ENABLED", "yes")
     inst, id = tracked()
-    now = datetime.now(timezone.utc)
-    local = now.astimezone(ZoneInfo("Asia/Seoul")).date()
-    end = local - timedelta(days=1)
-    start = end - timedelta(days=89)
-    # Keep the latest stored weekday old enough for the 5-day lag heuristic,
-    # while still leaving >=60 weekdays inside the shared 90-day window.
-    latest = end - timedelta(days=6)
-    while latest.weekday() >= 5:
-        latest -= timedelta(days=1)
-    days = [start + timedelta(days=i) for i in range((latest - start).days + 1)
-            if (start + timedelta(days=i)).weekday() < 5]
+    # Latest weekday is fixed far enough past the 5-day lag heuristic.
+    latest = date(2026, 11, 20)
+    assert (FIXED_END - latest).days > 5
+    days = [FIXED_START + timedelta(days=i)
+            for i in range((latest - FIXED_START).days + 1)
+            if (FIXED_START + timedelta(days=i)).weekday() < 5]
     assert len(days) >= 60
     with Session(portfolio_api.get_engine()) as db, db.begin():
         for i, day in enumerate(days):
@@ -233,12 +243,15 @@ def test_assessment_uses_same_90_day_snapshot_and_blocks_scores_when_stale(
                 instrument_id=inst, timeframe="1d", session_date=day,
                 price_basis="RAW", open=close, high=close + 1,
                 low=close - 1, close=close, volume=100, source="KIS",
-                fetched_at=now, source_observed_at=None, is_final=False,
+                fetched_at=FIXED_NOW, source_observed_at=None, is_final=False,
                 quality_status="PARTIAL"))
     result = client.get(assessment_path(id))
     assert result.status_code == 200
     data = result.json()
-    assert data["input_rows"] >= 60
+    assert data["end_date"] == FIXED_END.isoformat()
+    assert data["input_start_date"] == FIXED_START.isoformat()
+    assert data["session_date"] == latest.isoformat()
+    assert data["input_rows"] == len(days)
     assert data["status"] == "STALE_REFERENCE"
     assert data["up_score"] is data["down_score"] is None
     assert data["reasons"] == []
@@ -249,25 +262,24 @@ def test_assessment_uses_same_90_day_snapshot_and_blocks_scores_when_stale(
     assert data["input_rows"] == hist["stored_rows"]
 
 
-def test_assessment_scored_mixed_keeps_trade_blockers(enabled, monkeypatch):
+def test_assessment_scored_mixed_keeps_trade_blockers(
+        enabled, frozen_history_clock, monkeypatch):
     monkeypatch.setenv("FOLIOSENTRY_SIG02_REFERENCE_ASSESSMENT_ENABLED", "yes")
     inst, id = tracked()
-    now = datetime.now(timezone.utc)
-    local = now.astimezone(ZoneInfo("Asia/Seoul")).date()
-    end = local - timedelta(days=1)
-    start = end - timedelta(days=89)
-    days = [start + timedelta(days=i) for i in range(90) if (start + timedelta(days=i)).weekday() < 5]
+    days = [FIXED_START + timedelta(days=i) for i in range(90)
+            if (FIXED_START + timedelta(days=i)).weekday() < 5]
     with Session(portfolio_api.get_engine()) as db, db.begin():
         for day in days:
             db.add(PriceBar(
                 instrument_id=inst, timeframe="1d", session_date=day,
                 price_basis="RAW", open=Decimal("100"), high=Decimal("101"),
                 low=Decimal("99"), close=Decimal("100"), volume=100, source="KIS",
-                fetched_at=now, source_observed_at=None, is_final=False,
+                fetched_at=FIXED_NOW, source_observed_at=None, is_final=False,
                 quality_status="PARTIAL"))
     result = client.get(assessment_path(id))
     assert result.status_code == 200
     data = result.json()
+    assert data["end_date"] == FIXED_END.isoformat()
     assert data["status"] == "MIXED"
     assert data["up_score"] == data["down_score"] == 0
     assert data["trade_signal"] is None

@@ -28,14 +28,36 @@ export interface ReferenceAssessment {
 const STATUSES = new Set<AssessmentStatus>([
   "UPWARD_BIAS", "DOWNWARD_BIAS", "MIXED", "INSUFFICIENT_DATA", "STALE_REFERENCE",
 ]);
-const DIRECTIONS = new Set<ReasonDirection>(["UP", "DOWN", "NEUTRAL"]);
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
+const THRESHOLD = 4;
+const POLICY_REASONS: Record<string, Omit<AssessmentReason, "code">> = {
+  MA_BULLISH_ALIGNMENT: { direction: "UP", weight: 2, family: "TREND" },
+  MA_BEARISH_ALIGNMENT: { direction: "DOWN", weight: 2, family: "TREND" },
+  MA_NO_STRICT_ALIGNMENT: { direction: "NEUTRAL", weight: 0, family: "TREND" },
+  MA5_20_UP_CROSS: { direction: "UP", weight: 2, family: "TREND" },
+  MA5_20_DOWN_CROSS: { direction: "DOWN", weight: 2, family: "TREND" },
+  MACD_ABOVE_SIGNAL: { direction: "UP", weight: 1, family: "MOMENTUM" },
+  MACD_BELOW_SIGNAL: { direction: "DOWN", weight: 1, family: "MOMENTUM" },
+  RSI_UPPER_MID_RANGE: { direction: "UP", weight: 1, family: "MOMENTUM" },
+  RSI_LOWER_MID_RANGE: { direction: "DOWN", weight: 1, family: "MOMENTUM" },
+  CLOSE_ABOVE_BOLLINGER_MIDDLE: { direction: "UP", weight: 1, family: "PRICE_POSITION" },
+  CLOSE_BELOW_BOLLINGER_MIDDLE: { direction: "DOWN", weight: 1, family: "PRICE_POSITION" },
+  HIGH_VOLUME_UP_CLOSE: { direction: "UP", weight: 1, family: "VOLUME" },
+  HIGH_VOLUME_DOWN_CLOSE: { direction: "DOWN", weight: 1, family: "VOLUME" },
+};
+const CAUTION_CODES = new Set(["RSI_HIGH", "RSI_LOW", "CLOSE_ABOVE_BOLLINGER", "CLOSE_BELOW_BOLLINGER"]);
 
 function record(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === "object" && !Array.isArray(v);
 }
-function nonNegInt(v: unknown): v is number {
-  return typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= 8;
+function nonNegInt(v: unknown, max: number): v is number {
+  return typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= max;
+}
+export function isoDate(v: unknown): v is string {
+  if (typeof v !== "string" || !DATE.test(v)) return false;
+  const [year, month, day] = v.split("-").map(Number);
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return dt.getUTCFullYear() === year && dt.getUTCMonth() === month - 1 && dt.getUTCDate() === day;
 }
 
 export function scoresVisible(status: AssessmentStatus): boolean {
@@ -81,6 +103,18 @@ export function cautionLabel(code: string): string {
   }
 }
 
+function directionalBias(
+  up: number, down: number, reasons: AssessmentReason[], direction: "UP" | "DOWN",
+): boolean {
+  const lead = direction === "UP" ? up - down : down - up;
+  const score = direction === "UP" ? up : down;
+  const families = new Set(
+    reasons.filter((reason) => reason.direction === direction && reason.weight > 0)
+      .map((reason) => reason.family),
+  );
+  return score >= THRESHOLD && lead >= 2 && families.size >= 2;
+}
+
 export function parseReferenceAssessment(raw: unknown, id: string): ReferenceAssessment {
   const fail = (): never => { throw new Error("참고 추세 평가 응답이 올바르지 않습니다."); };
   if (!record(raw) || Object.keys(raw).length !== 20 ||
@@ -95,31 +129,44 @@ export function parseReferenceAssessment(raw: unknown, id: string): ReferenceAss
       raw.finality_verified !== false ||
       raw.corporate_actions_verified !== false ||
       typeof raw.status !== "string" || !STATUSES.has(raw.status as AssessmentStatus) ||
-      !(raw.session_date === null || (typeof raw.session_date === "string" && DATE.test(raw.session_date))) ||
-      typeof raw.end_date !== "string" || !DATE.test(raw.end_date) ||
-      typeof raw.input_start_date !== "string" || !DATE.test(raw.input_start_date) ||
+      !(raw.session_date === null || isoDate(raw.session_date)) ||
+      !isoDate(raw.end_date) || !isoDate(raw.input_start_date) ||
       typeof raw.input_rows !== "number" || !Number.isInteger(raw.input_rows) ||
       raw.input_rows < 0 || raw.input_rows > 90 ||
       !Array.isArray(raw.reasons) || !Array.isArray(raw.cautions) ||
       !Array.isArray(raw.blockers)) return fail();
 
+  if (raw.input_start_date > raw.end_date) return fail();
+  if (raw.session_date !== null &&
+      (raw.session_date < raw.input_start_date || raw.session_date > raw.end_date)) {
+    return fail();
+  }
+
   const status = raw.status as AssessmentStatus;
   const showScores = scoresVisible(status);
   if (showScores) {
-    if (!nonNegInt(raw.up_score) || !nonNegInt(raw.down_score)) return fail();
+    if (!nonNegInt(raw.up_score, 8) || !nonNegInt(raw.down_score, 8)) return fail();
+    if (raw.session_date === null || raw.input_rows < 60) return fail();
   } else if (raw.up_score !== null || raw.down_score !== null || raw.reasons.length !== 0) {
     return fail();
   }
 
+  const seen = new Set<string>();
   const reasons: AssessmentReason[] = raw.reasons.map((item) => {
     if (!record(item) || Object.keys(item).length !== 4 ||
-        typeof item.code !== "string" || item.code.length === 0 || item.code.length > 64 ||
-        typeof item.direction !== "string" || !DIRECTIONS.has(item.direction as ReasonDirection) ||
+        typeof item.code !== "string" || !(item.code in POLICY_REASONS) ||
+        seen.has(item.code) ||
+        typeof item.direction !== "string" ||
         typeof item.weight !== "number" || !Number.isInteger(item.weight) ||
-        item.weight < 0 || item.weight > 2 ||
-        typeof item.family !== "string" || item.family.length === 0 || item.family.length > 32) {
+        typeof item.family !== "string") {
       return fail();
     }
+    const expected = POLICY_REASONS[item.code];
+    if (item.direction !== expected.direction || item.weight !== expected.weight ||
+        item.family !== expected.family) {
+      return fail();
+    }
+    seen.add(item.code);
     return {
       code: item.code,
       direction: item.direction as ReasonDirection,
@@ -127,8 +174,23 @@ export function parseReferenceAssessment(raw: unknown, id: string): ReferenceAss
       family: item.family,
     };
   });
-  const strings = (values: unknown[]): string[] => values.map((value) => {
+
+  if (showScores) {
+    const up = reasons.filter((reason) => reason.direction === "UP")
+      .reduce((sum, reason) => sum + reason.weight, 0);
+    const down = reasons.filter((reason) => reason.direction === "DOWN")
+      .reduce((sum, reason) => sum + reason.weight, 0);
+    if (raw.up_score !== up || raw.down_score !== down) return fail();
+    const upward = directionalBias(up, down, reasons, "UP");
+    const downward = directionalBias(up, down, reasons, "DOWN");
+    if (status === "UPWARD_BIAS" && !upward) return fail();
+    if (status === "DOWNWARD_BIAS" && !downward) return fail();
+    if (status === "MIXED" && (upward || downward)) return fail();
+  }
+
+  const strings = (values: unknown[], allowed?: Set<string>): string[] => values.map((value) => {
     if (typeof value !== "string" || value.length === 0 || value.length > 64) return fail();
+    if (allowed && !allowed.has(value)) return fail();
     return value;
   });
 
@@ -142,7 +204,7 @@ export function parseReferenceAssessment(raw: unknown, id: string): ReferenceAss
     up_score: showScores ? raw.up_score as number : null,
     down_score: showScores ? raw.down_score as number : null,
     reasons,
-    cautions: strings(raw.cautions),
+    cautions: strings(raw.cautions, CAUTION_CODES),
     blockers: strings(raw.blockers),
   };
 }
