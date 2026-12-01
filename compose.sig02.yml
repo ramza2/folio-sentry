@@ -1,0 +1,5 @@
+# Owner-approved reference trend assessment display only; no alerts or orders.
+services:
+  backend:
+    environment:
+      FOLIOSENTRY_SIG02_REFERENCE_ASSESSMENT_ENABLED: "${FOLIOSENTRY_SIG02_REFERENCE_ASSESSMENT_ENABLED:-no}"
