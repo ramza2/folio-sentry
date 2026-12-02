@@ -35,7 +35,7 @@ Even `REFERENCE_DIAGNOSTIC_OK` keeps `BACKTEST_PERMISSION_NOT_GRANTED` and `HIST
 Fixed-clock tests include Samsung-like `005930` **60 stored / 59 in-window** via one normal bar outside the 90d window, a separate abnormal-OHLCV `INVALID_SERIES` case, and Apple-like `AAPL` **62 / 62** diagnostic OK (still non-authorizing).
 
 ## Next
-**SIG03B** = offline **historical evaluation engine** (research replay over validated reference observations). Not API/UI exposure. Separate approval; still reference-only with trade/alert blocks unless explicitly redesigned later.
+**SIG03B** = offline **historical reference replay** (`docs/SIG03B_HISTORICAL_REFERENCE_REPLAY.md`): each past observation cutoff reuses SIG02A scoring over the trailing 90-calendar-day RAW window. Distinguishes this module’s theoretical upper bound from SIG03B `successful_replay_count`. SIG03A actual sample counts stay 0. Not API/UI exposure. Separate approval; still reference-only with trade/alert blocks unless explicitly redesigned later. Forward returns belong to SIG03C.
 
 ## Non-goals
 No DB migration, MiniPC ops access, KIS calls, token issue, API/UI wiring, trade signals, alerts, new dependencies, main merge, or deploy in this step.
