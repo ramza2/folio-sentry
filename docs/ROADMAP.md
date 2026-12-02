@@ -522,5 +522,10 @@ Figma Make 시안 승인 이후에만 `AGENTS.md`와 `docs/API_CONTRACT.md`를 �
 
 ## SIG03A reference data readiness — 2026-12-02
 - [x] Pure offline diagnostic: stored vs valid in-window counts; out-of-window vs structural `INVALID_SERIES`; requested window vs observation span; SIG02A min/lag + indicator contract; RAW-only; caller-owned instrument scope; theoretical sample upper bounds only; Samsung 60/59 window-exclusion and Apple 62/62 fixed-clock tests.
-- [ ] SIG03A Draft PR #49 CI/review follow-up; merge and any backtest permission remain separate approvals. No KIS/DB/deploy/API/UI in this step.
-- [ ] SIG03B historical evaluation engine (offline research replay; not API exposure); keep reference-only / trade/alert blocks unless separately approved.
+- [x] SIG03A PR #49 merge + hosted CI PASS (`main@79315de`). Actual backtest samples remain 0; no live analysis/signal/alert authorization.
+- [ ] Any backtest permission / live promotion remains a separate approval. No KIS/DB/deploy from SIG03A alone.
+
+## SIG03B historical reference replay — 2026-12-02
+- [x] Pure offline replay module: per-observation cutoff, max-90d RAW window, SIG03A structural diagnosis + SIG02A scoring reuse; theoretical upper bound vs successful replay count; retrospective/not-contemporaneous caveat; fail closed; score hide on insufficient; synthetic immutability / rolling-window / zero-volume / SIG02A exact-match tests.
+- [ ] SIG03B Draft PR CI/review; merge remains separate approval. No API/UI, DB migration, KIS, deploy, trade signals, or alerts in this step.
+- [ ] SIG03C forward-return / performance research stats (not in SIG03B).
