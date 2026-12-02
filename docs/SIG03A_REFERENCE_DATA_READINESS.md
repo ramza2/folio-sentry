@@ -1,39 +1,41 @@
 # SIG03A — reference data quality / analysis readiness
 
 ## Scope
-Pure offline diagnostic for one instrument's stored KIS daily reference series. Distinguishes **total stored count** from **structurally valid observations** inside a 90-calendar-day analysis window. Does not call KIS, read or write the database, expose API/UI, issue trade signals, send alerts, or grant analysis eligibility.
+Pure offline diagnostic for one instrument's stored KIS daily reference series. Distinguishes **total stored count** from **structurally valid observations** inside a requested 90-calendar-day analysis window, and separates **out-of-window exclusions** from **structural errors**. Does not call KIS, read or write the database, expose API/UI, issue trade signals, send alerts, or grant analysis eligibility.
+
+`UnverifiedPriceBar` has **no instrument/currency metadata**. Same-instrument scope is the **caller's responsibility**. This module never marks instrument identity verified.
 
 ## Policy `SIG03A_REFERENCE_V1`
-Caller supplies `InstrumentIdentity`, `latest_allowed_date`, optional `expected_price_basis` (default `RAW`), and the full stored bar sequence.
+Aligned with SIG02A `MIN_ROWS=60` and `MAX_CALENDAR_LAG=5`. Caller supplies `InstrumentIdentity` (context only), `latest_allowed_date`, and the full stored bar sequence. **RAW-only**.
 
 | Check | Behavior |
 | --- | --- |
 | Reference contract | Require `KIS` / `1d` / `PARTIAL` / `is_final=false` / `source_observed_at=None` |
-| Analysis window | `latest_allowed_date` back 90 calendar days; older bars count only toward `total_stored_count` |
-| Min observations | Valid count ≥ 60 |
-| Indicator warm-up | Same 60-observation floor as SIG01 SMA60 / SIG02 required inputs |
-| Latest session / lag | Report latest valid session and calendar lag vs cutoff; lag > 5 → `STALE_REFERENCE` (heuristic, not exchange proof) |
-| Order | Duplicates or non-increasing dates → `DUPLICATE_OR_REVERSE_ORDER`; excluded from valid |
-| Future / weekend | Excluded with `FUTURE_TRADING_DAY` / `WEEKEND_SESSION` |
-| OHLCV | Positive finite ≤8dp prices, OHLC consistency, nonnegative volume; else `ABNORMAL_OHLCV` |
-| Currency / market / basis | Identity must match `KIS_MARKET`; bar basis must match expected; else `CURRENCY_MARKET_BASIS_MISMATCH` |
-| Weekday gaps | Missing Mon–Fri between valid dates → `WEEKDAY_GAP_CALENDAR_UNVERIFIED`; **never** assert holiday completeness |
+| Requested window | `[latest_allowed_date - 89d, latest_allowed_date]`; reported as `requested_window_*` |
+| Observation span | First/last **valid in-window** dates as `observation_span_*` (may be narrower) |
+| Out-of-window | Structurally OK older bars → `OUT_OF_WINDOW_EXCLUDED` + `out_of_window_excluded_count` (not INVALID) |
+| Structural errors | Dup / reverse / future / weekend / abnormal OHLCV / contract / non-RAW → prefer `INVALID_SERIES`; valid-count still reported; **actual** backtest samples = 0 |
+| Min observations / warm-up | Valid count ≥ SIG02A `MIN_ROWS` (60) |
+| SIG02 indicator contract | Latest required fields incl. defined `volume_ratio20`; zero-volume mean → noncomputable |
+| Lag | Calendar lag vs cutoff; lag > SIG02A `MAX_CALENDAR_LAG` → `STALE_REFERENCE` |
+| Weekday gaps | `WEEKDAY_GAP_CALENDAR_UNVERIFIED`; **never** assert holiday completeness |
 | Corporate actions / finality | Always unverified; RAW/PARTIAL/nonfinal only |
 
-## Research-only sample sizes
-After warm-up, report:
-- `backtest_eligible_evaluation_points` = `max(0, valid_n - 60 + 1)`
-- `forward_return_sample_counts` for horizons **1 / 5 / 10 / 20 observation steps** = `max(0, evaluation_points - horizon)`
-
-These counts are diagnostic sample sizes only. They are **not** permission to run a live backtest, publish signals, or enable alerts.
+## Sample-size reporting
+- `theoretical_evaluation_point_upper_bound` / `theoretical_forward_return_sample_upper_bounds` for horizons **1 / 5 / 10 / 20** observation steps are **observation-count formulas only** (upper bounds).
+- `actual_backtest_eligible_evaluation_points` and `actual_forward_return_sample_counts` stay **0** in SIG03A (structural invalid, insufficient/noncomputable, stale, or permission not granted).
+- These counts are **not** permission to run a live backtest, publish signals, or enable alerts.
 
 ## Safety flags (always)
-`reference_only=true`, `analysis_eligible=false`, `signal_eligible=false`, `trade_signal=null`, `alert_allowed=false`, `coverage_verified=false`, `calendar_completeness_verified=false`, `finality_verified=false`, `corporate_actions_verified=false`, `quality_status=PARTIAL`, `is_final=false`.
+`reference_only=true`, `analysis_eligible=false`, `signal_eligible=false`, `trade_signal=null`, `alert_allowed=false`, `coverage_verified=false`, `calendar_completeness_verified=false`, `finality_verified=false`, `corporate_actions_verified=false`, `instrument_identity_verified=false`, `quality_status=PARTIAL`, `is_final=false`.
 
-Even `REFERENCE_DIAGNOSTIC_OK` keeps `BACKTEST_PERMISSION_NOT_GRANTED` and the shared quality blockers. Existing `analysis_eligible()` hard stop remains in the path.
+Even `REFERENCE_DIAGNOSTIC_OK` keeps `BACKTEST_PERMISSION_NOT_GRANTED` and `HISTORICAL_EVALUATION_ENGINE_PENDING`. Existing `analysis_eligible()` hard stop remains in the path.
 
 ## Synthetic fixtures
-Fixed-clock tests include Samsung-like `005930` **60 stored / 59 valid** (insufficient) and Apple-like `AAPL` **62 / 62** (diagnostic OK, still non-authorizing), matching the shape of the first live collection evidence without using live secrets or production data.
+Fixed-clock tests include Samsung-like `005930` **60 stored / 59 in-window** via one normal bar outside the 90d window, a separate abnormal-OHLCV `INVALID_SERIES` case, and Apple-like `AAPL` **62 / 62** diagnostic OK (still non-authorizing).
+
+## Next
+**SIG03B** = offline **historical evaluation engine** (research replay over validated reference observations). Not API/UI exposure. Separate approval; still reference-only with trade/alert blocks unless explicitly redesigned later.
 
 ## Non-goals
-No DB migration, MiniPC ops access, KIS calls, token issue, API/UI wiring, trade signals, alerts, new dependencies, main merge, or deploy in this step. Future SIG03B may expose a default-off owner diagnostic endpoint after separate approval.
+No DB migration, MiniPC ops access, KIS calls, token issue, API/UI wiring, trade signals, alerts, new dependencies, main merge, or deploy in this step.

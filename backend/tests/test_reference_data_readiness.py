@@ -11,23 +11,22 @@ from app.market_data import InstrumentIdentity
 from app.price_quality import UnverifiedPriceBar
 from app.reference_data_readiness import (
     FORWARD_HORIZONS,
-    MAX_CALENDAR_LAG,
     MIN_OBSERVATIONS,
     QUALITY_BLOCKERS,
     diagnose_reference_data_readiness,
 )
+from app.reference_strategy import MAX_CALENDAR_LAG, MIN_ROWS
 
 # Fixed synthetic clock — never datetime.now().
 FIXED_FETCH = datetime(2026, 12, 1, 22, 0, 2, tzinfo=timezone.utc)
 SAMSUNG = InstrumentIdentity("KR", "XKRX", "005930", "KRW")
 APPLE = InstrumentIdentity("US", "XNAS", "AAPL", "USD")
-# First live collection latest session evidence (both markets).
 LATEST_SESSION = date(2026, 11, 30)
 LATEST_ALLOWED = date(2026, 11, 30)
+WINDOW_START = LATEST_ALLOWED - timedelta(days=89)  # 90-calendar-day window
 
 
 def _ending_weekdays(end: date, count: int) -> list[date]:
-    """Build `count` weekdays ending on `end` (inclusive when end is a weekday)."""
     days: list[date] = []
     cursor = end
     while len(days) < count:
@@ -62,8 +61,9 @@ def _bar(day: date, close: str = "100", *, basis: str = "RAW", volume: int = 100
     )
 
 
-def _series(count: int, *, end: date = LATEST_SESSION, close: str = "100") -> list[UnverifiedPriceBar]:
-    return [_bar(day, close=close) for day in _ending_weekdays(end, count)]
+def _series(count: int, *, end: date = LATEST_SESSION, close: str = "100",
+            volume: int = 100) -> list[UnverifiedPriceBar]:
+    return [_bar(day, close=close, volume=volume) for day in _ending_weekdays(end, count)]
 
 
 def _diagnose(rows, identity, **kwargs):
@@ -71,7 +71,6 @@ def _diagnose(rows, identity, **kwargs):
         rows,
         identity=identity,
         latest_allowed_date=kwargs.get("latest_allowed_date", LATEST_ALLOWED),
-        expected_price_basis=kwargs.get("expected_price_basis", "RAW"),
     )
     assert result.reference_only is True
     assert result.analysis_eligible is False
@@ -82,132 +81,197 @@ def _diagnose(rows, identity, **kwargs):
     assert result.calendar_completeness_verified is False
     assert result.finality_verified is False
     assert result.corporate_actions_verified is False
+    assert result.instrument_identity_verified is False
     assert result.quality_status == "PARTIAL"
     assert result.is_final is False
     assert result.source_observed_at is None
     assert set(QUALITY_BLOCKERS) <= set(result.blockers)
+    assert "INSTRUMENT_SCOPE_UNVERIFIED" in result.blockers
+    assert "INSTRUMENT_SCOPE_CALLER_RESPONSIBILITY" in result.findings
     assert "CALENDAR_COMPLETENESS_UNVERIFIED" in result.findings
     assert "CORPORATE_ACTIONS_UNVERIFIED" in result.findings
     assert "RAW_PARTIAL_NONFINAL_ONLY" in result.findings
+    assert result.actual_backtest_eligible_evaluation_points == 0
+    assert result.actual_forward_return_sample_counts == {h: 0 for h in FORWARD_HORIZONS}
     return result
 
 
-def test_samsung_60_stored_59_valid_insufficient():
-    """Samsung-like 005930: 60 stored, one abnormal OHLCV → 59 valid."""
-    rows = _series(60)
-    # Corrupt one mid-window bar: high below close.
+def test_sig02_constants_aligned():
+    assert MIN_OBSERVATIONS == MIN_ROWS == 60
+    assert MAX_CALENDAR_LAG == 5
+
+
+def test_samsung_60_stored_59_in_window_via_window_exclusion():
+    """Samsung-like 005930: 60 stored, one normal bar outside 90d window → 59."""
+    in_window = _ending_weekdays(LATEST_SESSION, 59)
+    assert in_window[0] >= WINDOW_START
+    old = WINDOW_START - timedelta(days=1)
+    while old.weekday() >= 5:
+        old -= timedelta(days=1)
+    rows = [_bar(old)] + [_bar(day) for day in in_window]
+    result = _diagnose(rows, SAMSUNG)
+    assert result.total_stored_count == 60
+    assert result.valid_observation_count == 59
+    assert result.out_of_window_excluded_count == 1
+    assert "OUT_OF_WINDOW_EXCLUDED" in result.findings
+    assert "ABNORMAL_OHLCV" not in result.findings
+    assert result.status == "INSUFFICIENT_DATA"
+    assert result.min_observations_met is False
+    assert result.theoretical_evaluation_point_upper_bound == 0
+    assert result.requested_window_start == WINDOW_START
+    assert result.requested_window_end == LATEST_ALLOWED
+    assert result.observation_span_start == in_window[0]
+    assert result.observation_span_end == in_window[-1]
+
+
+def test_abnormal_ohlcv_is_structural_invalid_even_with_enough_normals():
+    rows = _series(62)
     rows[10] = replace(
         rows[10],
         high=rows[10].close - Decimal("1"),
         low=rows[10].close - Decimal("2"),
     )
     result = _diagnose(rows, SAMSUNG)
-    assert result.total_stored_count == 60
-    assert result.valid_observation_count == 59
-    assert result.status == "INSUFFICIENT_DATA"
-    assert result.min_observations_met is False
-    assert result.indicator_warmup_met is False
-    assert result.backtest_eligible_evaluation_points == 0
-    assert result.forward_return_sample_counts == {h: 0 for h in FORWARD_HORIZONS}
+    assert result.total_stored_count == 62
+    assert result.valid_observation_count == 61
+    assert result.status == "INVALID_SERIES"
     assert "ABNORMAL_OHLCV" in result.findings
-    assert "INDICATOR_INPUT_INSUFFICIENT" in result.blockers
+    assert "SERIES_STRUCTURAL_INVALID" in result.blockers
+    assert result.theoretical_evaluation_point_upper_bound == 2  # 61 - 60 + 1
+    assert result.actual_backtest_eligible_evaluation_points == 0
 
 
 def test_apple_62_stored_62_valid_diagnostic_ok():
-    """Apple-like AAPL: 62/62 structurally OK for reference diagnosis only."""
+    """Apple-like AAPL: 62/62 structurally OK; samples remain theoretical only."""
     rows = _series(62)
     result = _diagnose(rows, APPLE)
     assert result.total_stored_count == 62
     assert result.valid_observation_count == 62
+    assert result.out_of_window_excluded_count == 0
     assert result.status == "REFERENCE_DIAGNOSTIC_OK"
-    assert result.min_observations_met is True
-    assert result.indicator_warmup_met is True
-    assert result.latest_session_date == rows[-1].session_date
-    assert result.calendar_lag_days == (LATEST_ALLOWED - rows[-1].session_date).days
-    assert result.backtest_eligible_evaluation_points == 3  # 62 - 60 + 1
-    assert result.forward_return_sample_counts == {
-        1: 2,
-        5: 0,
-        10: 0,
-        20: 0,
+    assert result.indicators_computable is True
+    assert result.theoretical_evaluation_point_upper_bound == 3
+    assert result.theoretical_forward_return_sample_upper_bounds == {
+        1: 2, 5: 0, 10: 0, 20: 0,
     }
     assert "BACKTEST_PERMISSION_NOT_GRANTED" in result.blockers
+    assert "HISTORICAL_EVALUATION_ENGINE_PENDING" in result.blockers
+    assert result.requested_window_start == WINDOW_START
+    assert result.requested_window_end == LATEST_ALLOWED
+    assert result.observation_span_start == rows[0].session_date
+    assert result.observation_span_end == rows[-1].session_date
 
 
-def test_exact_60_valid_has_one_eval_point_zero_forward():
+def test_exact_60_valid_theoretical_one_eval_zero_forward():
     rows = _series(60)
     result = _diagnose(rows, SAMSUNG)
     assert (result.total_stored_count, result.valid_observation_count) == (60, 60)
     assert result.status == "REFERENCE_DIAGNOSTIC_OK"
-    assert result.backtest_eligible_evaluation_points == 1
-    assert result.forward_return_sample_counts == {h: 0 for h in FORWARD_HORIZONS}
-
-
-def test_forward_return_sample_counts_scale():
-    # Max weekdays inside the 90-calendar-day window ending 2026-11-30 is 64.
-    rows = _series(64)
-    result = _diagnose(rows, APPLE)
-    assert result.total_stored_count == result.valid_observation_count == 64
-    assert result.backtest_eligible_evaluation_points == 5
-    assert result.forward_return_sample_counts == {
-        1: 4,
-        5: 0,
-        10: 0,
-        20: 0,
+    assert result.theoretical_evaluation_point_upper_bound == 1
+    assert result.theoretical_forward_return_sample_upper_bounds == {
+        h: 0 for h in FORWARD_HORIZONS
     }
 
 
-def test_stale_lag_blocks_without_scores_permission():
+def test_forward_return_theoretical_upper_bounds_scale():
+    rows = _series(64)
+    result = _diagnose(rows, APPLE)
+    assert result.valid_observation_count == 64
+    assert result.theoretical_evaluation_point_upper_bound == 5
+    assert result.theoretical_forward_return_sample_upper_bounds == {
+        1: 4, 5: 0, 10: 0, 20: 0,
+    }
+
+
+def test_stale_lag_blocks_actual_samples():
     rows = _series(62)
     latest = rows[-1].session_date + timedelta(days=MAX_CALENDAR_LAG + 1)
     result = _diagnose(rows, APPLE, latest_allowed_date=latest)
     assert result.status == "STALE_REFERENCE"
     assert result.calendar_lag_days == MAX_CALENDAR_LAG + 1
     assert "REFERENCE_CALENDAR_LAG_EXCEEDED" in result.blockers
-    assert result.alert_allowed is False
+    # Sliding the cutoff forward can drop early bars from the requested window.
+    assert result.valid_observation_count >= MIN_OBSERVATIONS
+    assert result.theoretical_evaluation_point_upper_bound == (
+        result.valid_observation_count - MIN_OBSERVATIONS + 1
+    )
+    assert result.actual_backtest_eligible_evaluation_points == 0
 
 
-def test_duplicate_and_reverse_order_findings():
-    rows = _series(60)
-    dup = rows + [rows[-1]]
-    r1 = _diagnose(dup, SAMSUNG)
-    assert r1.total_stored_count == 61
-    assert r1.valid_observation_count == 60
-    assert "DUPLICATE_OR_REVERSE_ORDER" in r1.findings
+def test_true_reverse_order_invalid_series():
+    rows = _series(62)
+    # Swap last two session dates: later date appears before earlier date.
+    earlier, later = rows[-2].session_date, rows[-1].session_date
+    rows[-2] = replace(rows[-2], session_date=later)
+    rows[-1] = replace(rows[-1], session_date=earlier)
+    result = _diagnose(rows, APPLE)
+    assert result.status == "INVALID_SERIES"
+    assert "REVERSE_SESSION_ORDER" in result.findings
+    assert "DUPLICATE_SESSION" not in result.findings
+    assert result.valid_observation_count == 61  # earlier-at-end rejected
+    assert result.actual_backtest_eligible_evaluation_points == 0
 
-    # Exact duplicate of the prior kept session (weekday) → order finding, not weekend.
-    reversed_tail = rows[:-1] + [_bar(rows[-2].session_date)]
-    r2 = _diagnose(reversed_tail, SAMSUNG)
-    assert "DUPLICATE_OR_REVERSE_ORDER" in r2.findings
-    assert r2.valid_observation_count == 59
+
+def test_duplicate_with_at_least_60_normals_invalid_series():
+    rows = _series(62)
+    rows = rows + [replace(rows[-1])]
+    result = _diagnose(rows, APPLE)
+    assert result.total_stored_count == 63
+    assert result.valid_observation_count == 62
+    assert result.status == "INVALID_SERIES"
+    assert "DUPLICATE_SESSION" in result.findings
+    assert result.theoretical_evaluation_point_upper_bound == 3
+    assert result.actual_backtest_eligible_evaluation_points == 0
 
 
-def test_future_trading_day_and_weekend_excluded():
-    rows = _series(60)
-    future = _bar(LATEST_ALLOWED + timedelta(days=1))
-    weekend = _bar(date(2026, 11, 28))  # Saturday
-    result = _diagnose(rows + [future, weekend], SAMSUNG)
-    assert result.total_stored_count == 62
+def test_invalid_plus_at_least_60_normals_invalid_series():
+    rows = _series(62)
+    rows[-1] = replace(rows[-1], is_final=True)  # type: ignore[arg-type]
+    result = _diagnose(rows, SAMSUNG)
+    assert result.valid_observation_count == 61
+    assert result.status == "INVALID_SERIES"
+    assert "REFERENCE_CONTRACT_VIOLATION" in result.findings
+    assert result.actual_backtest_eligible_evaluation_points == 0
+
+
+def test_future_trading_day_structural_invalid():
+    rows = _series(60) + [_bar(LATEST_ALLOWED + timedelta(days=1))]
+    result = _diagnose(rows, SAMSUNG)
     assert result.valid_observation_count == 60
+    assert result.status == "INVALID_SERIES"
     assert "FUTURE_TRADING_DAY" in result.findings
+
+
+def test_weekend_structural_invalid():
+    rows = _series(60) + [_bar(date(2026, 11, 28))]  # Saturday
+    result = _diagnose(rows, SAMSUNG)
+    assert result.status == "INVALID_SERIES"
     assert "WEEKEND_SESSION" in result.findings
 
 
-def test_currency_market_basis_mismatch():
-    rows = _series(60)
+def test_non_raw_basis_structural_invalid():
+    rows = _series(62)
     rows[-1] = replace(rows[-1], price_basis="ADJUSTED")
-    result = _diagnose(rows, SAMSUNG, expected_price_basis="RAW")
-    assert result.valid_observation_count == 59
-    assert "CURRENCY_MARKET_BASIS_MISMATCH" in result.findings
-    bad_basis = [_bar(day, basis="ADJUSTED") for day in _ending_weekdays(LATEST_SESSION, 62)]
-    apple = _diagnose(bad_basis, APPLE, expected_price_basis="RAW")
-    assert apple.valid_observation_count == 0
-    assert apple.status == "INSUFFICIENT_DATA"
+    result = _diagnose(rows, APPLE)
+    assert result.valid_observation_count == 61
+    assert result.status == "INVALID_SERIES"
+    assert "NON_RAW_PRICE_BASIS" in result.findings
+
+
+def test_zero_volume_indicator_noncomputable():
+    rows = _series(62, volume=0)
+    result = _diagnose(rows, APPLE)
+    assert result.valid_observation_count == 62
+    assert result.status == "INSUFFICIENT_DATA"
+    assert result.indicators_computable is False
+    assert "INDICATOR_NONCOMPUTABLE" in result.findings
+    assert "INDICATOR_INPUT_INSUFFICIENT" in result.blockers
+    assert result.theoretical_evaluation_point_upper_bound == 3
+    assert result.actual_backtest_eligible_evaluation_points == 0
 
 
 def test_weekday_gap_marks_calendar_unverified_not_holiday_complete():
     days = _ending_weekdays(LATEST_SESSION, 60)
-    # Drop one interior weekday so consecutive observations skip a Mon–Fri.
     del days[20]
     days.append(days[-1] + timedelta(days=1))
     while days[-1].weekday() >= 5:
@@ -218,25 +282,29 @@ def test_weekday_gap_marks_calendar_unverified_not_holiday_complete():
     assert result.valid_observation_count == 60
     assert "WEEKDAY_GAP_CALENDAR_UNVERIFIED" in result.findings
     assert result.calendar_completeness_verified is False
-    assert result.coverage_verified is False
 
 
-def test_outside_analysis_window_counts_stored_only():
+def test_outside_window_distinguished_from_structural_error():
     old = _weekdays(date(2026, 6, 1), 5)
     recent = _ending_weekdays(LATEST_SESSION, 60)
     rows = [_bar(day) for day in old + recent]
     result = _diagnose(rows, SAMSUNG)
     assert result.total_stored_count == 65
     assert result.valid_observation_count == 60
+    assert result.out_of_window_excluded_count == 5
     assert result.status == "REFERENCE_DIAGNOSTIC_OK"
+    assert "OUT_OF_WINDOW_EXCLUDED" in result.findings
+    assert result.status != "INVALID_SERIES"
 
 
-def test_reference_contract_violation_partial_final():
-    rows = _series(60)
-    rows[-1] = replace(rows[-1], is_final=True)  # type: ignore[arg-type]
-    result = _diagnose(rows, SAMSUNG)
-    assert result.valid_observation_count == 59
-    assert "REFERENCE_CONTRACT_VIOLATION" in result.findings
+def test_requested_window_vs_observation_span():
+    rows = _series(40)
+    result = _diagnose(rows, APPLE)
+    assert result.requested_window_start == WINDOW_START
+    assert result.requested_window_end == LATEST_ALLOWED
+    assert result.observation_span_start == rows[0].session_date
+    assert result.observation_span_end == rows[-1].session_date
+    assert result.observation_span_start > result.requested_window_start
 
 
 def test_analysis_gate_cannot_authorize(monkeypatch):
@@ -254,4 +322,5 @@ def test_warmup_boundary_insufficient(n):
     result = _diagnose(_series(n), APPLE)
     assert result.valid_observation_count == n
     assert result.status == "INSUFFICIENT_DATA"
-    assert result.backtest_eligible_evaluation_points == 0
+    assert result.theoretical_evaluation_point_upper_bound == 0
+    assert result.actual_backtest_eligible_evaluation_points == 0

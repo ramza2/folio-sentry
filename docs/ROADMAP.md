@@ -521,5 +521,6 @@ Figma Make 시안 승인 이후에만 `AGENTS.md`와 `docs/API_CONTRACT.md`를 �
 - [ ] Separately decide quality/backtest/notification policy. No automated orders or alerts in this step.
 
 ## SIG03A reference data readiness — 2026-12-02
-- [x] Pure offline diagnostic: stored vs valid in-window counts, min-60/warmup/lag, order/OHLCV/basis checks, weekday-gap calendar unverified, research-only forward-return sample sizes; Samsung 60/59 and Apple 62/62 fixed-clock tests.
-- [ ] SIG03A Draft PR CI/review; merge, API/UI wiring, and any backtest permission remain separate approvals. No KIS/DB/deploy in this step.
+- [x] Pure offline diagnostic: stored vs valid in-window counts; out-of-window vs structural `INVALID_SERIES`; requested window vs observation span; SIG02A min/lag + indicator contract; RAW-only; caller-owned instrument scope; theoretical sample upper bounds only; Samsung 60/59 window-exclusion and Apple 62/62 fixed-clock tests.
+- [ ] SIG03A Draft PR #49 CI/review follow-up; merge and any backtest permission remain separate approvals. No KIS/DB/deploy/API/UI in this step.
+- [ ] SIG03B historical evaluation engine (offline research replay; not API exposure); keep reference-only / trade/alert blocks unless separately approved.
