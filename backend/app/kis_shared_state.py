@@ -5,8 +5,11 @@ on-disk JSON keep shared state across process restarts. Tokens are stored as
 plaintext inside owner-only 0700/0600 storage; protect home backups accordingly.
 
 No implicit token issuance, retries, sleeps, API routes, or DB writes.
+Read-only readiness inspection never debits quota, mutates token fields, or
+creates MD06 attempt markers.
 """
 from contextlib import contextmanager
+from dataclasses import dataclass
 import fcntl
 import hashlib
 import json
@@ -38,9 +41,36 @@ STATE_FILE = "kis-shared-state.json"
 LOCK_FILE = "kis-shared-state.lock"
 ISSUE_MARKER = "kis-ever-attempted-token.marker"
 
+TOKEN_USABLE = "TOKEN_USABLE"
+TOKEN_ISSUABLE = "TOKEN_ISSUABLE"
+TOKEN_ISSUE_GAP_ACTIVE = "TOKEN_ISSUE_GAP_ACTIVE"
+TOKEN_ISSUE_DENIED = "TOKEN_ISSUE_DENIED"
+TOKEN_STATE_UNAVAILABLE = "TOKEN_STATE_UNAVAILABLE"
+
+_READINESS_STATE_UNAVAILABLE = frozenset({
+    "KIS_SHARED_DIR_UNAVAILABLE", "KIS_SHARED_DIR_UNSAFE",
+    "KIS_SHARED_LOCK_UNAVAILABLE", "KIS_SHARED_LOCK_UNSAFE",
+    "KIS_SHARED_LOCK_BUSY", "KIS_SHARED_STATE_UNAVAILABLE",
+    "KIS_SHARED_STATE_INVALID", "KIS_SHARED_STATE_UNSAFE",
+    "KIS_SHARED_CLOCK_INVALID", "KIS_SHARED_CLOCK_ROLLBACK",
+    "KIS_SHARED_ISSUE_MARKER_UNAVAILABLE", "KIS_SHARED_ISSUE_MARKER_UNSAFE",
+})
+_READINESS_ISSUE_DENIED = frozenset({
+    "KIS_SHARED_STATE_LOST_AFTER_ISSUE", "KIS_SHARED_CREDENTIAL_MISMATCH",
+    "INVALID_KIS_CREDENTIALS",
+})
+
 
 class KisSharedStateError(KisReadOnlyError):
     """Only fixed status codes; never raw upstream or stored state."""
+
+
+@dataclass(frozen=True)
+class TokenReadiness:
+    """Non-secret readiness verdict for collectors. Never carries token values."""
+
+    code: str
+    gap_ends_at: float | None = None
 
 
 def _valid_token(value: object) -> bool:
@@ -247,6 +277,49 @@ class KisSharedState:
         state["requests"] = recent
         state["last_clock"] = now
         self._write(state)  # durable reservation BEFORE an outbound request
+
+    def inspect_token_readiness(
+        self, credentials: KisCredentials, *, allow_new_token: bool = False,
+    ) -> TokenReadiness:
+        """Read-only issueability check under flock. No HTTP, quota, or writes.
+
+        Usable cached tokens still require ≥1 remaining request slot for the
+        first quote. New issue keeps the existing ≥2-slot preflight. Cap
+        shortfall is DENIED (not GAP). Callers must still re-validate under
+        call_quote before any real issue or quote.
+        """
+        if not isinstance(credentials, KisCredentials):
+            return TokenReadiness(TOKEN_ISSUE_DENIED)
+        fingerprint = hashlib.sha256(credentials.appkey.encode("utf-8")).hexdigest()
+        try:
+            with self._lock():
+                state = self._read(fingerprint)
+                now = self._now(state)
+                token = state["token"]
+                needs_token = token is None or state["expires_at"] <= now + 60
+                recent_count = sum(ts > now - 86400 for ts in state["requests"])
+                if not needs_token:
+                    if recent_count + 1 > self._request_cap:
+                        return TokenReadiness(TOKEN_ISSUE_DENIED)
+                    return TokenReadiness(TOKEN_USABLE)
+                if recent_count + 2 > self._request_cap:
+                    return TokenReadiness(TOKEN_ISSUE_DENIED)
+                if not allow_new_token:
+                    return TokenReadiness(TOKEN_ISSUE_DENIED)
+                if state["last_token_attempt"] is not None \
+                        and now - state["last_token_attempt"] < MIN_TOKEN_ISSUE_GAP:
+                    return TokenReadiness(
+                        TOKEN_ISSUE_GAP_ACTIVE,
+                        gap_ends_at=float(state["last_token_attempt"]) + MIN_TOKEN_ISSUE_GAP,
+                    )
+                return TokenReadiness(TOKEN_ISSUABLE)
+        except KisSharedStateError as exc:
+            code = str(exc)
+            if code in _READINESS_STATE_UNAVAILABLE:
+                return TokenReadiness(TOKEN_STATE_UNAVAILABLE)
+            if code in _READINESS_ISSUE_DENIED:
+                return TokenReadiness(TOKEN_ISSUE_DENIED)
+            return TokenReadiness(TOKEN_STATE_UNAVAILABLE)
 
     def call_quote(
         self, credentials: KisCredentials, transport: Transport, *,
