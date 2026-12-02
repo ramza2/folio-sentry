@@ -485,20 +485,21 @@ Figma Make 시안 승인 이후에만 `AGENTS.md`와 `docs/API_CONTRACT.md`를 �
 - [x] 2026-12-01 first automatic KR/US collection PASS (inserted 60/62); SIG01 populated chart browser acceptance PASS.
 - [x] 2026-12-02 KR gap race diagnosed (`TOKEN_EXPIRED_BLOCKED_BY_24H_ISSUE_GAP`); marker reserved, zero inserts; do not delete marker.
 - [x] SIG01A pure reference-only indicator engine and synthetic tests: SMA5/20/60, EMA12/26, RSI14, MACD12/26/9, Bollinger20/2, volume SMA20/ratio, cross events. No eligibility promotion, no DB writes or external requests.
-- [ ] SIG01A CI/review/merge approval; SIG01B integrate validated scoped stored history, reference indicator DTO/API and chart view with explicit display gate. Future backend rollout must preserve scheduler and update backend image pin.
-- [ ] SIG02 reference strategy policy, buy/sell signal and alert design after live collection acceptance; no automatic orders.
+- [x] SIG01A CI/review/merge (PR #44); SIG01B scoped stored history + indicator API/UI shipped and activated under SIG01 production below.
+- [ ] Buy/sell trade-signal and alert design after quality/backtest policy decisions; no automatic orders.
 - [ ] NEWS01 and ALERT01.
 
 ## MD06D token readiness — 2026-12-02
 - [x] Option A design: readiness before marker, bounded in-window defer, under-lock re-check, `TOKEN_NOT_READY_*`, TimeoutStartSec aligned with MAX_DEFER.
 - [x] Review follow-up: usable-token ≥1-slot quota, under-lock noon/window re-check, timeout budget + in-container `timeout` leftover mitigation, residual MD05/KIS TOCTOU documented with `call_quote` fail-closed.
-- [ ] Draft PR CI/review; merge and MiniPC backend pin/rollout remain separate approvals. No live KIS/token issue, marker deletion, DB change, or timer edit in the code PR.
+- [x] PR #48 merge to `main@c84e230` and MiniPC pin/rollout with SIG02B (`FOLIOSENTRY_SIG02B_MD06D_DEPLOY_ACTIVATE_PASS`).
+- [ ] MD06D live repeat collection acceptance after the 2026-12-02 KR gap (markers preserved; no forced token issue).
 
 ## SIG01B reference chart integration
 - [x] SIG01A merged and postmerge CI #46359291310 passed.
 - [x] Implement independent default-off owner-only GET capability and combined history/indicator snapshot, stable 90-day calculation window for 30/90 display, frontend validation and optional overlays/panels/selected details.
-- [ ] SIG01B CI, review and merge.
-- [ ] SIG01 integrated isolated image build and approval-gated rollout with scheduler image pin coordination; keep MD05/MD07 and existing backup/collection policies.
+- [x] SIG01B CI, review and merge (PR #45).
+- [x] SIG01 integrated isolated image build and approval-gated rollout with scheduler image pin coordination; MD05/MD07 and backup/collection policies preserved.
 - [x] First automatic KR/US collection verification and indicator/chart browser acceptance (2026-12-01/02). Insufficient or unverified inputs must not be represented as signals.
 - [ ] Separate signal policy/quality gates, news and alerts.
 
@@ -515,5 +516,11 @@ Figma Make 시안 승인 이후에만 `AGENTS.md`와 `docs/API_CONTRACT.md`를 �
 - [x] Owner-only capability + assessment GET using the shared 90-day stored snapshot; default-off compose.sig02.yml.
 - [x] Real-instrument chart panel: Korean status, scores only when present, reasons/cautions/as-of, insufficient/stale hide scores; SIG01 chart preserved.
 - [x] Strict frontend response validation and synthetic backend/frontend tests; AGENTS/ROADMAP updated.
-- [ ] SIG02B CI/review/merge; approval-gated MiniPC rollout with MD05/MD07/SIG01 overlays preserved and scheduler image pin coordination.
-- [ ] Display activation and separately decide quality/backtest/notification policy. No automated orders or alerts in this step.
+- [x] SIG02B CI/review/merge (PR #47, main@8edb88f); MiniPC rollout with MD05/MD07/SIG01/SIG02 overlays and scheduler image pin coordination on `c84e230`.
+- [x] SIG02B display activation / browser acceptance PASS (prior session FAIL→relogin PASS; GET HTTP N/A).
+- [ ] Separately decide quality/backtest/notification policy. No automated orders or alerts in this step.
+
+## SIG03A reference data readiness — 2026-12-02
+- [x] Pure offline diagnostic: stored vs valid in-window counts; out-of-window vs structural `INVALID_SERIES`; requested window vs observation span; SIG02A min/lag + indicator contract; RAW-only; caller-owned instrument scope; theoretical sample upper bounds only; Samsung 60/59 window-exclusion and Apple 62/62 fixed-clock tests.
+- [ ] SIG03A Draft PR #49 CI/review follow-up; merge and any backtest permission remain separate approvals. No KIS/DB/deploy/API/UI in this step.
+- [ ] SIG03B historical evaluation engine (offline research replay; not API exposure); keep reference-only / trade/alert blocks unless separately approved.
