@@ -475,32 +475,37 @@ Figma Make 시안 승인 이후에만 `AGENTS.md`와 `docs/API_CONTRACT.md`를 �
 - [x] PR #43 CI/review/merge and MiniPC unit verification; installed disabled before activation.
 - [x] Owner approval for ongoing collection of registered active instruments and independent automatic token renewal.
 - [x] MD07 rollout/display activation; scheduler pin matches deployed backend and MD05 shared state retained.
-- [ ] Actual first scheduled KR/US collection, DB counts and browser chart acceptance; check empty/failure states.
+- [x] Actual first scheduled KR/US collection (2026-12-01) and SIG01 browser chart acceptance; 2026-12-02 KR gap failure recorded for MD06D.
 - [ ] Richer run history/correction policy, technical indicators and signal eligibility policy.
 
 ## MD07/MD06C operating activation and SIG01A — 2026-11-30
 - [x] PR #43 approved merge main@d4b8fb4; postmerge #46346331927 all 8 jobs PASS.
 - [x] MiniPC MD07 backend/frontend rollout, quality02 unchanged, history display active, anonymous history access denied, HTTPS/MD05 regression PASS.
 - [x] Scheduler units installed, local 7 tests PASS, KR/US timers enabled, automatic token renewal approved/enabled; exact backend image pin and backup timer preserved. FOLIOSENTRY_MD07_MD06C_DEPLOY_ACTIVATE_PASS.
-- [ ] 2026-12-01 first automatic KR/US collection and persisted actual OHLCV acceptance, inspect 2026-12-02; live KIS response/row coverage and populated chart not yet verified.
+- [x] 2026-12-01 first automatic KR/US collection PASS (inserted 60/62); SIG01 populated chart browser acceptance PASS.
+- [x] 2026-12-02 KR gap race diagnosed (`TOKEN_EXPIRED_BLOCKED_BY_24H_ISSUE_GAP`); marker reserved, zero inserts; do not delete marker.
 - [x] SIG01A pure reference-only indicator engine and synthetic tests: SMA5/20/60, EMA12/26, RSI14, MACD12/26/9, Bollinger20/2, volume SMA20/ratio, cross events. No eligibility promotion, no DB writes or external requests.
 - [ ] SIG01A CI/review/merge approval; SIG01B integrate validated scoped stored history, reference indicator DTO/API and chart view with explicit display gate. Future backend rollout must preserve scheduler and update backend image pin.
 - [ ] SIG02 reference strategy policy, buy/sell signal and alert design after live collection acceptance; no automatic orders.
 - [ ] NEWS01 and ALERT01.
+
+## MD06D token readiness — 2026-12-02
+- [x] Option A design: readiness before marker, bounded in-window defer, under-lock re-check, `TOKEN_NOT_READY_*`, TimeoutStartSec aligned with MAX_DEFER.
+- [ ] Draft PR CI/review; merge and MiniPC backend pin/rollout remain separate approvals. No live KIS/token issue, marker deletion, DB change, or timer edit in the code PR.
 
 ## SIG01B reference chart integration
 - [x] SIG01A merged and postmerge CI #46359291310 passed.
 - [x] Implement independent default-off owner-only GET capability and combined history/indicator snapshot, stable 90-day calculation window for 30/90 display, frontend validation and optional overlays/panels/selected details.
 - [ ] SIG01B CI, review and merge.
 - [ ] SIG01 integrated isolated image build and approval-gated rollout with scheduler image pin coordination; keep MD05/MD07 and existing backup/collection policies.
-- [ ] First automatic KR/US collection verification (2026-12-02 planned), actual indicator/chart browser acceptance. Insufficient or unverified inputs must not be represented as signals.
+- [x] First automatic KR/US collection verification and indicator/chart browser acceptance (2026-12-01/02). Insufficient or unverified inputs must not be represented as signals.
 - [ ] Separate signal policy/quality gates, news and alerts.
 
 ## SIG01 production and SIG02A research strategy
 - [x] SIG01B PR #45 merge and postmerge CI all 8 jobs PASS.
 - [x] SIG01 candidate permission correction, non-root offline checks, rollback images preserved.
 - [x] SIG01 owner-approved production deploy and display activation, FOLIOSENTRY_SIG01_DEPLOY_ACTIVATE_PASS; main 165f8e8, quality02 unchanged, scheduler image pin updated and exact next scheduled runs preserved.
-- [ ] First automatic KR/US stored history evidence and populated chart/indicator browser acceptance, planned 2026-12-02.
+- [x] First automatic KR/US stored history evidence and populated chart/indicator browser acceptance (2026-12-01/02).
 - [x] SIG02A pure deterministic reference trend assessment with explanatory scores, warmup/staleness and unconditional trade/alert block; synthetic tests written.
 - [x] SIG02A CI/review/merge (PR #46, main@55dbec4).
 - [ ] NEWS01 news integration, ALERT01 delivery and deduplication, end-to-end acceptance. No automated orders.

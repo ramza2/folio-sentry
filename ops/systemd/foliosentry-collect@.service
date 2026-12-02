@@ -7,5 +7,6 @@ Type=oneshot
 UMask=0077
 WorkingDirectory=%h/folio-sentry
 ExecStart=/usr/bin/python3 %h/folio-sentry/scripts/run-reference-collection.py --market %i --confirm-scheduled-collection
-TimeoutStartSec=15min
+# Must exceed MD06 MAX_DEFER_SECONDS (600) plus worst-case 15-target collect I/O.
+TimeoutStartSec=20min
 Restart=no

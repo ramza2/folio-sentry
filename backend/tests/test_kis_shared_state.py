@@ -12,6 +12,8 @@ from app.kis_readonly import (
 from app.kis_shared_state import (
     KisSharedState, KisSharedStateError, LOCK_FILE, STATE_FILE,
     MIN_TOKEN_ISSUE_GAP, MAX_HTTP_REQUESTS_24H, ISSUE_MARKER,
+    TOKEN_USABLE, TOKEN_ISSUABLE, TOKEN_ISSUE_GAP_ACTIVE,
+    TOKEN_ISSUE_DENIED, TOKEN_STATE_UNAVAILABLE,
 )
 from app.market_data import InstrumentIdentity
 
@@ -326,3 +328,85 @@ def test_cap_reserves_token_and_quote_before_issue(tmp_path):
     with pytest.raises(KisSharedStateError, match="KIS_SHARED_DAILY_CAP"):
         fetch(cli(gate, stub, issue=True))
     assert len(stub.calls) == 2
+
+
+def test_readiness_usable_without_mutation(tmp_path):
+    clock = Clock()
+    gate, directory = state(tmp_path, clock)
+    stub = Stub()
+    fetch(cli(gate, stub, issue=True))
+    before = (directory / STATE_FILE).read_bytes()
+    readiness = KisSharedState(directory, clock=clock).inspect_token_readiness(
+        KEY, allow_new_token=True)
+    assert readiness.code == TOKEN_USABLE and readiness.gap_ends_at is None
+    assert (directory / STATE_FILE).read_bytes() == before
+    assert stub.calls == [("POST", TOKEN_PATH), ("GET", KR_DAILY_PATH)]
+
+
+def test_readiness_gap_active_ops_boundary_no_mutation(tmp_path):
+    """Replay 2026-12-02 KR sub-second gap without HTTP or state writes."""
+    clock = Clock()
+    gate, directory = state(tmp_path, clock)
+    fetch(cli(gate, Stub(), issue=True))
+    issue_at = clock.value
+    saved = directory / STATE_FILE
+    data = json.loads(saved.read_text())
+    data["expires_at"] = issue_at + 86400 - 60
+    data["last_token_attempt"] = issue_at
+    saved.write_text(json.dumps(data, separators=(",", ":")))
+    before = saved.read_bytes()
+    clock.advance(86399.9)
+    readiness = KisSharedState(directory, clock=clock).inspect_token_readiness(
+        KEY, allow_new_token=True)
+    assert readiness.code == TOKEN_ISSUE_GAP_ACTIVE
+    assert readiness.gap_ends_at == pytest.approx(issue_at + MIN_TOKEN_ISSUE_GAP)
+    assert saved.read_bytes() == before
+    clock.advance(0.1)
+    ready = KisSharedState(directory, clock=clock).inspect_token_readiness(
+        KEY, allow_new_token=True)
+    assert ready.code == TOKEN_ISSUABLE and ready.gap_ends_at is None
+    assert saved.read_bytes() == before
+
+
+def test_readiness_denied_cap_and_flag(tmp_path):
+    clock = Clock()
+    gate, directory = state(tmp_path, clock)
+    fetch(cli(gate, Stub(), issue=True))
+    saved = directory / STATE_FILE
+    data = json.loads(saved.read_text())
+    data["token"] = None
+    data["expires_at"] = None
+    data["last_token_attempt"] = None
+    data["requests"] = [clock.value]
+    saved.write_text(json.dumps(data))
+    clock.advance(2)
+    small = KisSharedState(directory, clock=clock, request_cap=2)
+    assert small.inspect_token_readiness(KEY, allow_new_token=True).code == TOKEN_ISSUE_DENIED
+    assert KisSharedState(directory, clock=clock).inspect_token_readiness(
+        KEY, allow_new_token=False).code == TOKEN_ISSUE_DENIED
+
+
+def test_readiness_lock_busy_is_unavailable(tmp_path):
+    clock = Clock()
+    gate, directory = state(tmp_path, clock)
+    import fcntl
+    fd = os.open(directory / LOCK_FILE, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert gate.inspect_token_readiness(KEY, allow_new_token=True).code == (
+            TOKEN_STATE_UNAVAILABLE)
+    finally:
+        os.close(fd)
+
+
+def test_readiness_does_not_weaken_call_quote_too_soon(tmp_path):
+    clock = Clock()
+    gate, directory = state(tmp_path, clock)
+    stub = Stub(ttl=120)
+    fetch(cli(gate, stub, issue=True))
+    clock.advance(70)
+    assert gate.inspect_token_readiness(KEY, allow_new_token=True).code == (
+        TOKEN_ISSUE_GAP_ACTIVE)
+    with pytest.raises(KisSharedStateError, match="KIS_SHARED_TOKEN_ISSUE_TOO_SOON"):
+        fetch(cli(KisSharedState(directory, clock=clock), stub, issue=True))
+    assert stub.calls == [("POST", TOKEN_PATH), ("GET", KR_DAILY_PATH)]

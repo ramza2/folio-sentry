@@ -2,6 +2,10 @@
 
 Requires explicit operator enablement, migrated PostgreSQL, and the SAME
 private KIS state mount as manual MD05. No automatic retry, orders or signals.
+
+MD06D: inspect token readiness BEFORE durable attempt-marker reservation.
+When only the 24h issue gap blocks, allow one unlocked in-window defer up to
+MAX_DEFER_SECONDS, then re-check under the collector lock before marking.
 """
 import argparse
 from contextlib import contextmanager
@@ -12,6 +16,7 @@ import os
 from pathlib import Path
 import stat
 import time
+from typing import Callable
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -20,7 +25,10 @@ from sqlalchemy.orm import Session
 
 from app.database import get_engine
 from app.kis_readonly import KisCredentials, KisReadOnlyDailyProvider
-from app.kis_shared_state import KisSharedState
+from app.kis_shared_state import (
+    KisSharedState, TokenReadiness,
+    TOKEN_USABLE, TOKEN_ISSUABLE, TOKEN_ISSUE_GAP_ACTIVE,
+)
 from app.market_data import DailyBarBatch, InstrumentIdentity
 from app.portfolio_models import Instrument, TrackedInstrument
 from app.price_models import PriceBar
@@ -30,8 +38,11 @@ from app.price_quality import validate_reference_batch
 MAX_TARGETS = 15
 AUTO_REQUEST_CAP = 40
 LOOKBACK_DAYS = 89  # 90 calendar days inclusive; not guaranteed provider coverage
+# Single unlocked wait bound; systemd TimeoutStartSec must exceed this plus I/O.
+MAX_DEFER_SECONDS = 600
 ZONES = {"KR": "Asia/Seoul", "US": "America/New_York"}
 SCHEMA_REVISIONS = {"20261120_pricebar01", "20261123_quality01", "20261123_quality02"}
+READY_CODES = frozenset({TOKEN_USABLE, TOKEN_ISSUABLE})
 
 
 class CollectionError(RuntimeError):
@@ -59,17 +70,72 @@ def collection_window(market: str, now: datetime):
     return local.date(), end - timedelta(days=LOOKBACK_DAYS), end
 
 
+def window_end_instant(market: str, local_day):
+    """Exclusive local noon bound for the collection scheduling window."""
+    if market not in ZONES:
+        raise CollectionError("MD06_INVALID_MARKET")
+    return datetime(local_day.year, local_day.month, local_day.day, 12, 0, 0,
+                    tzinfo=ZoneInfo(ZONES[market]))
+
+
 def _private(info, kind, mode):
     return kind(info.st_mode) and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == mode
 
 
+def _map_not_ready(readiness: TokenReadiness) -> str:
+    if readiness.code == TOKEN_ISSUE_GAP_ACTIVE:
+        return "TOKEN_NOT_READY_GAP"
+    return "TOKEN_NOT_READY_DENIED"
+
+
+def resolve_token_readiness(
+    inspect: Callable[[], TokenReadiness],
+    *,
+    market: str,
+    window,
+    clock: Callable[[], datetime],
+    sleep: Callable[[float], None],
+    max_defer_seconds: int = MAX_DEFER_SECONDS,
+) -> str | None:
+    """Return None when ready to reserve; otherwise a TOKEN_NOT_READY_* status.
+
+    At most one unlocked sleep. Auth/state/cap denials are never deferred.
+    Does not create attempt markers and must not hold the collector lock.
+    """
+    if type(max_defer_seconds) is not int or not 0 < max_defer_seconds <= 3600:
+        raise CollectionError("MD06_INVALID_MAX_DEFER")
+    day, _, _ = window
+    readiness = inspect()
+    if readiness.code in READY_CODES:
+        return None
+    if readiness.code != TOKEN_ISSUE_GAP_ACTIVE or readiness.gap_ends_at is None:
+        return _map_not_ready(readiness)
+    now = clock()
+    now_ts = now.timestamp()
+    defer_deadline = min(window_end_instant(market, day).timestamp(),
+                         now_ts + max_defer_seconds)
+    if readiness.gap_ends_at > defer_deadline:
+        return "TOKEN_NOT_READY_GAP"
+    delay = readiness.gap_ends_at - now_ts
+    if delay > 0:
+        sleep(delay)
+    if collection_window(market, clock()) != window:
+        return "TOKEN_NOT_READY_DENIED"
+    readiness = inspect()
+    if readiness.code in READY_CODES:
+        return None
+    return _map_not_ready(readiness)
+
+
 @contextmanager
-def reserve_run(directory: Path, market: str, day):
+def reserve_run(directory: Path, market: str, day, *, before_marker=None):
     """Serialize collectors and persist one attempt per market/local date.
 
     Marker precedes network I/O, survives process failure; never removed or
-    retried automatically. Different markets share a collector lock; KIS
-    gate independently coordinates every HTTP request with manual MD05.
+    retried automatically. Optional before_marker runs after the collector
+    lock is held and may abort without creating a marker (TOCTOU re-check).
+    Different markets share a collector lock; KIS gate independently
+    coordinates every HTTP request with manual MD05.
     """
     if not directory.is_absolute() or not _private(directory.lstat(), stat.S_ISDIR, 0o700):
         raise CollectionError("MD06_STATE_DIRECTORY_UNSAFE")
@@ -85,6 +151,11 @@ def reserve_run(directory: Path, market: str, day):
         except BlockingIOError:
             yield False
             return
+        if before_marker is not None:
+            gate = before_marker()
+            if gate is not None:
+                yield gate
+                return
         marker = directory / f"md06-{market}-{day.isoformat()}.attempted"
         try:
             fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -142,7 +213,8 @@ def store_batch(engine, target: Target, batch: DailyBarBatch, now: datetime):
 
 
 def run_collection(market, *, clock, list_targets, provider_factory, store,
-                   state_dir, sleep=time.sleep):
+                   state_dir, sleep=time.sleep, token_readiness=None,
+                   max_defer_seconds=MAX_DEFER_SECONDS):
     """Dependency-injected bounded runner. Failure stops remaining requests."""
     window = collection_window(market, clock())
     if window is None:
@@ -155,9 +227,26 @@ def run_collection(market, *, clock, list_targets, provider_factory, store,
         raise CollectionError("MD06_TARGET_MARKET_MISMATCH")
     if not targets:
         return "NO_TARGETS", 0, 0, 0, 0
-    with reserve_run(state_dir, market, day) as reserved:
-        if not reserved:
+    before_marker = None
+    if token_readiness is not None:
+        blocked = resolve_token_readiness(
+            token_readiness, market=market, window=window, clock=clock,
+            sleep=sleep, max_defer_seconds=max_defer_seconds,
+        )
+        if blocked is not None:
+            return blocked, 0, 0, 0, 0
+
+        def before_marker():
+            readiness = token_readiness()
+            if readiness.code in READY_CODES:
+                return None
+            return _map_not_ready(readiness)
+
+    with reserve_run(state_dir, market, day, before_marker=before_marker) as reserved:
+        if reserved is False:
             return "ALREADY_ATTEMPTED_OR_BUSY", 0, 0, 0, 0
+        if reserved is not True:
+            return reserved, 0, 0, 0, 0
         attempts = inserted = unchanged = empty = 0
         try:
             provider = provider_factory()
@@ -203,20 +292,26 @@ def main(argv=None):
             return 0
         engine = get_engine()
         state_dir = Path(os.getenv("FOLIOSENTRY_KIS_SHARED_STATE_DIR", ""))
+        allow_new_token = os.getenv("FOLIOSENTRY_MD06_NEW_TOKEN_ISSUE_ALLOWED") == "yes"
+        # Credentials and readiness happen before marker reservation.
+        creds = KisCredentials.from_private_files(
+            os.getenv("FOLIOSENTRY_KIS_APPKEY_FILE", ""),
+            os.getenv("FOLIOSENTRY_KIS_APPSECRET_FILE", ""),
+        )
+        shared = KisSharedState(state_dir, request_cap=AUTO_REQUEST_CAP)
+
+        def token_readiness():
+            return shared.inspect_token_readiness(creds, allow_new_token=allow_new_token)
+
         def provider_factory():
-            creds = KisCredentials.from_private_files(
-                os.getenv("FOLIOSENTRY_KIS_APPKEY_FILE", ""),
-                os.getenv("FOLIOSENTRY_KIS_APPSECRET_FILE", ""),
-            )
             return KisReadOnlyDailyProvider(
-                creds, live_enabled=True,
-                shared_state=KisSharedState(state_dir, request_cap=AUTO_REQUEST_CAP),
-                allow_shared_token_issue=os.getenv("FOLIOSENTRY_MD06_NEW_TOKEN_ISSUE_ALLOWED") == "yes",
+                creds, live_enabled=True, shared_state=shared,
+                allow_shared_token_issue=allow_new_token,
             )
         status, attempts, inserted, unchanged, empty = run_collection(
             args.market, clock=clock, list_targets=lambda market: load_targets(engine, market),
             provider_factory=provider_factory, store=lambda t,b,n: store_batch(engine,t,b,n),
-            state_dir=state_dir,
+            state_dir=state_dir, token_readiness=token_readiness,
         )
         print(f"MD06_STATUS={status} ATTEMPTS={attempts} INSERTED={inserted} UNCHANGED={unchanged} EMPTY={empty}")
         return 1 if status == "STOPPED_ON_ERROR" else 0

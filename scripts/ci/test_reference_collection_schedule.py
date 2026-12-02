@@ -81,6 +81,14 @@ class ScheduleTest(unittest.TestCase):
         self.result = (0, "MD06_STATUS=ALREADY_ATTEMPTED_OR_BUSY ATTEMPTS=0 INSERTED=0 UNCHANGED=0 EMPTY=0")
         self.assertEqual(self.run_collection()[0], "ALREADY_ATTEMPTED_OR_BUSY")
 
+    def test_token_not_ready_statuses(self):
+        self.result = (0, "MD06_STATUS=TOKEN_NOT_READY_GAP ATTEMPTS=0 INSERTED=0 UNCHANGED=0 EMPTY=0")
+        self.assertEqual(self.run_collection(), (
+            "TOKEN_NOT_READY_GAP",
+            {"attempts": 0, "inserted": 0, "unchanged": 0, "empty": 0}, 0))
+        self.result = (0, "MD06_STATUS=TOKEN_NOT_READY_DENIED ATTEMPTS=0 INSERTED=0 UNCHANGED=0 EMPTY=0")
+        self.assertEqual(self.run_collection()[0], "TOKEN_NOT_READY_DENIED")
+
     def test_private_config_and_status(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
@@ -112,6 +120,9 @@ class ScheduleTest(unittest.TestCase):
         service = (ROOT / "ops/systemd/foliosentry-collect@.service").read_text()
         self.assertIn("Restart=no", service)
         self.assertIn("--confirm-scheduled-collection", service)
+        # Align with backend MAX_DEFER_SECONDS=600 plus collect headroom.
+        self.assertIn("TimeoutStartSec=20min", service)
+        self.assertGreaterEqual(20 * 60, 600)
 
 
 if __name__ == "__main__":

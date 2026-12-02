@@ -14,7 +14,8 @@ PROJECT = "foliosentry-prod"
 IMAGE = re.compile(r"sha256:[0-9a-f]{64}")
 CONTAINER = re.compile(r"[0-9a-f]{64}")
 RESULT = re.compile(
-    r"MD06_STATUS=(COMPLETE|STOPPED_ON_ERROR|NO_TARGETS|ALREADY_ATTEMPTED_OR_BUSY)"
+    r"MD06_STATUS=(COMPLETE|STOPPED_ON_ERROR|NO_TARGETS|ALREADY_ATTEMPTED_OR_BUSY|"
+    r"TOKEN_NOT_READY_GAP|TOKEN_NOT_READY_DENIED)"
     r" ATTEMPTS=([0-9]+) INSERTED=([0-9]+) UNCHANGED=([0-9]+) EMPTY=([0-9]+)"
 )
 KEYS = {"enabled", "allow_new_token", "backend_image"}

@@ -1,16 +1,22 @@
 """MD06 synthetic collector tests; no actual credentials, DB or KIS calls."""
 from dataclasses import replace
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
+from threading import Event, Thread
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import pytest
 
+from app.kis_shared_state import (
+    TokenReadiness, TOKEN_USABLE, TOKEN_ISSUABLE, TOKEN_ISSUE_GAP_ACTIVE,
+    TOKEN_ISSUE_DENIED, MIN_TOKEN_ISSUE_GAP,
+)
 from app.market_data import InstrumentIdentity, DailyBarCandidate, DailyBarBatch
 from app.md06_daily_collector import (
     Target, collection_window, reserve_run, run_collection, main,
-    CollectionError, MAX_TARGETS,
+    CollectionError, MAX_TARGETS, MAX_DEFER_SECONDS, resolve_token_readiness,
 )
 from app.price_quality import (
     validate_reference_batch, validate_batch, PriceBarQualityError,
@@ -18,6 +24,9 @@ from app.price_quality import (
 
 NOW = datetime(2026, 11, 24, 0, tzinfo=timezone.utc)
 KR = InstrumentIdentity("KR", "XKRX", "000001", "KRW")
+# Ops race: prior KR issue vs next-day KR timer (fixed Asia/Seoul clocks).
+OPS_ISSUE = datetime(2026, 12, 1, 7, 0, 1, 854000, tzinfo=ZoneInfo("Asia/Seoul"))
+OPS_RUN = datetime(2026, 12, 2, 7, 0, 1, 761000, tzinfo=ZoneInfo("Asia/Seoul"))
 
 
 def batch(identity=KR, day=date(2026, 11, 23)):
@@ -26,6 +35,28 @@ def batch(identity=KR, day=date(2026, 11, 23)):
         low=Decimal("90"), close=Decimal("105"), volume=123,
         price_basis="RAW", source="KIS", fetched_at=NOW,
     ),))
+
+
+def batch_at(day, fetched_at):
+    return DailyBarBatch(KR, (DailyBarCandidate(
+        session_date=day, open=Decimal("100"), high=Decimal("110"),
+        low=Decimal("90"), close=Decimal("105"), volume=123,
+        price_basis="RAW", source="KIS", fetched_at=fetched_at,
+    ),))
+
+
+class ControllableClock:
+    def __init__(self, value: datetime):
+        self.value = value
+
+    def __call__(self):
+        return self.value
+
+    def set(self, value: datetime):
+        self.value = value
+
+    def advance(self, seconds: float):
+        self.value = self.value + timedelta(seconds=seconds)
 
 
 def test_prior_market_dates_and_dst():
@@ -116,3 +147,181 @@ def test_default_off_before_db(monkeypatch):
     monkeypatch.delenv("FOLIOSENTRY_MD06_AUTO_COLLECT_ENABLED", raising=False)
     monkeypatch.setattr(module, "get_engine", lambda: pytest.fail("must not open DB"))
     assert main(["--market", "KR", "--confirm-reference-collection"]) == 2
+
+
+def test_gap_blocks_without_marker(tmp_path):
+    state = tmp_path / "private"
+    state.mkdir(mode=0o700)
+    gap_end = NOW.timestamp() + 3600
+    readiness = TokenReadiness(TOKEN_ISSUE_GAP_ACTIVE, gap_ends_at=gap_end)
+    result = run_collection(
+        "KR", clock=lambda: NOW, list_targets=lambda m: (Target(uuid4(), KR),),
+        provider_factory=lambda: pytest.fail("must not call provider"),
+        store=lambda *args: pytest.fail("must not store"), state_dir=state,
+        token_readiness=lambda: readiness, sleep=lambda *_: pytest.fail("no sleep"),
+        max_defer_seconds=60,
+    )
+    assert result == ("TOKEN_NOT_READY_GAP", 0, 0, 0, 0)
+    assert not any(state.glob("md06-*.attempted"))
+
+
+def test_denied_not_deferred(tmp_path):
+    state = tmp_path / "private"
+    state.mkdir(mode=0o700)
+    result = run_collection(
+        "KR", clock=lambda: NOW, list_targets=lambda m: (Target(uuid4(), KR),),
+        provider_factory=lambda: pytest.fail("must not call provider"),
+        store=lambda *args: pytest.fail("must not store"), state_dir=state,
+        token_readiness=lambda: TokenReadiness(TOKEN_ISSUE_DENIED),
+        sleep=lambda *_: pytest.fail("denied must not sleep"),
+    )
+    assert result == ("TOKEN_NOT_READY_DENIED", 0, 0, 0, 0)
+    assert not any(state.glob("md06-*.attempted"))
+
+
+def test_ops_race_defer_then_complete(tmp_path):
+    state = tmp_path / "private"
+    state.mkdir(mode=0o700)
+    clock = ControllableClock(OPS_RUN)
+    gap_end = OPS_ISSUE.timestamp() + MIN_TOKEN_ISSUE_GAP
+    assert gap_end - OPS_RUN.timestamp() == pytest.approx(0.093, abs=1e-6)
+    inspections = {"n": 0}
+    sleeps = []
+
+    def inspect():
+        inspections["n"] += 1
+        if clock().timestamp() < gap_end:
+            return TokenReadiness(TOKEN_ISSUE_GAP_ACTIVE, gap_ends_at=gap_end)
+        return TokenReadiness(TOKEN_ISSUABLE)
+
+    def sleep_hook(delay):
+        sleeps.append(delay)
+        clock.advance(delay)
+
+    def fetch(identity, start, end, basis):
+        assert end == date(2026, 12, 1) and basis == "RAW"
+        return batch_at(date(2026, 12, 1), clock())
+
+    result = run_collection(
+        "KR", clock=clock, list_targets=lambda m: (Target(uuid4(), KR),),
+        provider_factory=lambda: SimpleNamespace(fetch_daily=fetch),
+        store=lambda t, b, n: SimpleNamespace(inserted=1, unchanged=0),
+        state_dir=state, sleep=sleep_hook, token_readiness=inspect,
+    )
+    assert result == ("COMPLETE", 1, 1, 0, 0)
+    assert len(sleeps) == 1 and sleeps[0] == pytest.approx(0.093, abs=1e-6)
+    assert inspections["n"] >= 3  # preflight + post-defer + under-lock
+    assert (state / "md06-KR-2026-12-02.attempted").is_file()
+
+
+def test_gap_past_window_no_marker(tmp_path):
+    state = tmp_path / "private"
+    state.mkdir(mode=0o700)
+    # Local 11:59 with gap ending after noon → no defer, no marker.
+    late = datetime(2026, 12, 2, 11, 59, tzinfo=ZoneInfo("Asia/Seoul"))
+    gap_end = datetime(2026, 12, 2, 12, 30, tzinfo=ZoneInfo("Asia/Seoul")).timestamp()
+    result = run_collection(
+        "KR", clock=lambda: late, list_targets=lambda m: (Target(uuid4(), KR),),
+        provider_factory=lambda: pytest.fail("must not call"),
+        store=lambda *args: pytest.fail("must not store"), state_dir=state,
+        token_readiness=lambda: TokenReadiness(TOKEN_ISSUE_GAP_ACTIVE, gap_ends_at=gap_end),
+        sleep=lambda *_: pytest.fail("must not sleep past window"),
+        max_defer_seconds=MAX_DEFER_SECONDS,
+    )
+    assert result == ("TOKEN_NOT_READY_GAP", 0, 0, 0, 0)
+    assert not any(state.glob("md06-*.attempted"))
+
+
+def test_defer_releases_collector_lock(tmp_path):
+    state = tmp_path / "private"
+    state.mkdir(mode=0o700)
+    clock = ControllableClock(OPS_RUN)
+    gap_end = OPS_ISSUE.timestamp() + MIN_TOKEN_ISSUE_GAP
+    sleeping = Event()
+    resume = Event()
+    other_got_lock = {"ok": False}
+
+    def inspect():
+        if clock().timestamp() < gap_end:
+            return TokenReadiness(TOKEN_ISSUE_GAP_ACTIVE, gap_ends_at=gap_end)
+        return TokenReadiness(TOKEN_USABLE)
+
+    def sleep_hook(delay):
+        sleeping.set()
+        assert resume.wait(timeout=2)
+        clock.advance(delay)
+
+    def worker():
+        run_collection(
+            "KR", clock=clock, list_targets=lambda m: (Target(uuid4(), KR),),
+            provider_factory=lambda: SimpleNamespace(
+                fetch_daily=lambda *a: batch_at(date(2026, 12, 1), clock())),
+            store=lambda t, b, n: SimpleNamespace(inserted=1, unchanged=0),
+            state_dir=state, sleep=sleep_hook, token_readiness=inspect,
+        )
+
+    thread = Thread(target=worker)
+    thread.start()
+    assert sleeping.wait(timeout=2)
+    with reserve_run(state, "US", date(2026, 12, 2)) as reserved:
+        other_got_lock["ok"] = reserved is True
+    resume.set()
+    thread.join(timeout=2)
+    assert other_got_lock["ok"]
+    assert (state / "md06-KR-2026-12-02.attempted").is_file()
+    assert (state / "md06-US-2026-12-02.attempted").is_file()
+
+
+def test_before_marker_recheck_prevents_burn(tmp_path):
+    state = tmp_path / "private"
+    state.mkdir(mode=0o700)
+    states = [TokenReadiness(TOKEN_ISSUABLE), TokenReadiness(TOKEN_ISSUE_DENIED)]
+
+    def inspect():
+        return states.pop(0) if states else TokenReadiness(TOKEN_ISSUE_DENIED)
+
+    result = run_collection(
+        "KR", clock=lambda: NOW, list_targets=lambda m: (Target(uuid4(), KR),),
+        provider_factory=lambda: pytest.fail("must not call"),
+        store=lambda *args: pytest.fail("must not store"), state_dir=state,
+        token_readiness=inspect, sleep=lambda *_: None,
+    )
+    assert result == ("TOKEN_NOT_READY_DENIED", 0, 0, 0, 0)
+    assert not any(state.glob("md06-*.attempted"))
+
+
+def test_post_marker_error_still_stops(tmp_path):
+    state = tmp_path / "private"
+    state.mkdir(mode=0o700)
+    result = run_collection(
+        "KR", clock=lambda: NOW, list_targets=lambda m: (Target(uuid4(), KR),),
+        provider_factory=lambda: SimpleNamespace(
+            fetch_daily=lambda *a: (_ for _ in ()).throw(RuntimeError("x"))),
+        store=lambda *args: pytest.fail("must not store"), state_dir=state,
+        token_readiness=lambda: TokenReadiness(TOKEN_USABLE),
+    )
+    assert result == ("STOPPED_ON_ERROR", 1, 0, 0, 0)
+    assert run_collection(
+        "KR", clock=lambda: NOW, list_targets=lambda m: (Target(uuid4(), KR),),
+        provider_factory=lambda: pytest.fail("must not retry"),
+        store=lambda *args: pytest.fail("must not store"), state_dir=state,
+        token_readiness=lambda: TokenReadiness(TOKEN_USABLE),
+    )[0] == "ALREADY_ATTEMPTED_OR_BUSY"
+
+
+def test_resolve_token_readiness_single_defer():
+    clock = ControllableClock(OPS_RUN)
+    window = collection_window("KR", OPS_RUN)
+    gap_end = OPS_ISSUE.timestamp() + MIN_TOKEN_ISSUE_GAP
+    sleeps = []
+
+    def inspect():
+        if clock().timestamp() < gap_end:
+            return TokenReadiness(TOKEN_ISSUE_GAP_ACTIVE, gap_ends_at=gap_end)
+        return TokenReadiness(TOKEN_ISSUABLE)
+
+    assert resolve_token_readiness(
+        inspect, market="KR", window=window, clock=clock,
+        sleep=lambda d: (sleeps.append(d), clock.advance(d)),
+    ) is None
+    assert len(sleeps) == 1
