@@ -38,4 +38,4 @@ Existing `analysis_eligible()` hard stop remains in the path; changing eligibili
 No DB migration, MiniPC ops, KIS calls/tokens, API/UI wiring, trade signals, alerts, new dependencies, main merge, deploy, or SIG03C forward-return statistics in this step.
 
 ## Next
-**SIG03C** = forward-return / performance research statistics on top of replay cutoffs (separate approval; still reference-only unless redesigned). Optional later: owner-only API/UI exposure of replay (not this PR).
+**SIG03C** = forward close-change / performance research statistics on top of replay cutoffs (`docs/SIG03C_REFERENCE_BACKTEST_STATS.md`; separate approval; still reference-only unless redesigned). Optional later: owner-only API/UI exposure of replay (not this PR).

@@ -527,5 +527,10 @@ Figma Make 시안 승인 이후에만 `AGENTS.md`와 `docs/API_CONTRACT.md`를 �
 
 ## SIG03B historical reference replay — 2026-12-02
 - [x] Pure offline replay module: per-observation cutoff, max-90d RAW window, SIG03A structural diagnosis + SIG02A scoring reuse; theoretical upper bound vs successful replay count; retrospective/not-contemporaneous caveat; fail closed; score hide on insufficient; synthetic immutability / rolling-window / zero-volume / SIG02A exact-match tests.
-- [ ] SIG03B Draft PR CI/review; merge remains separate approval. No API/UI, DB migration, KIS, deploy, trade signals, or alerts in this step.
-- [ ] SIG03C forward-return / performance research stats (not in SIG03B).
+- [x] SIG03B PR #50 merge + hosted CI PASS (`main@5d3d7c2`). Still reference-only; no API/UI, trade signals, or alerts.
+- [ ] Any live promotion / notification policy remains a separate approval.
+
+## SIG03C reference backtest research stats — 2026-12-02
+- [x] Pure offline research stats on recomputed SIG03B cutoffs: Decimal close-change at 1/5/10/20 observation steps; per-bias + ALL_SCORED aggregates; directional hit rate (UP/DOWN only, flat in denominator); incomplete/zero-sample nulls; `MIN_SAMPLE_THRESHOLD=20` / `LOW_SAMPLE`; no significance or validation claims; evaluation/outcome separation; RAW close-change caveats.
+- [ ] SIG03C Draft PR CI/review; merge remains separate approval. No API/UI, DB migration, KIS, deploy, trade signals, or alerts in this step.
+- [ ] Optional later research API/UI exposure (separate approval; still reference-only unless redesigned).
