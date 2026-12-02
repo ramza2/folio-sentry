@@ -38,7 +38,9 @@ from app.price_quality import validate_reference_batch
 MAX_TARGETS = 15
 AUTO_REQUEST_CAP = 40
 LOOKBACK_DAYS = 89  # 90 calendar days inclusive; not guaranteed provider coverage
-# Single unlocked wait bound; systemd TimeoutStartSec must exceed this plus I/O.
+# Single unlocked wait bound. Budget vs host TimeoutStartSec=20min:
+#   MAX_DEFER (600) + 14×2s pacing (28) + 15×(quote+DB) headroom ≲ 15min;
+# wrapper uses an inner 19min kill so container work stops before systemd.
 MAX_DEFER_SECONDS = 600
 ZONES = {"KR": "Asia/Seoul", "US": "America/New_York"}
 SCHEMA_REVISIONS = {"20261120_pricebar01", "20261123_quality01", "20261123_quality02"}
@@ -227,7 +229,6 @@ def run_collection(market, *, clock, list_targets, provider_factory, store,
         raise CollectionError("MD06_TARGET_MARKET_MISMATCH")
     if not targets:
         return "NO_TARGETS", 0, 0, 0, 0
-    before_marker = None
     if token_readiness is not None:
         blocked = resolve_token_readiness(
             token_readiness, market=market, window=window, clock=clock,
@@ -236,11 +237,16 @@ def run_collection(market, *, clock, list_targets, provider_factory, store,
         if blocked is not None:
             return blocked, 0, 0, 0, 0
 
-        def before_marker():
-            readiness = token_readiness()
-            if readiness.code in READY_CODES:
-                return None
-            return _map_not_ready(readiness)
+    def before_marker():
+        # Noon and other window edges: fail closed without burning the day.
+        if collection_window(market, clock()) != window:
+            return "TOKEN_NOT_READY_DENIED"
+        if token_readiness is None:
+            return None
+        readiness = token_readiness()
+        if readiness.code in READY_CODES:
+            return None
+        return _map_not_ready(readiness)
 
     with reserve_run(state_dir, market, day, before_marker=before_marker) as reserved:
         if reserved is False:

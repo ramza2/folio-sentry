@@ -19,6 +19,12 @@ RESULT = re.compile(
     r" ATTEMPTS=([0-9]+) INSERTED=([0-9]+) UNCHANGED=([0-9]+) EMPTY=([0-9]+)"
 )
 KEYS = {"enabled", "allow_new_token", "backend_image"}
+# Stay under systemd TimeoutStartSec=20min. Inner `timeout` SIGTERM/KILL the
+# collector inside the container so a host-side kill of `docker exec` does not
+# leave orphan KIS/DB work (docker exec clients do not always propagate signals).
+WRAPPER_EXEC_TIMEOUT_SEC = 19 * 60
+KILL_GRACE_SEC = 30
+HOST_CLIENT_TIMEOUT_SEC = WRAPPER_EXEC_TIMEOUT_SEC + KILL_GRACE_SEC + 15
 
 
 def private(info, kind, mode):
@@ -43,9 +49,9 @@ def read_config(directory):
     return data
 
 
-def docker(args):
+def docker(args, timeout=None):
     return subprocess.run(["docker", *args], text=True, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, check=False)
+                          stderr=subprocess.DEVNULL, check=False, timeout=timeout)
 
 
 def checked(run, args):
@@ -75,12 +81,21 @@ def collect(market, config, run=docker):
         '{{index .Config.Labels "com.docker.compose.service"}}', cid])
     if check != "|".join((config["backend_image"], "healthy", expected_user, PROJECT, "backend")):
         raise ValueError("BACKEND_IDENTITY_MISMATCH")
-    result = run(["exec", "--user", expected_user,
+    exec_args = ["exec", "--user", expected_user,
         "-e", "FOLIOSENTRY_MD06_AUTO_COLLECT_ENABLED=yes",
         "-e", "FOLIOSENTRY_MD06_STORAGE_ENABLED=yes",
         "-e", "FOLIOSENTRY_MD06_NEW_TOKEN_ISSUE_ALLOWED=" + ("yes" if config["allow_new_token"] else "no"),
-        cid, "python", "-m", "app.md06_daily_collector", "--market", market,
-        "--confirm-reference-collection"])
+        cid, "timeout", f"--kill-after={KILL_GRACE_SEC}s", f"{WRAPPER_EXEC_TIMEOUT_SEC}s",
+        "python", "-m", "app.md06_daily_collector", "--market", market,
+        "--confirm-reference-collection"]
+    try:
+        result = run(exec_args, timeout=HOST_CLIENT_TIMEOUT_SEC)
+    except TypeError:
+        # Test fakes may only accept args; production docker() accepts timeout=.
+        result = run(exec_args)
+    except subprocess.TimeoutExpired:
+        # Host client timed out; inner timeout should already have stopped work.
+        return "REVIEW_REQUIRED", None, 1
     line = result.stdout.strip()
     match = RESULT.fullmatch(line)
     if match:
@@ -91,6 +106,7 @@ def collect(market, config, run=docker):
             return status, counts, result.returncode
     if result.returncode == 0 and line == "MD06_STATUS=OUTSIDE_WINDOW":
         return "OUTSIDE_WINDOW", None, 0
+    # timeout(1) exits 124/137 when it kills the child; treat as review, no echo.
     # Never echo unknown subprocess output (may include private values).
     return "REVIEW_REQUIRED", None, 1
 

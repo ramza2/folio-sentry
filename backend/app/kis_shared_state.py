@@ -283,7 +283,10 @@ class KisSharedState:
     ) -> TokenReadiness:
         """Read-only issueability check under flock. No HTTP, quota, or writes.
 
-        Callers must still re-validate under call_quote before any real issue.
+        Usable cached tokens still require ≥1 remaining request slot for the
+        first quote. New issue keeps the existing ≥2-slot preflight. Cap
+        shortfall is DENIED (not GAP). Callers must still re-validate under
+        call_quote before any real issue or quote.
         """
         if not isinstance(credentials, KisCredentials):
             return TokenReadiness(TOKEN_ISSUE_DENIED)
@@ -294,9 +297,11 @@ class KisSharedState:
                 now = self._now(state)
                 token = state["token"]
                 needs_token = token is None or state["expires_at"] <= now + 60
-                if not needs_token:
-                    return TokenReadiness(TOKEN_USABLE)
                 recent_count = sum(ts > now - 86400 for ts in state["requests"])
+                if not needs_token:
+                    if recent_count + 1 > self._request_cap:
+                        return TokenReadiness(TOKEN_ISSUE_DENIED)
+                    return TokenReadiness(TOKEN_USABLE)
                 if recent_count + 2 > self._request_cap:
                     return TokenReadiness(TOKEN_ISSUE_DENIED)
                 if not allow_new_token:

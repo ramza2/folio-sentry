@@ -386,6 +386,27 @@ def test_readiness_denied_cap_and_flag(tmp_path):
         KEY, allow_new_token=False).code == TOKEN_ISSUE_DENIED
 
 
+def test_readiness_usable_requires_one_quote_slot(tmp_path):
+    clock = Clock()
+    gate, directory = state(tmp_path, clock)
+    fetch(cli(gate, Stub(), issue=True))
+    saved = directory / STATE_FILE
+    data = json.loads(saved.read_text())
+    # Cached token still valid, but rolling cap full → DENIED, no mutation.
+    data["requests"] = [clock.value - i for i in range(MAX_HTTP_REQUESTS_24H)]
+    saved.write_text(json.dumps(data, separators=(",", ":")))
+    before = saved.read_bytes()
+    assert KisSharedState(directory, clock=clock).inspect_token_readiness(
+        KEY, allow_new_token=True).code == TOKEN_ISSUE_DENIED
+    assert saved.read_bytes() == before
+    # One free slot is enough for quote-only usable.
+    data = json.loads(before)
+    data["requests"] = data["requests"][1:]
+    saved.write_text(json.dumps(data, separators=(",", ":")))
+    assert KisSharedState(directory, clock=clock).inspect_token_readiness(
+        KEY, allow_new_token=False).code == TOKEN_USABLE
+
+
 def test_readiness_lock_busy_is_unavailable(tmp_path):
     clock = Clock()
     gate, directory = state(tmp_path, clock)

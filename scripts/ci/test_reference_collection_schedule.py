@@ -22,8 +22,9 @@ class ScheduleTest(unittest.TestCase):
         self.inspection = IMAGE + "|healthy|1000:1000|foliosentry-prod|backend"
         self.result = (0, "MD06_STATUS=COMPLETE ATTEMPTS=1 INSERTED=60 UNCHANGED=0 EMPTY=0")
 
-    def fake(self, args):
+    def fake(self, args, timeout=None):
         self.calls.append(args)
+        self.last_timeout = timeout
         if args[0] == "ps":
             rc, output = 0, CID
         elif args[0] == "inspect":
@@ -51,11 +52,14 @@ class ScheduleTest(unittest.TestCase):
             "-e", "FOLIOSENTRY_MD06_AUTO_COLLECT_ENABLED=yes",
             "-e", "FOLIOSENTRY_MD06_STORAGE_ENABLED=yes",
             "-e", "FOLIOSENTRY_MD06_NEW_TOKEN_ISSUE_ALLOWED=no", CID,
+            "timeout", "--kill-after=30s", "1140s",
             "python", "-m", "app.md06_daily_collector", "--market", "KR",
             "--confirm-reference-collection"])
+        self.assertEqual(self.last_timeout, schedule.HOST_CLIENT_TIMEOUT_SEC)
         self.config["allow_new_token"] = True
         self.run_collection("US")
         self.assertIn("FOLIOSENTRY_MD06_NEW_TOKEN_ISSUE_ALLOWED=yes", self.calls[-1])
+        self.assertIn("timeout", self.calls[-1])
 
     def test_wrong_image_or_unhealthy_never_exec(self):
         for inspection in (self.inspection.replace(IMAGE, "sha256:"+"9"*64),
@@ -88,6 +92,20 @@ class ScheduleTest(unittest.TestCase):
             {"attempts": 0, "inserted": 0, "unchanged": 0, "empty": 0}, 0))
         self.result = (0, "MD06_STATUS=TOKEN_NOT_READY_DENIED ATTEMPTS=0 INSERTED=0 UNCHANGED=0 EMPTY=0")
         self.assertEqual(self.run_collection()[0], "TOKEN_NOT_READY_DENIED")
+
+    def test_host_client_timeout_is_review_required(self):
+        def boom(args, timeout=None):
+            self.calls.append(args)
+            if args[0] in ("ps", "inspect"):
+                output = CID if args[0] == "ps" else self.inspection
+                return subprocess.CompletedProcess(args, 0, output)
+            raise subprocess.TimeoutExpired(cmd=args, timeout=timeout)
+        with patch.object(schedule.os, "geteuid", return_value=1000), patch.object(
+                schedule.os, "getegid", return_value=1000):
+            self.assertEqual(
+                schedule.collect("KR", self.config, boom),
+                ("REVIEW_REQUIRED", None, 1))
+        self.assertEqual(self.calls[-1][0], "exec")
 
     def test_private_config_and_status(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -123,6 +141,8 @@ class ScheduleTest(unittest.TestCase):
         # Align with backend MAX_DEFER_SECONDS=600 plus collect headroom.
         self.assertIn("TimeoutStartSec=20min", service)
         self.assertGreaterEqual(20 * 60, 600)
+        self.assertLess(schedule.WRAPPER_EXEC_TIMEOUT_SEC, 20 * 60)
+        self.assertEqual(schedule.WRAPPER_EXEC_TIMEOUT_SEC, 19 * 60)
 
 
 if __name__ == "__main__":

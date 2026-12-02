@@ -325,3 +325,71 @@ def test_resolve_token_readiness_single_defer():
         sleep=lambda d: (sleeps.append(d), clock.advance(d)),
     ) is None
     assert len(sleeps) == 1
+
+
+def test_noon_boundary_before_marker_no_burn(tmp_path):
+    """Exact local noon under collector lock aborts without marker."""
+    state = tmp_path / "private"
+    state.mkdir(mode=0o700)
+    start = datetime(2026, 12, 2, 11, 59, 30, tzinfo=ZoneInfo("Asia/Seoul"))
+    noon = datetime(2026, 12, 2, 12, 0, 0, tzinfo=ZoneInfo("Asia/Seoul"))
+    clock = ControllableClock(start)
+    assert collection_window("KR", noon) is None
+    calls = {"n": 0}
+
+    def inspect_then_noon():
+        calls["n"] += 1
+        # Unlocked readiness still inside window; advance to noon before lock.
+        if calls["n"] == 1:
+            clock.set(noon)
+        return TokenReadiness(TOKEN_USABLE)
+
+    result = run_collection(
+        "KR", clock=clock, list_targets=lambda m: (Target(uuid4(), KR),),
+        provider_factory=lambda: pytest.fail("must not call"),
+        store=lambda *args: pytest.fail("must not store"), state_dir=state,
+        token_readiness=inspect_then_noon, sleep=lambda *_: pytest.fail("no sleep"),
+    )
+    assert result == ("TOKEN_NOT_READY_DENIED", 0, 0, 0, 0)
+    assert not any(state.glob("md06-*.attempted"))
+
+
+def test_window_change_under_lock_without_token_gate(tmp_path):
+    state = tmp_path / "private"
+    state.mkdir(mode=0o700)
+    start = datetime(2026, 12, 2, 11, 50, tzinfo=ZoneInfo("Asia/Seoul"))
+    clock = ControllableClock(start)
+    # No token_readiness: window re-check still runs under lock before marker.
+    # Mutate clock by replacing before_marker path via racing... use reserve_run
+    # directly is covered elsewhere; here advance inside list_targets after window.
+    seen = {"targets": False}
+
+    def list_targets(market):
+        seen["targets"] = True
+        clock.set(datetime(2026, 12, 2, 12, 0, 0, tzinfo=ZoneInfo("Asia/Seoul")))
+        return (Target(uuid4(), KR),)
+
+    # Window at call start uses start time; after targets clock is noon.
+    # run_collection captures window at beginning from start — but list_targets
+    # advances clock before before_marker. before_marker must deny.
+    clock.set(start)
+    result = run_collection(
+        "KR", clock=clock, list_targets=list_targets,
+        provider_factory=lambda: pytest.fail("must not call"),
+        store=lambda *args: pytest.fail("must not store"), state_dir=state,
+    )
+    assert seen["targets"] and result == ("TOKEN_NOT_READY_DENIED", 0, 0, 0, 0)
+    assert not any(state.glob("md06-*.attempted"))
+
+
+def test_cap_denied_does_not_create_marker(tmp_path):
+    state = tmp_path / "private"
+    state.mkdir(mode=0o700)
+    result = run_collection(
+        "KR", clock=lambda: NOW, list_targets=lambda m: (Target(uuid4(), KR),),
+        provider_factory=lambda: pytest.fail("must not call"),
+        store=lambda *args: pytest.fail("must not store"), state_dir=state,
+        token_readiness=lambda: TokenReadiness(TOKEN_ISSUE_DENIED),
+    )
+    assert result == ("TOKEN_NOT_READY_DENIED", 0, 0, 0, 0)
+    assert not any(state.glob("md06-*.attempted"))

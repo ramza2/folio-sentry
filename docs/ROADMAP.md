@@ -491,6 +491,7 @@ Figma Make 시안 승인 이후에만 `AGENTS.md`와 `docs/API_CONTRACT.md`를 �
 
 ## MD06D token readiness — 2026-12-02
 - [x] Option A design: readiness before marker, bounded in-window defer, under-lock re-check, `TOKEN_NOT_READY_*`, TimeoutStartSec aligned with MAX_DEFER.
+- [x] Review follow-up: usable-token ≥1-slot quota, under-lock noon/window re-check, timeout budget + in-container `timeout` leftover mitigation, residual MD05/KIS TOCTOU documented with `call_quote` fail-closed.
 - [ ] Draft PR CI/review; merge and MiniPC backend pin/rollout remain separate approvals. No live KIS/token issue, marker deletion, DB change, or timer edit in the code PR.
 
 ## SIG01B reference chart integration

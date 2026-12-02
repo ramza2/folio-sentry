@@ -7,6 +7,7 @@ Type=oneshot
 UMask=0077
 WorkingDirectory=%h/folio-sentry
 ExecStart=/usr/bin/python3 %h/folio-sentry/scripts/run-reference-collection.py --market %i --confirm-scheduled-collection
-# Must exceed MD06 MAX_DEFER_SECONDS (600) plus worst-case 15-target collect I/O.
+# Must exceed MD06 MAX_DEFER_SECONDS (600) + 15-target I/O. Wrapper also runs
+# in-container timeout 19min so docker-exec leftovers are SIGTERM'd first.
 TimeoutStartSec=20min
 Restart=no
