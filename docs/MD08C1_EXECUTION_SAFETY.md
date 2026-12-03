@@ -73,14 +73,15 @@ Related: `docs/MD08A_LONG_HISTORY_ACQUISITION.md`,
 
 | Gate | Owner | Status in C1 |
 |------|-------|--------------|
-| Finite **in-flight** transport timeout (cancel/abort mid-body) | MD08C2 adapter | **Implemented in MD08C2** (see `docs/MD08C2_COLLECTOR_PERSISTENCE.md`) |
+| Finite **in-flight** transport timeout + cancel/worker termination | MD08C2 adapter | **Implemented in MD08C2** (synthetic + local mock HTTP; see `docs/MD08C2_COLLECTOR_PERSISTENCE.md`) |
 | Process **hard timeout** around collector invocation | MD08C3 CLI/systemd | **Required, not implemented** |
+| Live `KisHttpsTransport` / MiniPC enablement | C3 + ops approval | **Blocked in C2** until C3 |
 | C1 `_TimeoutTransport` pre-call deadline check | C1 | Synthetic only; **not** mid-request enforcement |
 
 `LIVE_ACTIVATION_REQUIRES_C2_C3_TIMEOUTS=True` documents the policy.
-C2 alone must **not** authorize live. Do **not** enable MiniPC live
-long-history collection until C3 timeout + ops wiring are implemented and
-separately approved.
+C2 alone must **not** authorize live; timeout constants alone never PASS live
+HTTPS. Do **not** enable MiniPC live long-history collection until C3 timeout
++ ops wiring are implemented and separately approved.
 
 ---
 

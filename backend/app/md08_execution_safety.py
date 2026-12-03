@@ -389,6 +389,10 @@ class Md08ExecutionSafetyController:
         if self._owner_thread_id != threading.get_ident():
             raise ExecutionSafetyError("MD08_EXEC_LOCK_OWNER_MISMATCH")
 
+    def require_lock_owner(self) -> None:
+        """Public ownership check for MD08C2 pre-persist revalidation."""
+        self._require_owner()
+
     def _require_approval_match(self, job: JobRecord) -> None:
         if self._approval is None:
             raise ExecutionSafetyError("MD08_EXEC_APPROVAL_REQUIRED")

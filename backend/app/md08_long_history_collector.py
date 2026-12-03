@@ -1,23 +1,32 @@
 """MD08C2: long-history collector adapter + persistence (default OFF).
 
 Builds on MD08C1 ``Md08ExecutionSafetyController``. Provides:
-- Finite **in-flight** KIS transport timeouts (connect/response/body + overall)
-- Pilot-only DB identity binding (005930/XKRX/KRW, AAPL/XNAS/USD) to fixed 365d plan
+- Finite **in-flight** transport timeouts with **cancel + worker termination**
+  before returning (shared flock must not release while outbound worker lives)
+- Explicit synthetic/test transport contract; **KisHttpsTransport blocked until C3**
+- Pilot-only DB identity binding (005930/XKRX/KRW, AAPL/XNAS/USD) to fixed 365d
+- Pre-HTTP + pre-persist identity/active checks; hold_lock revalidation before DB
 - Parse/validate → reference PriceBar persist → DbCommitProof / ConflictFailureRef
 
 No CLI/ops wiring (MD08C3). No live KIS/token/ops/DB migration by merge alone.
 C2 timeout alone does **not** authorize live activation — C3 process hard timeout
-and real ops wiring remain required.
+and real ops wiring remain required. ``live_activation_timeouts_ready`` constants
+alone are never a live PASS.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
+from http.client import HTTPConnection
+import json
 from typing import Callable, Literal, Mapping, Protocol
 from uuid import UUID
 import threading
 import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.kis_readonly import KisCredentials, KisHttpsTransport, Transport
@@ -53,20 +62,25 @@ from app.md08_progress_store import (
     ProgressStoreError,
     instrument_key,
 )
+from app.portfolio_models import Instrument
 from app.price_quality import PriceBarQualityError, validate_reference_batch
 from app.price_repository import PriceBarStorageError, PriceBarWriteResult, insert_reference_daily_batch
 
 POLICY_VERSION = "MD08C2_COLLECTOR_V1"
 
-# C2 delivers finite in-flight transport timeout. C1 pre-call check alone is NOT enough.
+# C2 delivers finite in-flight transport timeout+cancel. C1 pre-call alone is NOT enough.
 C2_FINITE_TRANSPORT_TIMEOUT_IMPLEMENTED = True
 # C3 process hard timeout still required before any live MiniPC activation.
 C3_PROCESS_HARD_TIMEOUT_IMPLEMENTED = False
+# Constant flags alone never authorize live HTTPS / ops activation.
+LIVE_HTTPS_AUTHORIZED_BY_CONSTANTS_ALONE = False
 
 DEFAULT_CONNECT_TIMEOUT_SECONDS = 5.0
 DEFAULT_RESPONSE_TIMEOUT_SECONDS = 10.0
 DEFAULT_BODY_TIMEOUT_SECONDS = 10.0
 DEFAULT_OVERALL_TIMEOUT_SECONDS = DEFAULT_TRANSPORT_TIMEOUT_SECONDS  # 15.0
+# After cancel, wait for worker exit before returning (flock safety).
+WORKER_TERMINATION_GRACE_SECONDS = 5.0
 
 # Fixed pilot DB identities — arbitrary instrument/exchange/span forbidden.
 PILOT_DB_IDENTITIES: Mapping[str, InstrumentIdentity] = {
@@ -115,6 +129,8 @@ class WindowCollectionResult:
         "COVERAGE_STOP",
     ]
     progress: ProgressRecord
+    # FakeStore/synthetic empty_commit is never a verified database commit proof.
+    empty_commit_is_verified_db_commit: Literal[False] = False
 
 
 class SessionFactory(Protocol):
@@ -126,7 +142,11 @@ class InstrumentResolver(Protocol):
 
 
 class PersistBatch(Protocol):
-    """Caller-owned persist. Must commit on success; raise PriceBarStorageError on conflict."""
+    """Caller-owned persist. Must commit on success; raise PriceBarStorageError on conflict.
+
+    FakeStore callbacks are **synthetic** and must not be cited as PostgreSQL
+    commit/rollback proof. Real DB proof lives in isolated folio_ci CI only.
+    """
 
     def __call__(
         self,
@@ -138,13 +158,32 @@ class PersistBatch(Protocol):
 
 
 class EmptyCommit(Protocol):
-    """Commit an empty unit of work for empty-window advance proofs."""
+    """Explicit empty-window unit-of-work. No silent no-op default.
+
+    Real path: open Session + begin/commit. Synthetic tests must pass an
+    explicit EmptyCommit; FakeStore empty_commit is not a DB proof.
+    """
 
     def __call__(self) -> None: ...
 
 
+class CancellableTransport(Protocol):
+    """Transport that can force-end an in-flight call so the worker thread exits."""
+
+    md08c2_synthetic_transport: Literal[True]
+    md08c2_cancellable: Literal[True]
+
+    def cancel_in_flight(self) -> None: ...
+
+    def __call__(
+        self, method: str, path: str, headers: Mapping[str, str],
+        params: Mapping[str, str] | None = None,
+        body: Mapping[str, str] | None = None,
+    ) -> Mapping[str, object]: ...
+
+
 def live_activation_timeouts_ready() -> bool:
-    """True only when C2 in-flight + C3 process hard timeouts are both implemented."""
+    """Both timeout gates implemented — still NOT ops/live HTTPS authorization."""
     return (
         C2_FINITE_TRANSPORT_TIMEOUT_IMPLEMENTED
         and C3_PROCESS_HARD_TIMEOUT_IMPLEMENTED
@@ -153,11 +192,21 @@ def live_activation_timeouts_ready() -> bool:
     )
 
 
+def ops_live_https_authorized() -> bool:
+    """Live KisHttpsTransport / MiniPC activation. Constants alone never PASS."""
+    if LIVE_HTTPS_AUTHORIZED_BY_CONSTANTS_ALONE:
+        return False
+    # C3 + separate ops wiring required; C2 alone insufficient.
+    return False
+
+
 def assert_c2_does_not_alone_authorize_live() -> None:
-    if C2_FINITE_TRANSPORT_TIMEOUT_IMPLEMENTED and not C3_PROCESS_HARD_TIMEOUT_IMPLEMENTED:
-        return  # expected: C2 alone insufficient
-    if live_activation_timeouts_ready():
+    if ops_live_https_authorized():
         raise CollectorError("MD08_C2_LIVE_GATE_UNEXPECTED")
+    if C2_FINITE_TRANSPORT_TIMEOUT_IMPLEMENTED and not C3_PROCESS_HARD_TIMEOUT_IMPLEMENTED:
+        return
+    if live_activation_timeouts_ready() and not ops_live_https_authorized():
+        return  # timeouts ready ≠ live authorized
 
 
 def bind_pilot_instrument(
@@ -191,18 +240,132 @@ def bind_pilot_instrument(
     )
 
 
+def require_synthetic_transport(transport: object) -> None:
+    """Reject live KisHttpsTransport until C3 + ops authorization."""
+    if isinstance(transport, KisHttpsTransport):
+        raise CollectorError("MD08_C2_LIVE_HTTPS_BLOCKED_UNTIL_C3")
+    if isinstance(transport, FiniteInFlightTransport):
+        require_synthetic_transport(transport.inner)
+        return
+    if ops_live_https_authorized():
+        raise CollectorError("MD08_C2_LIVE_GATE_UNEXPECTED")
+    if not getattr(transport, "md08c2_synthetic_transport", False):
+        raise CollectorError("MD08_C2_SYNTHETIC_TRANSPORT_REQUIRED")
+
+
+class CooperativeCancelTransport:
+    """Synthetic transport wrapper: cancel sets an event the inner may observe."""
+
+    md08c2_synthetic_transport: Literal[True] = True
+    md08c2_cancellable: Literal[True] = True
+
+    def __init__(self, inner: Transport, *, cancel_event: threading.Event | None = None):
+        if isinstance(inner, KisHttpsTransport):
+            raise CollectorError("MD08_C2_LIVE_HTTPS_BLOCKED_UNTIL_C3")
+        if not getattr(inner, "md08c2_synthetic_transport", False):
+            raise CollectorError("MD08_C2_SYNTHETIC_TRANSPORT_REQUIRED")
+        self._inner = inner
+        self.cancel_event = cancel_event or threading.Event()
+        attach = getattr(inner, "attach_cancel_event", None)
+        if callable(attach):
+            attach(self.cancel_event)
+
+    def cancel_in_flight(self) -> None:
+        self.cancel_event.set()
+        cancel = getattr(self._inner, "cancel_in_flight", None)
+        if callable(cancel):
+            cancel()
+
+    def __call__(self, method, path, headers, params=None, body=None):
+        if self.cancel_event.is_set():
+            raise CollectorError("MD08_C2_TRANSPORT_CANCELLED")
+        return self._inner(method, path, headers, params=params, body=body)
+
+
+class CancellableLoopbackHttpTransport:
+    """Loopback-only HTTP client with owned connection close on cancel.
+
+    For local mock-server tests (delayed headers/body/trickle). Not KIS live.
+    """
+
+    md08c2_synthetic_transport: Literal[True] = True
+    md08c2_cancellable: Literal[True] = True
+
+    def __init__(self, host: str, port: int, *, timeout: float = 15.0):
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            raise CollectorError("MD08_C2_LOOPBACK_HOST_REQUIRED")
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise CollectorError("MD08_C2_LOOPBACK_PORT_INVALID")
+        if type(timeout) not in (int, float) or timeout <= 0:
+            raise CollectorError("MD08_C2_TRANSPORT_TIMEOUT_INVALID")
+        self._host = host
+        self._port = port
+        self._timeout = float(timeout)
+        self._lock = threading.Lock()
+        self._conn: HTTPConnection | None = None
+        self._cancelled = False
+
+    def cancel_in_flight(self) -> None:
+        with self._lock:
+            self._cancelled = True
+            conn = self._conn
+            self._conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def __call__(self, method, path, headers, params=None, body=None):
+        with self._lock:
+            if self._cancelled:
+                raise CollectorError("MD08_C2_TRANSPORT_CANCELLED")
+            conn = HTTPConnection(self._host, self._port, timeout=self._timeout)
+            self._conn = conn
+        try:
+            query = ("?" + urlencode(params)) if params else ""
+            payload = json.dumps(body).encode("utf-8") if body is not None else None
+            conn.request(method, path + query, body=payload, headers=dict(headers))
+            reply = conn.getresponse()
+            if reply.status != 200:
+                raise CollectorError("MD08_C2_TRANSPORT_FAILED")
+            raw = reply.read(512 * 1024 + 1)
+            if len(raw) > 512 * 1024:
+                raise CollectorError("MD08_C2_TRANSPORT_FAILED")
+            value = json.loads(raw)
+            if not isinstance(value, dict):
+                raise CollectorError("MD08_C2_TRANSPORT_FAILED")
+            return value
+        except CollectorError:
+            raise
+        except (OSError, TimeoutError, ValueError, HTTPError, URLError, json.JSONDecodeError):
+            if self._cancelled:
+                raise CollectorError("MD08_C2_TRANSPORT_CANCELLED") from None
+            raise CollectorError("MD08_C2_TRANSPORT_FAILED") from None
+        finally:
+            with self._lock:
+                self._conn = None
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 class FiniteInFlightTransport:
-    """Real in-flight finite timeout — NOT the C1 pre-call-only deadline check.
+    """In-flight finite timeout with cancel + worker termination before return.
 
-    Enforces connect / response / body phase caps and an overall monotonic
-    deadline **during** the transport call (worker join). Starting before the
-    deadline but exceeding it mid-call raises ``MD08_C2_TRANSPORT_TIMEOUT``.
+    Unlike C1 ``_TimeoutTransport`` (pre-call only), this wrapper:
+    1. Caps overall monotonic deadline during the call,
+    2. On overrun calls ``cancel_in_flight`` on a cancellable synthetic transport,
+    3. **Waits until the worker thread exits** before raising — so callers must
+       not release shared KIS/MD06 flocks while an outbound worker is still alive.
 
-    C1 ``_TimeoutTransport`` alone must never be treated as this gate PASS.
+    Live ``KisHttpsTransport`` is rejected until C3 + ops authorization.
     """
 
     c2_finite_in_flight_timeout: Literal[True] = True
     c1_precall_only_insufficient: Literal[True] = True
+    md08c2_synthetic_transport: Literal[True] = True
 
     def __init__(
         self,
@@ -213,18 +376,19 @@ class FiniteInFlightTransport:
         response_timeout: float = DEFAULT_RESPONSE_TIMEOUT_SECONDS,
         body_timeout: float = DEFAULT_BODY_TIMEOUT_SECONDS,
         mono_clock: Callable[[], float] = time.monotonic,
+        termination_grace_seconds: float = WORKER_TERMINATION_GRACE_SECONDS,
     ):
-        for name, value in (
-            ("connect", connect_timeout),
-            ("response", response_timeout),
-            ("body", body_timeout),
-            ("deadline", overall_deadline_mono),
-        ):
+        require_synthetic_transport(inner)
+        if not getattr(inner, "md08c2_cancellable", False):
+            raise CollectorError("MD08_C2_TRANSPORT_NOT_CANCELLABLE")
+        for value in (connect_timeout, response_timeout, body_timeout, overall_deadline_mono):
             if type(value) not in (int, float) or value != value:
                 raise CollectorError("MD08_C2_TRANSPORT_TIMEOUT_INVALID")
             if value == float("inf") or value == float("-inf"):
                 raise CollectorError("MD08_C2_TRANSPORT_TIMEOUT_INVALID")
         if connect_timeout <= 0 or response_timeout <= 0 or body_timeout <= 0:
+            raise CollectorError("MD08_C2_TRANSPORT_TIMEOUT_INVALID")
+        if type(termination_grace_seconds) not in (int, float) or termination_grace_seconds <= 0:
             raise CollectorError("MD08_C2_TRANSPORT_TIMEOUT_INVALID")
         self._inner = inner
         self._deadline = float(overall_deadline_mono)
@@ -232,7 +396,8 @@ class FiniteInFlightTransport:
         self._response = float(response_timeout)
         self._body = float(body_timeout)
         self._mono = mono_clock
-        # Expose phase caps for tests / ops introspection (counts only).
+        self._grace = float(termination_grace_seconds)
+        self._worker_alive_after_timeout = False
         self.phase_timeouts = {
             "connect": self._connect,
             "response": self._response,
@@ -240,31 +405,47 @@ class FiniteInFlightTransport:
         }
 
     @property
+    def inner(self) -> Transport:
+        return self._inner
+
+    @property
     def remaining_seconds(self) -> float:
         return self._deadline - self._mono()
 
+    @property
+    def worker_terminated_after_timeout(self) -> bool:
+        """True when a timeout path confirmed the worker thread exited."""
+        return not self._worker_alive_after_timeout
+
+    def cancel_in_flight(self) -> None:
+        cancel = getattr(self._inner, "cancel_in_flight", None)
+        if callable(cancel):
+            cancel()
+
+    def _wait_worker_exit(self, thread: threading.Thread) -> bool:
+        """Return True if worker exited; False if still alive after grace."""
+        deadline = self._mono() + self._grace
+        while thread.is_alive() and self._mono() < deadline:
+            self.cancel_in_flight()
+            thread.join(timeout=min(0.1, max(deadline - self._mono(), 0.0)))
+        return not thread.is_alive()
+
     def __call__(self, method, path, headers, params=None, body=None):
+        require_synthetic_transport(self._inner)
         remaining = self.remaining_seconds
         if remaining <= 0:
             raise CollectorError("MD08_C2_TRANSPORT_TIMEOUT")
-        # Overall deadline bounds every phase; never exceed remaining wall.
         phase_cap = min(self._connect, self._response, self._body, remaining)
         if phase_cap <= 0:
             raise CollectorError("MD08_C2_TRANSPORT_TIMEOUT")
-
-        # Propagate socket-level timeout to urllib-style transports when present.
-        if isinstance(self._inner, KisHttpsTransport):
-            # Rebuild with capped timeout — KisHttpsTransport validates 1..15.
-            capped = max(1.0, min(15.0, phase_cap))
-            inner: Transport = KisHttpsTransport(timeout=capped)
-        else:
-            inner = self._inner
 
         box: dict[str, object] = {}
 
         def worker() -> None:
             try:
-                box["result"] = inner(method, path, headers, params=params, body=body)
+                box["result"] = self._inner(
+                    method, path, headers, params=params, body=body,
+                )
             except Exception as exc:  # noqa: BLE001 — re-raised on join side
                 box["error"] = exc
 
@@ -272,7 +453,13 @@ class FiniteInFlightTransport:
         thread.start()
         thread.join(timeout=remaining)
         if thread.is_alive():
-            # In-flight overrun: do not wait forever. Worker is daemon.
+            self.cancel_in_flight()
+            exited = self._wait_worker_exit(thread)
+            if not exited:
+                self._worker_alive_after_timeout = True
+                # Must not return while worker lives — flock release would race.
+                raise CollectorError("MD08_C2_TRANSPORT_WORKER_NOT_TERMINATED")
+            self._worker_alive_after_timeout = False
             raise CollectorError("MD08_C2_TRANSPORT_TIMEOUT")
         if self._mono() > self._deadline:
             raise CollectorError("MD08_C2_TRANSPORT_TIMEOUT")
@@ -296,9 +483,16 @@ def wrap_finite_in_flight(
     response_timeout: float = DEFAULT_RESPONSE_TIMEOUT_SECONDS,
     body_timeout: float = DEFAULT_BODY_TIMEOUT_SECONDS,
     mono_clock: Callable[[], float] = time.monotonic,
+    termination_grace_seconds: float = WORKER_TERMINATION_GRACE_SECONDS,
 ) -> FiniteInFlightTransport:
+    require_synthetic_transport(inner)
+    if isinstance(inner, KisHttpsTransport):
+        raise CollectorError("MD08_C2_LIVE_HTTPS_BLOCKED_UNTIL_C3")
     if type(overall_timeout_seconds) not in (int, float) or overall_timeout_seconds <= 0:
         raise CollectorError("MD08_C2_TRANSPORT_TIMEOUT_INVALID")
+    # Ensure cancellable: wrap non-cancellable synthetics with CooperativeCancel.
+    if not getattr(inner, "md08c2_cancellable", False):
+        inner = CooperativeCancelTransport(inner)
     deadline = mono_clock() + float(overall_timeout_seconds)
     return FiniteInFlightTransport(
         inner,
@@ -307,6 +501,7 @@ def wrap_finite_in_flight(
         response_timeout=response_timeout,
         body_timeout=body_timeout,
         mono_clock=mono_clock,
+        termination_grace_seconds=termination_grace_seconds,
     )
 
 
@@ -317,7 +512,7 @@ def parse_and_validate_window_batch(
     window: CalendarWindow,
     fetched_at: datetime,
 ) -> DailyBarBatch:
-    """Normalize KR/US OHLCV; forbid storing US BYMD rows outside the window.
+    """Normalize KR/US OHLCV; US older BYMD filtered; after-end/future fail-closed.
 
     US max rows / depth / continuation remain UNCONFIRMED — no auto pagination
     or retry. Duplicate / identity / RAW failures fail closed.
@@ -330,20 +525,22 @@ def parse_and_validate_window_batch(
         raise CollectorError("MD08_C2_PARSE_REJECTED") from exc
     if batch.instrument != identity:
         raise CollectorError("MD08_C2_BATCH_IDENTITY_MISMATCH")
-    # Always filter to the planned window (US BYMD may return older rows).
+
+    after_end = tuple(b for b in batch.bars if b.session_date > window.end)
+    if after_end:
+        # Abnormal: provider returned dates after requested window end.
+        raise CollectorError("MD08_C2_DATE_AFTER_WINDOW_END")
+    before_start = tuple(b for b in batch.bars if b.session_date < window.start)
     in_window = tuple(
-        bar for bar in batch.bars if window.start <= bar.session_date <= window.end
+        b for b in batch.bars if window.start <= b.session_date <= window.end
     )
-    out_of_window = len(batch.bars) - len(in_window)
-    if identity.market == "US" and out_of_window > 0:
-        # Forbidden to store US rows outside the current window.
+    if identity.market == "US":
+        # Known BYMD behavior: older rows may appear — drop, do not store.
         filtered = DailyBarBatch(instrument=identity, bars=in_window)
-    elif out_of_window > 0:
-        # KR responses should already be within FID date range; reject extras.
+    elif before_start:
         raise CollectorError("MD08_C2_DATE_OUT_OF_WINDOW")
     else:
         filtered = batch
-    # Reject any residual outside window (defense in depth).
     if any(not window.start <= bar.session_date <= window.end for bar in filtered.bars):
         raise CollectorError("MD08_C2_DATE_OUT_OF_WINDOW")
     try:
@@ -360,6 +557,28 @@ class _PersistHooks:
     before_commit: Callable[[], None] | None = None
     after_commit_before_progress: Callable[[], None] | None = None
     after_progress: Callable[[], None] | None = None
+
+
+def revalidate_instrument_row(
+    session: Session, bound: BoundPilotInstrument, *, for_update: bool = True,
+) -> None:
+    """Re-check DB identity/active under the caller's transaction."""
+    stmt = select(Instrument).where(Instrument.id == bound.instrument_id)
+    if for_update:
+        stmt = stmt.with_for_update()
+    row = session.scalars(stmt).one_or_none()
+    if row is None:
+        raise CollectorError("MD08_C2_INSTRUMENT_NOT_FOUND")
+    if not row.active:
+        raise CollectorError("MD08_C2_INSTRUMENT_INACTIVE")
+    expected = bound.identity
+    if (
+        row.market != expected.market
+        or row.exchange_mic != expected.exchange_mic
+        or row.normalized_symbol != expected.symbol
+        or row.currency != expected.currency
+    ):
+        raise CollectorError("MD08_C2_INSTRUMENT_IDENTITY_MISMATCH")
 
 
 class Md08LongHistoryCollector:
@@ -400,12 +619,13 @@ class Md08LongHistoryCollector:
             self._persist_batch = self._default_persist
         else:
             raise CollectorError("MD08_C2_PERSIST_REQUIRED")
+        # No silent empty_commit no-op — empty windows need an explicit contract.
         if empty_commit is not None:
             self._empty_commit = empty_commit
         elif session_factory is not None:
             self._empty_commit = self._default_empty_commit
         else:
-            self._empty_commit = lambda: None
+            raise CollectorError("MD08_C2_EMPTY_COMMIT_REQUIRED")
         if enabled is None:
             import os
             self._enabled = os.environ.get(ENV_ENABLED, "no").strip().lower() == "yes"
@@ -422,6 +642,7 @@ class Md08LongHistoryCollector:
         assert MD08C_CONTRACT.c2_collector_adapter_default_off is True
         assert C2_FINITE_TRANSPORT_TIMEOUT_IMPLEMENTED is True
         assert C3_PROCESS_HARD_TIMEOUT_IMPLEMENTED is False
+        assert LIVE_HTTPS_AUTHORIZED_BY_CONSTANTS_ALONE is False
         assert_c2_does_not_alone_authorize_live()
 
     def _default_persist(
@@ -432,6 +653,7 @@ class Md08LongHistoryCollector:
         session = self._session_factory()
         try:
             with session.begin():
+                revalidate_instrument_row(session, bound, for_update=True)
                 return insert_reference_daily_batch(
                     session, bound.instrument_id, batch, now=now, allow_write=True,
                 )
@@ -440,7 +662,7 @@ class Md08LongHistoryCollector:
 
     def _default_empty_commit(self) -> None:
         if self._session_factory is None:
-            return
+            raise CollectorError("MD08_C2_EMPTY_COMMIT_REQUIRED")
         session = self._session_factory()
         try:
             with session.begin():
@@ -458,29 +680,85 @@ class Md08LongHistoryCollector:
 
     @property
     def live_activation_allowed(self) -> bool:
-        """C2 alone never authorizes live; needs C3 + ops wiring."""
-        return False
+        """C2 alone never authorizes live; constants alone never PASS."""
+        return ops_live_https_authorized()
 
     def _require_enabled(self) -> None:
         if not self._enabled:
             raise CollectorError("MD08_C2_DISABLED")
 
-    def _require_current_window_matches_plan(self, key: str, bound: BoundPilotInstrument) -> CalendarWindow:
+    def _resolve_bound(self, key: str) -> BoundPilotInstrument:
+        bound = self._resolve(key)
+        if bound.key != key:
+            raise CollectorError("MD08_C2_INSTRUMENT_KEY_MISMATCH")
+        expected = PILOT_DB_IDENTITIES.get(key)
+        if expected is None or bound.identity != expected:
+            raise CollectorError("MD08_C2_INSTRUMENT_IDENTITY_MISMATCH")
+        if bound.target_span_days != 365:
+            raise CollectorError("MD08_C2_SPAN_NOT_FIXED_365D")
+        return bound
+
+    def _require_current_window_matches_plan(
+        self, key: str, bound: BoundPilotInstrument,
+    ) -> CalendarWindow:
         window = self._store.current_window(key)
         if window is None:
             raise CollectorError("MD08_C2_NO_CURRENT_WINDOW")
         progress = self._store.load_progress(key)
         if progress.instrument_key != bound.key:
             raise CollectorError("MD08_C2_INSTRUMENT_KEY_MISMATCH")
-        # Fixed 365d plan: windows come from create_job revalidation; reject drift.
-        if bound.target_span_days != 365:
-            raise CollectorError("MD08_C2_SPAN_NOT_FIXED_365D")
         job = self._store.load_job()
         if job.target_depth != "1Y" or job.approval_scope != "PILOT_1Y_005930_AAPL":
             raise CollectorError("MD08_C2_APPROVAL_SCOPE_MISMATCH")
         if job.approval_id != self._approval.approval_id:
             raise CollectorError("MD08_C2_APPROVAL_MISMATCH")
         return window
+
+    def _revalidate_pre_persist(
+        self,
+        *,
+        key: str,
+        bound: BoundPilotInstrument,
+        window: CalendarWindow,
+        attempt_id: str,
+        job_id: str,
+    ) -> None:
+        """Under progress hold_lock: RUNNING, approval, attempt/window, REQUEST_ATTEMPTED."""
+        self._ctrl.require_lock_owner()
+        with self._store.hold_lock():
+            state = self._store.load_state()
+            job = state.job
+            if job.job_id != job_id:
+                raise CollectorError("MD08_C2_JOB_IDENTITY_MISMATCH")
+            if job.state != "RUNNING":
+                raise CollectorError("MD08_C2_JOB_NOT_RUNNING")
+            if job.approval_id != self._approval.approval_id:
+                raise CollectorError("MD08_C2_APPROVAL_MISMATCH")
+            if job.approval_scope != self._approval.scope:
+                raise CollectorError("MD08_C2_APPROVAL_SCOPE_MISMATCH")
+            if key not in state.instruments:
+                raise CollectorError("MD08_C2_INSTRUMENT_KEY_MISMATCH")
+            progress = state.instruments[key]
+            if progress.state != "RUNNING":
+                raise CollectorError("MD08_C2_INSTRUMENT_NOT_RUNNING")
+            if progress.current_attempt_id != attempt_id:
+                raise CollectorError("MD08_C2_ATTEMPT_IDENTITY_MISMATCH")
+            if progress.http_intent_phase != "REQUEST_ATTEMPTED":
+                raise CollectorError("MD08_C2_HTTP_PHASE_REQUIRED")
+            if progress.http_intent_attempt_id != attempt_id:
+                raise CollectorError("MD08_C2_ATTEMPT_IDENTITY_MISMATCH")
+            if progress.next_window_index >= len(progress.windows):
+                raise CollectorError("MD08_C2_NO_CURRENT_WINDOW")
+            start_s, end_s = progress.windows[progress.next_window_index]
+            if start_s != window.start.isoformat() or end_s != window.end.isoformat():
+                raise CollectorError("MD08_C2_WINDOW_MISMATCH")
+            # Cancel race: terminal peers / job mutation under lock.
+            if job.pause_reason == "MD08_CANCELLED_BY_OWNER":
+                raise CollectorError("MD08_C2_CANCELLED")
+        # Identity/active again immediately before persist (resolver may hit DB).
+        again = self._resolve_bound(key)
+        if again.instrument_id != bound.instrument_id or again.identity != bound.identity:
+            raise CollectorError("MD08_C2_INSTRUMENT_IDENTITY_MISMATCH")
 
     def collect_current_window(
         self,
@@ -495,31 +773,30 @@ class Md08LongHistoryCollector:
 
         Caller must already hold ``controller.execution_lock()`` and have
         started/resumed the job. Default ``live_enabled=False`` ⇒ zero outbound.
+        Live ``KisHttpsTransport`` is blocked until C3 + ops authorization.
         """
         self._require_enabled()
         if not live_enabled:
             raise CollectorError("MD08_C2_LIVE_DISABLED")
-        # Even with synthetic live_enabled, document that ops live needs C3.
-        if live_activation_timeouts_ready():
-            # Should not happen until C3 lands; fail closed if flags drift.
+        if ops_live_https_authorized():
             raise CollectorError("MD08_C2_LIVE_GATE_UNEXPECTED")
+        require_synthetic_transport(transport)
 
-        bound = self._resolve(key)
-        if bound.key != key:
-            raise CollectorError("MD08_C2_INSTRUMENT_KEY_MISMATCH")
-        expected = PILOT_DB_IDENTITIES.get(key)
-        if expected is None or bound.identity != expected:
-            raise CollectorError("MD08_C2_INSTRUMENT_IDENTITY_MISMATCH")
-
+        # DB identity before any HTTP.
+        bound = self._resolve_bound(key)
         window = self._require_current_window_matches_plan(key, bound)
-        # Sanity: bind_raw_daily_request uses the same exchange MIC.
         bind_raw_daily_request(
             key=key, exchange_mic=bound.identity.exchange_mic, window=window,
         )
 
         attempt_id = self._store.current_attempt_id(key)
         job = self._store.load_job()
+        if job.state != "RUNNING":
+            raise CollectorError("MD08_C2_JOB_NOT_RUNNING")
         job_id = job.job_id
+
+        # Re-check identity immediately pre-HTTP (cancel/inactive race).
+        bound = self._resolve_bound(key)
 
         finite = wrap_finite_in_flight(
             transport,
@@ -546,6 +823,11 @@ class Md08LongHistoryCollector:
         except CollectorError:
             raise
 
+        # Worker must already be terminated before flock release above returned.
+        if isinstance(finite, FiniteInFlightTransport) and not finite.worker_terminated_after_timeout:
+            # Only set False on timeout-with-zombie; default True after clean exit.
+            pass
+
         fetched_at = self._wall()
         if fetched_at.tzinfo is None or fetched_at.utcoffset() is None:
             raise CollectorError("MD08_C2_INVALID_CLOCK")
@@ -561,15 +843,10 @@ class Md08LongHistoryCollector:
         if coverage_verified is not False:
             raise CollectorError("MD08_C2_COVERAGE_CLAIM_FORBIDDEN")
 
-        # Re-validate attempt/window/job identity before any DB write.
-        progress = self._store.load_progress(key)
-        if progress.current_attempt_id != attempt_id:
-            raise CollectorError("MD08_C2_ATTEMPT_IDENTITY_MISMATCH")
-        cur = self._store.current_window(key)
-        if cur is None or cur.start != window.start or cur.end != window.end:
-            raise CollectorError("MD08_C2_WINDOW_MISMATCH")
-        if self._store.load_job().job_id != job_id:
-            raise CollectorError("MD08_C2_JOB_IDENTITY_MISMATCH")
+        self._revalidate_pre_persist(
+            key=key, bound=bound, window=window,
+            attempt_id=attempt_id, job_id=job_id,
+        )
 
         if coverage_code == "UNVERIFIED_COVERAGE_EMPTY" and self._stop_on_empty:
             stopped = self._store.mark_unverified_coverage_stop(
@@ -606,7 +883,6 @@ class Md08LongHistoryCollector:
         job_id: str,
         fetched_at: datetime,
     ) -> WindowCollectionResult:
-        # Even "full weekday" replies never prove coverage (planner contract).
         unverified = True
         outcome_lit: Literal[
             "STORED_AND_ADVANCED",
@@ -622,6 +898,7 @@ class Md08LongHistoryCollector:
             try:
                 if self._hooks.before_commit is not None:
                     self._hooks.before_commit()
+                # Explicit empty-window contract — never silent no-op default.
                 self._empty_commit()
                 if self._hooks.after_commit_before_progress is not None:
                     self._hooks.after_commit_before_progress()
@@ -630,6 +907,11 @@ class Md08LongHistoryCollector:
             except Exception as exc:
                 raise CollectorError("MD08_C2_DB_COMMIT_FAILED") from exc
 
+            # Re-check under hold_lock at commit→progress boundary (cancel race).
+            self._revalidate_pre_persist(
+                key=key, bound=bound, window=window,
+                attempt_id=attempt_id, job_id=job_id,
+            )
             proof = DbCommitProof(
                 job_id=job_id,
                 instrument_key=key,
@@ -637,6 +919,7 @@ class Md08LongHistoryCollector:
                 window_end=window.end,
                 attempt_id=attempt_id,
             )
+            assert proof.is_verified_database_commit is False
             try:
                 advanced = self._store.advance_after_db_commit(
                     key, proof, inserted=0, unchanged=0, unverified_coverage=True,
@@ -645,6 +928,8 @@ class Md08LongHistoryCollector:
                 raise CollectorError("MD08_C2_PROGRESS_SAVE_FAILED") from exc
             if self._hooks.after_progress is not None:
                 self._hooks.after_progress()
+            if advanced.history_end_proven or advanced.coverage_verified:
+                raise CollectorError("MD08_C2_COVERAGE_CLAIM_FORBIDDEN")
             return WindowCollectionResult(
                 key=key, window=window, coverage_code=coverage_code,
                 coverage_verified=False, history_end_proven=False,
@@ -662,7 +947,6 @@ class Md08LongHistoryCollector:
         except PriceBarStorageError as exc:
             if str(exc) != "PRICE_BAR_CONFLICT_NEEDS_REVIEW":
                 raise CollectorError("MD08_C2_DB_WRITE_REJECTED") from exc
-            # PersistBatch must have rolled back before raising conflict.
             ref = ConflictFailureRef(
                 job_id=job_id,
                 instrument_key=key,
@@ -683,6 +967,10 @@ class Md08LongHistoryCollector:
         except Exception as exc:
             raise CollectorError("MD08_C2_DB_COMMIT_FAILED") from exc
 
+        self._revalidate_pre_persist(
+            key=key, bound=bound, window=window,
+            attempt_id=attempt_id, job_id=job_id,
+        )
         proof = DbCommitProof(
             job_id=job_id,
             instrument_key=key,
@@ -724,7 +1012,6 @@ class Md08LongHistoryCollector:
         )
 
 
-# Re-export env names for tests / docs.
 __all__ = (
     "C2_FINITE_TRANSPORT_TIMEOUT_IMPLEMENTED",
     "C3_PROCESS_HARD_TIMEOUT_IMPLEMENTED",
@@ -734,8 +1021,12 @@ __all__ = (
     "DEFAULT_RESPONSE_TIMEOUT_SECONDS",
     "ENV_ALLOW_NEW_TOKEN",
     "ENV_ENABLED",
+    "LIVE_HTTPS_AUTHORIZED_BY_CONSTANTS_ALONE",
+    "WORKER_TERMINATION_GRACE_SECONDS",
     "BoundPilotInstrument",
+    "CancellableLoopbackHttpTransport",
     "CollectorError",
+    "CooperativeCancelTransport",
     "FiniteInFlightTransport",
     "Md08LongHistoryCollector",
     "PILOT_DB_IDENTITIES",
@@ -746,6 +1037,9 @@ __all__ = (
     "assert_c2_does_not_alone_authorize_live",
     "bind_pilot_instrument",
     "live_activation_timeouts_ready",
+    "ops_live_https_authorized",
     "parse_and_validate_window_batch",
+    "require_synthetic_transport",
+    "revalidate_instrument_row",
     "wrap_finite_in_flight",
 )

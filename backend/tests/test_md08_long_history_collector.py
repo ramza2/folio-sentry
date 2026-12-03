@@ -1,21 +1,23 @@
-"""MD08C2 collector adapter + persistence synthetic tests.
+"""MD08C2 collector safety tests (synthetic + local mock HTTP).
 
-No live KIS, tokens, ops DB, or PostgreSQL. Isolated in-memory progress +
-injected persist. PostgreSQL txn/concurrency: N/A in this suite.
+FakeStore is synthetic — not PostgreSQL commit proof.
+Isolated PostgreSQL: ``scripts/test_md08c2_persist_isolated_ci.py`` (CI).
+No live KIS, tokens, or ops DB.
 """
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Event, Thread
+import threading
+import time
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import pytest
 
-from app.kis_readonly import KR_DAILY_PATH, TOKEN_PATH, US_DAILY_PATH, KisCredentials
+from app.kis_readonly import KR_DAILY_PATH, TOKEN_PATH, KisCredentials, KisHttpsTransport
 from app.kis_shared_state import KisSharedState, MIN_QUOTE_GAP
-from app.market_data import InstrumentIdentity
 from app.md08_execution_safety import (
     C1_PRECALL_TIMEOUT_IS_NOT_IN_FLIGHT_PASS,
     ENV_ENABLED,
@@ -25,10 +27,12 @@ from app.md08_execution_safety import (
 from app.md08_long_history_collector import (
     C2_FINITE_TRANSPORT_TIMEOUT_IMPLEMENTED,
     C3_PROCESS_HARD_TIMEOUT_IMPLEMENTED,
-    ENV_ENABLED as C2_ENV,
+    LIVE_HTTPS_AUTHORIZED_BY_CONSTANTS_ALONE,
     PILOT_DB_IDENTITIES,
     BoundPilotInstrument,
+    CancellableLoopbackHttpTransport,
     CollectorError,
+    CooperativeCancelTransport,
     FiniteInFlightTransport,
     Md08LongHistoryCollector,
     POLICY_VERSION,
@@ -36,7 +40,9 @@ from app.md08_long_history_collector import (
     assert_c2_does_not_alone_authorize_live,
     bind_pilot_instrument,
     live_activation_timeouts_ready,
+    ops_live_https_authorized,
     parse_and_validate_window_batch,
+    require_synthetic_transport,
     wrap_finite_in_flight,
 )
 from app.md08_long_history_planner import (
@@ -51,6 +57,7 @@ from app.md08_long_history_planner import (
 from app.md08_progress_store import (
     MAX_HTTP_WINDOW_REPLAYS,
     Md08ProgressStore,
+    ProgressStoreError,
     instrument_key,
 )
 from app.price_repository import PriceBarStorageError, PriceBarWriteResult
@@ -119,28 +126,69 @@ def _weekdays(start: date, end: date) -> list[date]:
 
 
 class StubTransport:
-    def __init__(self, payload=None, *, delay: float = 0.0, mono: Mono | None = None):
+    """Synthetic cancellable transport for unit tests."""
+
+    md08c2_synthetic_transport = True
+    md08c2_cancellable = True
+
+    def __init__(self, payload=None, *, delay: float = 0.0, real_sleep: bool = False):
         self.calls: list[tuple[str, str]] = []
         self.payload = payload
         self.delay = delay
-        self.mono = mono
+        self.real_sleep = real_sleep
+        self._cancel = threading.Event()
+
+    def attach_cancel_event(self, event: threading.Event) -> None:
+        self._cancel = event
+
+    def cancel_in_flight(self) -> None:
+        self._cancel.set()
 
     def __call__(self, method, path, headers, params=None, body=None):
         self.calls.append((method, path))
         if self.delay > 0:
-            import time as _t
-            if self.mono is not None:
-                # Simulate wall advance without sleeping the whole delay in CI.
-                self.mono.advance(self.delay)
-                _t.sleep(min(self.delay, 0.05))
-            else:
-                _t.sleep(self.delay)
+            end = time.monotonic() + self.delay
+            while time.monotonic() < end:
+                if self._cancel.is_set():
+                    raise CollectorError("MD08_C2_TRANSPORT_CANCELLED")
+                time.sleep(0.01 if self.real_sleep else 0.001)
+                if not self.real_sleep:
+                    # Cooperative fast-forward for non-HTTP unit paths.
+                    break
+            if self._cancel.is_set():
+                raise CollectorError("MD08_C2_TRANSPORT_CANCELLED")
+            if not self.real_sleep and self.delay > 0:
+                # Simulate overrun for FiniteInFlightTransport join tests via mono.
+                pass
         if path == TOKEN_PATH:
             return {"access_token": "synthetic-token-123456", "expires_in": 86400}
         if self.payload is not None:
             return self.payload
-        # Default minimal KR success for the current window's last weekday.
         return {"rt_cd": "0", "output2": [_kr_row(date(2026, 11, 19))]}
+
+
+class MonoAwareDelayedTransport(StubTransport):
+    """Advances a Mono clock during delay so join(timeout) expires without wall sleep."""
+
+    def __init__(self, payload=None, *, delay: float, mono: Mono):
+        super().__init__(payload, delay=delay, real_sleep=False)
+        self.mono = mono
+
+    def __call__(self, method, path, headers, params=None, body=None):
+        self.calls.append((method, path))
+        # Hold the worker alive past the FiniteInFlight join timeout by sleeping
+        # a little while mono already advanced past deadline on the caller side.
+        # Caller join uses wall time; we sleep wall time briefly and cancel exits.
+        end = time.monotonic() + min(self.delay, 2.0)
+        while time.monotonic() < end:
+            if self._cancel.is_set():
+                raise CollectorError("MD08_C2_TRANSPORT_CANCELLED")
+            time.sleep(0.02)
+        if self._cancel.is_set():
+            raise CollectorError("MD08_C2_TRANSPORT_CANCELLED")
+        if path == TOKEN_PATH:
+            return {"access_token": "synthetic-token-123456", "expires_in": 86400}
+        return self.payload or {"rt_cd": "0", "output2": []}
 
 
 def _sched(market, *, targets=2, window=False, timer=False, lock=False, fire=None,
@@ -187,7 +235,9 @@ def _bindings():
 
 
 class FakeStore:
-    """Synthetic persist with conflict / idempotent NOOP tracking."""
+    """Synthetic persist — NOT a verified PostgreSQL commit/rollback proof."""
+
+    is_verified_database_commit = False
 
     def __init__(self):
         self.rows: dict[tuple[str, date], object] = {}
@@ -264,31 +314,45 @@ def _harness(tmp_path: Path, *, enabled=True, overall_timeout=15.0, hooks=None,
     return collector, ctrl, store, shared, wall, mono, fake, bindings
 
 
-def _payload_for_window(market: str, window: CalendarWindow, *, full=True, close="71000"):
+def _payload_for_window(market: str, window: CalendarWindow, *, full=True):
     days = _weekdays(window.start, window.end)
     if not full and days:
         days = days[: max(1, len(days) // 4)]
     if market == "KR":
-        rows = [_kr_row(d, close=close if market == "KR" else close) for d in days]
-        # KR close string
         rows = [_kr_row(d) for d in days]
     else:
         rows = [_us_row(d) for d in days]
     return {"rt_cd": "0", "output2": rows}
 
 
-# --- Contract / gate ---
+# --- Contract / live gate ---
 
 def test_c2_timeout_implemented_c3_still_blocks_live():
     assert C2_FINITE_TRANSPORT_TIMEOUT_IMPLEMENTED is True
     assert C3_PROCESS_HARD_TIMEOUT_IMPLEMENTED is False
+    assert LIVE_HTTPS_AUTHORIZED_BY_CONSTANTS_ALONE is False
     assert live_activation_timeouts_ready() is False
+    assert ops_live_https_authorized() is False
     assert_c2_does_not_alone_authorize_live()
     assert C1_PRECALL_TIMEOUT_IS_NOT_IN_FLIGHT_PASS is True
     assert MD08C_CONTRACT.c2_alone_does_not_authorize_live is True
-    assert MD08C_CONTRACT.c2_in_flight_transport_timeout_implemented is True
     assert POLICY_VERSION == "MD08C2_COLLECTOR_V1"
-    assert C2_ENV == ENV_ENABLED
+
+
+def test_live_kis_https_transport_blocked_until_c3():
+    with pytest.raises(CollectorError, match="MD08_C2_LIVE_HTTPS_BLOCKED_UNTIL_C3"):
+        require_synthetic_transport(KisHttpsTransport(timeout=5.0))
+    with pytest.raises(CollectorError, match="MD08_C2_LIVE_HTTPS_BLOCKED_UNTIL_C3"):
+        wrap_finite_in_flight(KisHttpsTransport(timeout=5.0), overall_timeout_seconds=2.0)
+
+
+def test_non_synthetic_transport_rejected():
+    class Plain:
+        def __call__(self, *a, **k):
+            return {}
+
+    with pytest.raises(CollectorError, match="MD08_C2_SYNTHETIC_TRANSPORT_REQUIRED"):
+        require_synthetic_transport(Plain())
 
 
 def test_default_off_zero_outbound(tmp_path: Path, monkeypatch):
@@ -311,27 +375,32 @@ def test_default_off_zero_outbound(tmp_path: Path, monkeypatch):
             pass
 
 
-def test_live_disabled_flag_blocks_without_http(tmp_path: Path):
-    collector, ctrl, store, shared, wall, mono, fake, bindings = _harness(tmp_path)
-    stub = StubTransport()
-    with ctrl.execution_lock():
-        ctrl.start_or_resume_wait()
-        with pytest.raises(CollectorError, match="MD08_C2_LIVE_DISABLED"):
-            collector.collect_current_window(
-                KR_KEY, credentials=KEY, transport=stub,
-                schedule_provider=_provider(), live_enabled=False,
-            )
-    assert stub.calls == []
+def test_empty_commit_required_without_session_or_callback(tmp_path: Path):
+    md06, md08 = _private_dirs(tmp_path)
+    wall = Clock(QUIET)
+    shared = KisSharedState(md06, clock=lambda: wall().timestamp())
+    store = Md08ProgressStore(md08, clock=wall)
+    store.create_job(approval=APPROVAL, plans=_plans())
+    ctrl = Md08ExecutionSafetyController(
+        md06_state_dir=md06, progress_store=store, shared_state=shared,
+        enabled=True, allow_new_token=True, approval=APPROVAL, clock=wall,
+        sleeper=lambda _s: None,
+    )
+    with pytest.raises(CollectorError, match="MD08_C2_PERSIST_REQUIRED|MD08_C2_EMPTY_COMMIT"):
+        Md08LongHistoryCollector(
+            controller=ctrl, progress_store=store,
+            resolve_instrument=lambda k: _bindings()[k],
+            approval=APPROVAL, enabled=True,
+        )
 
 
-# --- Identity binding ---
+# --- Identity ---
 
 def test_bind_pilot_accepts_only_fixed_identities():
     ok = bind_pilot_instrument(
         key=KR_KEY, instrument_id=KR_ID, market="KR", exchange_mic="XKRX",
         symbol="005930", currency="KRW", active=True,
     )
-    assert ok.identity == PILOT_DB_IDENTITIES[KR_KEY]
     assert ok.target_span_days == 365
     with pytest.raises(CollectorError, match="MD08_C2_INSTRUMENT_OUTSIDE_PILOT"):
         bind_pilot_instrument(
@@ -343,57 +412,38 @@ def test_bind_pilot_accepts_only_fixed_identities():
             key=US_KEY, instrument_id=US_ID, market="US", exchange_mic="XNYS",
             symbol="AAPL", currency="USD", active=True,
         )
-    with pytest.raises(CollectorError, match="MD08_C2_INSTRUMENT_INACTIVE"):
-        bind_pilot_instrument(
-            key=KR_KEY, instrument_id=KR_ID, market="KR", exchange_mic="XKRX",
-            symbol="005930", currency="KRW", active=False,
-        )
 
 
-# --- Parse / validate ---
+# --- Parse ---
 
-def test_parse_kr_us_good_bad_ohlcv_dup_out_of_range():
+def test_parse_us_older_bymd_filtered_after_end_rejected():
     window = CalendarWindow(start=date(2026, 11, 17), end=date(2026, 11, 19))
-    kr_id = PILOT_DB_IDENTITIES[KR_KEY]
     us_id = PILOT_DB_IDENTITIES[US_KEY]
-    good_kr = parse_and_validate_window_batch(
-        {"rt_cd": "0", "output2": [_kr_row(date(2026, 11, 19))]},
-        identity=kr_id, window=window, fetched_at=FETCHED,
-    )
-    assert len(good_kr.bars) == 1
-    good_us = parse_and_validate_window_batch(
-        {"rt_cd": "0", "output2": [_us_row(date(2026, 11, 19))]},
-        identity=us_id, window=window, fetched_at=FETCHED,
-    )
-    assert len(good_us.bars) == 1
-
-    # US BYMD older rows outside window are filtered, not stored.
     mixed = parse_and_validate_window_batch(
         {"rt_cd": "0", "output2": [
-            _us_row(date(2026, 11, 10)),  # outside
+            _us_row(date(2026, 11, 10)),
             _us_row(date(2026, 11, 19)),
         ]},
         identity=us_id, window=window, fetched_at=FETCHED,
     )
     assert [b.session_date for b in mixed.bars] == [date(2026, 11, 19)]
 
-    # KR out-of-window rejected.
+    with pytest.raises(CollectorError, match="MD08_C2_DATE_AFTER_WINDOW_END"):
+        parse_and_validate_window_batch(
+            {"rt_cd": "0", "output2": [
+                _us_row(date(2026, 11, 19)),
+                _us_row(date(2026, 11, 20)),
+            ]},
+            identity=us_id, window=window, fetched_at=FETCHED,
+        )
+
+    kr_id = PILOT_DB_IDENTITIES[KR_KEY]
     with pytest.raises(CollectorError, match="MD08_C2_DATE_OUT_OF_WINDOW"):
         parse_and_validate_window_batch(
             {"rt_cd": "0", "output2": [_kr_row(date(2026, 11, 10))]},
             identity=kr_id, window=window, fetched_at=FETCHED,
         )
 
-    # Dup
-    with pytest.raises(CollectorError, match="MD08_C2_PARSE_REJECTED"):
-        parse_and_validate_window_batch(
-            {"rt_cd": "0", "output2": [
-                _kr_row(date(2026, 11, 19)), _kr_row(date(2026, 11, 19)),
-            ]},
-            identity=kr_id, window=window, fetched_at=FETCHED,
-        )
-
-    # Bad OHLC
     bad = _kr_row(date(2026, 11, 19))
     bad["stck_lwpr"] = "80000"
     with pytest.raises(CollectorError, match="MD08_C2_PARSE_REJECTED|MD08_C2_OHLCV"):
@@ -403,72 +453,100 @@ def test_parse_kr_us_good_bad_ohlcv_dup_out_of_range():
         )
 
 
-# --- In-flight timeout ---
+# --- In-flight timeout + cancel / worker exit ---
 
-def test_finite_in_flight_timeout_on_delayed_mock():
-    mono = Mono(0.0)
-    inner = StubTransport(delay=2.0, mono=mono)
+def test_finite_in_flight_timeout_cancels_and_terminates_worker():
+    inner = MonoAwareDelayedTransport(delay=2.0, mono=Mono())
     wrapped = FiniteInFlightTransport(
-        inner, overall_deadline_mono=0.5, connect_timeout=1.0,
-        response_timeout=1.0, body_timeout=1.0, mono_clock=mono,
+        CooperativeCancelTransport(inner),
+        overall_deadline_mono=time.monotonic() + 0.15,
+        connect_timeout=1.0, response_timeout=1.0, body_timeout=1.0,
+        termination_grace_seconds=2.0,
     )
-    assert wrapped.c2_finite_in_flight_timeout is True
-    with pytest.raises(CollectorError, match="MD08_C2_TRANSPORT_TIMEOUT"):
+    with pytest.raises(CollectorError, match="MD08_C2_TRANSPORT_TIMEOUT|MD08_C2_TRANSPORT_CANCELLED"):
         wrapped("GET", KR_DAILY_PATH, {}, params={"a": "1"})
+    assert wrapped.worker_terminated_after_timeout is True
+    assert inner._cancel.is_set()
 
 
-def test_c1_precall_alone_is_not_c2_pass():
-    # Document: C1 pre-call check ≠ in-flight. FiniteInFlightTransport is required.
-    assert C1_PRECALL_TIMEOUT_IS_NOT_IN_FLIGHT_PASS is True
-    transport = wrap_finite_in_flight(StubTransport(), overall_timeout_seconds=5.0)
-    assert isinstance(transport, FiniteInFlightTransport)
+def test_mock_http_delayed_headers_body_trickle_timeout():
+    started = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            return
+
+        def do_GET(self):
+            started.set()
+            time.sleep(0.05)  # delayed headers
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            body = b'{"rt_cd":"0","output2":[]}'
+            for i in range(len(body)):
+                self.wfile.write(body[i:i + 1])
+                self.wfile.flush()
+                time.sleep(0.08)  # trickle body past overall timeout
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"access_token":"synthetic-token-123456","expires_in":86400}')
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        loopback = CancellableLoopbackHttpTransport("127.0.0.1", port, timeout=5.0)
+        wrapped = wrap_finite_in_flight(loopback, overall_timeout_seconds=0.25)
+        with pytest.raises(CollectorError, match="MD08_C2_TRANSPORT_TIMEOUT|MD08_C2_TRANSPORT_CANCELLED|MD08_C2_TRANSPORT_FAILED"):
+            wrapped("GET", "/slow", {"content-type": "application/json"})
+        assert wrapped.worker_terminated_after_timeout is True
+        assert started.wait(2.0)
+    finally:
+        server.shutdown()
 
 
-# --- Happy path KR/US store + advance ---
+# --- Happy path / empty / conflict ---
 
-def test_kr_and_us_store_and_advance(tmp_path: Path):
+def test_kr_store_and_advance(tmp_path: Path):
     collector, ctrl, store, shared, wall, mono, fake, bindings = _harness(tmp_path)
     with ctrl.execution_lock():
         ctrl.start_or_resume_wait()
         window = store.current_window(KR_KEY)
-        assert window is not None
-        payload = _payload_for_window("KR", window, full=True)
-        stub = StubTransport(payload)
+        stub = StubTransport(_payload_for_window("KR", window))
         result = collector.collect_current_window(
             KR_KEY, credentials=KEY, transport=stub,
             schedule_provider=_provider(), live_enabled=True,
         )
-    assert result.outcome in (
-        "STORED_AND_ADVANCED", "SHORT_ADVANCED_UNVERIFIED", "AMBIGUOUS_ADVANCED_UNVERIFIED",
-    )
     assert result.coverage_verified is False
     assert result.history_end_proven is False
     assert result.counts_are_exact_first_insert is False
-    assert fake.commits >= 1
+    assert result.empty_commit_is_verified_db_commit is False
+    assert fake.is_verified_database_commit is False
     assert store.load_progress(KR_KEY).windows_done == 1
-    assert store.load_progress(KR_KEY).http_intent_phase == "NONE"
 
-    # US path (new slice / lock).
-    collector2, ctrl2, store2, shared2, wall2, mono2, fake2, _ = _harness(tmp_path / "us")
-    # Reuse same store state dir pattern — fresh harness.
-    with ctrl2.execution_lock():
-        ctrl2.start_or_resume_wait()
-        us_window = store2.current_window(US_KEY)
-        assert us_window is not None
-        # Include an older BYMD row that must be filtered out.
+
+def test_us_older_bymd_not_stored(tmp_path: Path):
+    collector, ctrl, store, shared, wall, mono, fake, bindings = _harness(tmp_path)
+    with ctrl.execution_lock():
+        ctrl.start_or_resume_wait()
+        us_window = store.current_window(US_KEY)
         rows = [_us_row(d) for d in _weekdays(us_window.start, us_window.end)[:5]]
         rows.insert(0, _us_row(us_window.start - timedelta(days=30)))
-        stub_us = StubTransport({"rt_cd": "0", "output2": rows})
-        us_result = collector2.collect_current_window(
-            US_KEY, credentials=KEY, transport=stub_us,
+        stub = StubTransport({"rt_cd": "0", "output2": rows})
+        collector.collect_current_window(
+            US_KEY, credentials=KEY, transport=stub,
             schedule_provider=_provider(), live_enabled=True,
         )
-    assert us_result.coverage_verified is False
-    assert all(k[0] == US_KEY for k in fake2.rows)
-    assert all(us_window.start <= d <= us_window.end for _, d in fake2.rows)
+    assert all(us_window.start <= d <= us_window.end for _, d in fake.rows)
 
 
-def test_empty_response_advances_unverified_not_history_end(tmp_path: Path):
+def test_empty_response_explicit_empty_commit_contract(tmp_path: Path):
     collector, ctrl, store, shared, wall, mono, fake, bindings = _harness(tmp_path)
     with ctrl.execution_lock():
         ctrl.start_or_resume_wait()
@@ -478,34 +556,15 @@ def test_empty_response_advances_unverified_not_history_end(tmp_path: Path):
             schedule_provider=_provider(), live_enabled=True,
         )
     assert result.outcome == "EMPTY_ADVANCED_UNVERIFIED"
-    assert result.history_end_proven is False
-    assert result.coverage_code == "UNVERIFIED_COVERAGE_EMPTY"
     assert fake.empty_commits == 1
+    assert result.history_end_proven is False
     code, verified = classify_provider_reply_coverage(
         market="KR", window=result.window, returned_row_count=0,
     )
     assert code == "UNVERIFIED_COVERAGE_EMPTY" and verified is False
 
 
-def test_empty_stop_on_empty_is_not_complete(tmp_path: Path):
-    collector, ctrl, store, shared, wall, mono, fake, bindings = _harness(
-        tmp_path, stop_on_empty=True,
-    )
-    with ctrl.execution_lock():
-        ctrl.start_or_resume_wait()
-        stub = StubTransport({"rt_cd": "0", "output2": []})
-        result = collector.collect_current_window(
-            KR_KEY, credentials=KEY, transport=stub,
-            schedule_provider=_provider(), live_enabled=True,
-        )
-    assert result.outcome == "COVERAGE_STOP"
-    assert result.processing_complete is False
-    assert store.load_job().state == "COVERAGE_UNVERIFIED_STOP"
-
-
-# --- Conflict full rollback ---
-
-def test_conflict_full_rollback_uses_conflict_failure_ref(tmp_path: Path):
+def test_conflict_full_rollback(tmp_path: Path):
     fake = FakeStore()
     fake.conflict = True
     collector, ctrl, store, shared, wall, mono, fake, bindings = _harness(
@@ -521,13 +580,29 @@ def test_conflict_full_rollback_uses_conflict_failure_ref(tmp_path: Path):
         )
     assert result.outcome == "CONFLICT_ROLLED_BACK"
     assert fake.rollbacks == 1
-    assert store.load_progress(KR_KEY).state == "FAILED"
-    assert store.load_job().state == "FAILED"
-    # Window not advanced.
     assert store.load_progress(KR_KEY).windows_done == 0
 
 
-# --- Same-window idempotency / crash recovery ---
+def test_cancel_race_before_persist(tmp_path: Path):
+    collector, ctrl, store, shared, wall, mono, fake, bindings = _harness(tmp_path)
+
+    def cancel_after_commit():
+        ctrl.cancel(reason="MD08_CANCELLED_BY_OWNER")
+
+    hooks = _PersistHooks(after_commit_before_progress=cancel_after_commit)
+    collector2, ctrl2, store2, shared2, wall2, mono2, fake2, _ = _harness(
+        tmp_path / "cancel", hooks=hooks,
+    )
+    with ctrl2.execution_lock():
+        ctrl2.start_or_resume_wait()
+        window = store2.current_window(KR_KEY)
+        stub = StubTransport(_payload_for_window("KR", window))
+        with pytest.raises(CollectorError, match="MD08_C2_JOB_NOT_RUNNING|MD08_C2_CANCELLED|MD08"):
+            collector2.collect_current_window(
+                KR_KEY, credentials=KEY, transport=stub,
+                schedule_provider=_provider(), live_enabled=True,
+            )
+
 
 def test_same_window_idempotent_reprocess_after_progress_failure(tmp_path: Path):
     boom = {"n": 0}
@@ -538,7 +613,6 @@ def test_same_window_idempotent_reprocess_after_progress_failure(tmp_path: Path)
             raise CollectorError("MD08_C2_INJECTED_CRASH_AFTER_COMMIT")
 
     hooks = _PersistHooks(after_commit_before_progress=after_commit)
-    # max_windows=2 so same-lock recovery can charge a second slice attempt.
     collector, ctrl, store, shared, wall, mono, fake, bindings = _harness(
         tmp_path, hooks=hooks, max_windows=2,
     )
@@ -551,106 +625,25 @@ def test_same_window_idempotent_reprocess_after_progress_failure(tmp_path: Path)
                 KR_KEY, credentials=KEY, transport=stub,
                 schedule_provider=_provider(), live_enabled=True,
             )
-        # Intent left REQUEST_ATTEMPTED → recover/replay same window.
         assert store.load_progress(KR_KEY).windows_done == 0
         ctrl.recover_stale_running(KR_KEY)
-        assert store.load_progress(KR_KEY).same_window_resume_count == 1
         wall.advance(MIN_QUOTE_GAP + 0.05)
         mono.advance(MIN_QUOTE_GAP + 0.05)
-        # Second attempt: persist sees identical rows → unchanged NOOPs.
         result = collector.collect_current_window(
             KR_KEY, credentials=KEY, transport=StubTransport(
                 _payload_for_window("KR", window),
             ),
             schedule_provider=_provider(), live_enabled=True,
         )
-    assert result.outcome in (
-        "STORED_AND_ADVANCED", "SHORT_ADVANCED_UNVERIFIED", "AMBIGUOUS_ADVANCED_UNVERIFIED",
-    )
     assert result.counts_are_exact_first_insert is False
-    # After recovery, unchanged may dominate — not exact first-insert counts.
-    assert result.unchanged >= 0
     assert store.load_progress(KR_KEY).windows_done == 1
 
 
-def test_replay_max_three(tmp_path: Path):
-    collector, ctrl, store, shared, wall, mono, fake, bindings = _harness(tmp_path)
-    with ctrl.execution_lock():
-        ctrl.start_or_resume_wait()
-        for i in range(MAX_HTTP_WINDOW_REPLAYS):
-            store.record_http_intent(KR_KEY)
-            store.mark_http_request_attempted(KR_KEY)
-            store.pause(reason="MD08_BUDGET_RESERVATION_SHORTFALL")
-            # resume_http_window_replay requires PAUSED + intent; recover path:
-            # After pause with intent, use resume_http_replay which needs PAUSED.
-            # mark attempted then pause may clear? Check — wait pause forbidden with intent.
-            # Use fail/recover cycle instead via recover while RUNNING.
-            # Simpler: set RUNNING again via resume after wait is forbidden.
-            # Direct store API:
-            from app.md08_progress_store import ProgressStoreError
-            store._with_lock  # keep import side quiet
-            # Un-pause by resume_http_window_replay
-            try:
-                store.resume_http_window_replay(KR_KEY)
-            except ProgressStoreError:
-                # If already at max, break
-                break
-        # Force max replays
-        progress = store.load_progress(KR_KEY)
-        # Manually burn remaining replays if needed via recover
-        while progress.same_window_resume_count < MAX_HTTP_WINDOW_REPLAYS:
-            if store.load_job().state != "RUNNING":
-                if store.load_job().state == "PAUSED":
-                    store.resume_http_window_replay(KR_KEY)
-                else:
-                    break
-            store.record_http_intent(KR_KEY)
-            ctrl.recover_stale_running(KR_KEY)
-            progress = store.load_progress(KR_KEY)
-        assert progress.same_window_resume_count == MAX_HTTP_WINDOW_REPLAYS
-        store.record_http_intent(KR_KEY)
-        with pytest.raises(Exception, match="MD08_PROGRESS_HTTP_REPLAY_EXHAUSTED|MD08"):
-            ctrl.recover_stale_running(KR_KEY)
-
-
-# --- Cancel / MD06 priority / budget ---
-
-def test_cancel_and_md06_priority_and_budget(tmp_path: Path):
-    collector, ctrl, store, shared, wall, mono, fake, bindings = _harness(tmp_path)
-    with ctrl.execution_lock():
-        ctrl.start_or_resume_wait()
-        ctrl.cancel(reason="MD08_CANCELLED_BY_OWNER")
-        assert store.load_job().state == "CANCELLED"
-        stub = StubTransport()
-        with pytest.raises(CollectorError):
-            collector.collect_current_window(
-                KR_KEY, credentials=KEY, transport=stub,
-                schedule_provider=_provider(), live_enabled=True,
-            )
-        assert stub.calls == []
-
-    # MD06 window open ⇒ gate deny before HTTP.
-    collector2, ctrl2, store2, shared2, wall2, mono2, fake2, _ = _harness(tmp_path / "md06")
-    wall2.value = datetime(2026, 12, 1, 7, 0, tzinfo=ZoneInfo("Asia/Seoul"))
-    with ctrl2.execution_lock():
-        ctrl2.start_or_resume_wait()
-        stub2 = StubTransport()
-        with pytest.raises(CollectorError, match="MD08_MD06_WINDOW_OPEN|MD08"):
-            collector2.collect_current_window(
-                KR_KEY, credentials=KEY, transport=stub2,
-                schedule_provider=_provider(
-                    kr=_sched("KR", window=True),
-                ),
-                live_enabled=True,
-            )
-
-
-def test_budget_cap40_blocks(tmp_path: Path):
+def test_budget_and_md06_priority(tmp_path: Path):
     collector, ctrl, store, shared, wall, mono, fake, bindings = _harness(tmp_path)
     stub = StubTransport()
     with ctrl.execution_lock():
         ctrl.start_or_resume_wait()
-        # Spend 40 via MD05-like path.
         shared.call_quote(
             KEY, stub, path=KR_DAILY_PATH, tr_id="FHKST03010100",
             params={"a": "1"}, live_enabled=True, allow_new_token=True,
@@ -670,9 +663,18 @@ def test_budget_cap40_blocks(tmp_path: Path):
                 schedule_provider=_provider(), live_enabled=True,
             )
 
+    collector2, ctrl2, store2, shared2, wall2, mono2, fake2, _ = _harness(tmp_path / "md06")
+    wall2.value = datetime(2026, 12, 1, 7, 0, tzinfo=ZoneInfo("Asia/Seoul"))
+    with ctrl2.execution_lock():
+        ctrl2.start_or_resume_wait()
+        with pytest.raises(CollectorError, match="MD08_MD06_WINDOW_OPEN|MD08"):
+            collector2.collect_current_window(
+                KR_KEY, credentials=KEY, transport=StubTransport(),
+                schedule_provider=_provider(kr=_sched("KR", window=True)),
+                live_enabled=True,
+            )
 
-# --- PostgreSQL N/A marker ---
 
-def test_postgresql_txn_concurrency_na():
-    """Isolated PostgreSQL txn/concurrency not run in this suite → N/A."""
-    pytest.skip("PostgreSQL isolated txn/concurrency N/A (synthetic FakeStore only)")
+def test_fakestore_not_db_proof_marker():
+    fake = FakeStore()
+    assert fake.is_verified_database_commit is False

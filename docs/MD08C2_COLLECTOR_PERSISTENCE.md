@@ -16,16 +16,17 @@ reference storage contracts.
 
 ## What this PR verifies vs what remains unverified
 
-| Verified in MD08C2 (synthetic) | Unverified / deferred |
-|--------------------------------|------------------------|
-| Finite **in-flight** transport timeout (connect/response/body + overall deadline via worker join) — C1 pre-call `_TimeoutTransport` alone is **not** a PASS | Ops wiring, host timers, real MD06 schedule on MiniPC |
-| Pilot DB identity bind: `005930/XKRX/KRW`, `AAPL/XNAS/USD` → fixed **365d** plan/current window only | Arbitrary instruments / 3Y/5Y |
-| Parse/validate KR/US OHLCV/date/dup/identity/RAW; forbid storing US BYMD rows outside window; no auto pagination/retry | US max rows / depth / continuation (still UNCONFIRMED) |
-| PriceBar RAW/PARTIAL/`is_final=false`/`source_observed_at=null` via `insert_reference_daily_batch`; conflict → full txn rollback + `ConflictFailureRef` | Live PostgreSQL concurrency (suite marks **N/A**) |
-| `DbCommitProof` only after successful commit; crash before/after commit or progress-save failure → same-window idempotent reprocess (replay max 3); inserted/unchanged not treated as exact first-insert counts after recovery | Real MiniPC crash recovery |
+| Verified in MD08C2 | Unverified / deferred |
+|--------------------|------------------------|
+| Finite **in-flight** timeout with **cancel + worker termination before return** (local mock delayed headers/body/trickle; synthetic cancellable transports). C1 pre-call `_TimeoutTransport` alone is **not** a PASS. Shared flock must not release while outbound worker lives. | Ops wiring, host timers, real MD06 schedule on MiniPC |
+| **Live `KisHttpsTransport` blocked until C3** + ops authorization. Explicit `md08c2_synthetic_transport` contract. `live_activation_timeouts_ready` / constants alone never authorize live HTTPS. | C3 process hard timeout + real ops activation |
+| Pilot DB identity bind + **pre-HTTP** and **pre-persist** identity/active re-check; hold_lock revalidation of RUNNING / approval / attempt / window / `REQUEST_ATTEMPTED` / cancel before commit→progress | Arbitrary instruments / 3Y/5Y |
+| Parse/validate; US older BYMD filtered; **after window-end / abnormal dates fail-closed**; no auto pagination/retry | US max rows / depth / continuation (UNCONFIRMED) |
+| PriceBar RAW/PARTIAL/`is_final=false`/`source_observed_at=null`; conflict → rollback + `ConflictFailureRef`; `DbCommitProof` only after commit path | — |
+| Explicit empty-window commit contract (**no silent no-op default**). FakeStore is **synthetic**, not PostgreSQL proof. | — |
+| **Isolated folio_ci PostgreSQL** (`scripts/test_md08c2_persist_isolated_ci.py`): insert, unchanged NOOP, mid-batch conflict full rollback, concurrent INSERT, idempotent replay | Hosted CI result is the PG PASS evidence (unit FakeStore ≠ PG PASS) |
 | Empty/short/ambiguous → `UNVERIFIED_*`; processing-complete ≠ coverage/history-end | Official holiday calendar attestation |
-| Preserves C1 shared lock, cap40, MD06 reservation/priority, durable intent, slice; default OFF → 0 outbound | Collector CLI / process hard timeout (**C3**) |
-| C2 timeout alone does **not** authorize live | C3 hard timeout + real ops activation |
+| Preserves C1 shared lock, cap40, MD06 reservation/priority, durable intent, slice; default OFF → 0 outbound | Collector CLI (**C3**) |
 
 ---
 
@@ -33,13 +34,15 @@ reference storage contracts.
 
 | Gate | Owner | Status |
 |------|-------|--------|
-| Finite **in-flight** transport timeout | **MD08C2** (`FiniteInFlightTransport`) | **Implemented** (synthetic) |
+| Finite **in-flight** transport timeout + cancel/terminate | **MD08C2** (`FiniteInFlightTransport`) | **Implemented** (synthetic + local mock HTTP) |
 | Process **hard timeout** around collector invocation | MD08C3 CLI/systemd | **Required, not implemented** |
-| C1 `_TimeoutTransport` pre-call deadline | C1 | Synthetic only; **not** mid-request enforcement |
+| Live `KisHttpsTransport` / MiniPC enablement | C3 + separate ops approval | **Blocked** (`ops_live_https_authorized() → False`) |
+| C1 `_TimeoutTransport` pre-call deadline | C1 | **Not** mid-request enforcement |
 
 `C2_FINITE_TRANSPORT_TIMEOUT_IMPLEMENTED=True`,
 `C3_PROCESS_HARD_TIMEOUT_IMPLEMENTED=False`,
-`live_activation_timeouts_ready() → False`.
+`LIVE_HTTPS_AUTHORIZED_BY_CONSTANTS_ALONE=False`,
+`ops_live_https_authorized() → False`.
 Do **not** enable MiniPC live long-history collection until C3 + separate
 owner approval.
 
@@ -49,8 +52,9 @@ owner approval.
 
 | File | Role |
 |------|------|
-| `backend/app/md08_long_history_collector.py` | Default-OFF collector engine on C1 controller |
-| `backend/tests/test_md08_long_history_collector.py` | Synthetic KIS transport + FakeStore persist tests |
+| `backend/app/md08_long_history_collector.py` | Default-OFF collector engine on C1 |
+| `backend/tests/test_md08_long_history_collector.py` | Synthetic + local mock HTTP tests |
+| `backend/scripts/test_md08c2_persist_isolated_ci.py` | Isolated folio_ci PostgreSQL proof |
 | `docs/MD08C2_COLLECTOR_PERSISTENCE.md` | This document |
 
 Flags (default off / forbidden):
@@ -61,17 +65,33 @@ No new runtime dependencies. No FastAPI routes. No Alembic migration. No CLI.
 
 ---
 
+## Transport cancel contract
+
+1. Outbound transports used by C2 must be **synthetic** and **cancellable**
+   (`md08c2_synthetic_transport`, `cancel_in_flight`).
+2. On overall deadline overrun: call `cancel_in_flight`, then **wait until the
+   worker thread exits** (grace) before raising `MD08_C2_TRANSPORT_TIMEOUT`.
+3. If the worker cannot be terminated → `MD08_C2_TRANSPORT_WORKER_NOT_TERMINATED`
+   (must not treat flock as safely releasable while worker still runs).
+4. Live `KisHttpsTransport` → `MD08_C2_LIVE_HTTPS_BLOCKED_UNTIL_C3`.
+
+---
+
 ## Persistence / progress contracts
 
 1. HTTP via C1 `authorized_http_get` only (MD06 → progress hold → KIS flock).
-2. Normalize + window filter; US out-of-window BYMD rows dropped; KR extras rejected.
-3. `classify_provider_reply_coverage` — empty/short/KR-100-ambiguous never prove history end.
-4. Persist with injected `persist_batch` or SQLAlchemy `session_factory` →
-   `insert_reference_daily_batch(..., allow_write=True)` under caller commit.
-5. On success: `DbCommitProof(job, key, window, attempt)` → `advance_after_db_commit`.
-6. On `PRICE_BAR_CONFLICT_NEEDS_REVIEW` after confirmed rollback:
-   `ConflictFailureRef` → `mark_conflict_failure` (no window advance).
-7. Progress-save failure after commit → same window remains current; recover/replay.
+2. Normalize + filter; US older-than-start dropped; after-end rejected.
+3. `classify_provider_reply_coverage` — empty/short/KR-100 never prove history end.
+4. Under progress `hold_lock`: re-check job/instrument RUNNING, approval,
+   attempt/window, `REQUEST_ATTEMPTED`, cancel before DB write and again at
+   commit→progress boundary.
+5. Persist via injected `persist_batch` or Session →
+   `insert_reference_daily_batch` with identity `SELECT … FOR UPDATE` re-check.
+6. On success: `DbCommitProof` → `advance_after_db_commit`.
+7. On conflict after confirmed rollback: `ConflictFailureRef` →
+   `mark_conflict_failure`.
+8. Empty windows require explicit `empty_commit` (Session begin/commit or
+   explicit synthetic callback) — **no default `lambda: None`**.
 
 ---
 
