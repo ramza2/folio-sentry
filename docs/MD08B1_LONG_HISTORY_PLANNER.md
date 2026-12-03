@@ -85,8 +85,10 @@ proof ≠ history end.
 
 ## Progress store contracts (safety follow-up)
 
-- **One** durable file: `md08-state.json` (schema `MD08B1_PROGRESS_V2`) holding
-  job + all instruments — eliminates multi-file crash inconsistency.
+- **One** durable file: `md08-state.json` (originally schema `MD08B1_PROGRESS_V2`;
+  MD08C1 bumps to `MD08C1_PROGRESS_V1` with required `http_intent_*` fields —
+  prior V2 blobs fail closed) holding job + all instruments — eliminates
+  multi-file crash inconsistency.
 - Private directory **0700**, state/lock **0600**, exclusive flock.
 - Atomic write: temp → `fsync` → `rename` → parent-dir `fsync`.
 - **Strict JSON validation:** no type coercion; exact bool/int/str; enums; UUID;
@@ -136,5 +138,15 @@ MD08B2 snapshot semantics, collector CLI/API, feature flags enablement, deploy,
 main merge, trade signals/alerts, new dependencies.
 
 ## Next
-1. MD08C — default-off gated collector implementing `MD08C_CONTRACT`.
-2. Separate owner approvals for MiniPC deploy and 1Y pilot collect.
+1. **MD08C1** (done on follow-up branch): default-off **execution safety
+   controller** implementing real mutual exclusion / pre-HTTP / durable intent
+   pieces of `MD08C_CONTRACT` — see `docs/MD08C1_EXECUTION_SAFETY.md`.
+   Verified control ≠ ops wiring.
+2. **MD08C2/C3** — gated collector CLI/API wiring on top of C1 (still default
+   OFF).
+3. Separate owner approvals for MiniPC deploy and 1Y pilot collect.
+
+## Merge note
+PR #55 merged to `main@388480f` with reported hosted CI success. MD08C1 is an
+independent Draft and must not treat that merge as live-collect or ops
+enablement.

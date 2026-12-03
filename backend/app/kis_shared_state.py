@@ -19,7 +19,7 @@ from pathlib import Path
 import secrets
 import stat
 import time
-from typing import Callable, Mapping
+from typing import Callable, Mapping, Protocol
 
 from app.kis_readonly import (
     KR_DAILY_PATH, US_DAILY_PATH, KR_CURRENT_PATH, US_CURRENT_PATH,
@@ -73,6 +73,46 @@ class TokenReadiness:
     gap_ends_at: float | None = None
 
 
+@dataclass(frozen=True)
+class HttpPreflight:
+    """Advisory under-flock snapshot only. Not a substitute for in-lock gates.
+
+    MD05/MD06/other callers may consume budget after this returns. Authoritative
+    MD08 checks must run inside call_quote via HttpCriticalGate.
+    """
+
+    used_requests_24h: int
+    request_cap: int
+    slots_remaining: int
+    quote_spacing_ok: bool
+    token_readiness: TokenReadiness
+    needs_token: bool
+    advisory_only: bool = True
+
+
+@dataclass(frozen=True)
+class HttpCriticalSnapshot:
+    """Live ledger view while KisSharedState flock is held (no secrets)."""
+
+    used_requests_24h: int
+    request_cap: int
+    slots_remaining: int
+    quote_spacing_ok: bool
+    token_readiness: TokenReadiness
+    needs_token: bool
+    phase: str  # "BEFORE_TOKEN_POST" | "BEFORE_QUOTE_GET"
+
+
+class HttpCriticalGate(Protocol):
+    """Optional in-lock callbacks for MD08. MD05/MD06 omit this (unchanged)."""
+
+    def before_token_http(self, snap: HttpCriticalSnapshot) -> None:
+        """Runs under KIS flock immediately before token POST debit/transport."""
+
+    def before_quote_http(self, snap: HttpCriticalSnapshot) -> None:
+        """Runs under KIS flock immediately before quote GET debit/transport."""
+
+
 def _valid_token(value: object) -> bool:
     return isinstance(value, str) and 10 <= len(value) <= 4096 and not any(
         character.isspace() for character in value
@@ -104,6 +144,11 @@ class KisSharedState:
         if not self._dir.is_absolute():
             raise KisSharedStateError("KIS_SHARED_DIR_MUST_BE_ABSOLUTE")
         self._clock = clock
+
+    @property
+    def directory(self) -> Path:
+        """Absolute private state directory (same host path MD06/MD08 must share)."""
+        return self._dir
 
     def _secure_dir(self):
         try:
@@ -278,6 +323,38 @@ class KisSharedState:
         state["last_clock"] = now
         self._write(state)  # durable reservation BEFORE an outbound request
 
+    def _token_readiness_from_state(
+        self, state: dict, now: float, *, allow_new_token: bool,
+    ) -> tuple[TokenReadiness, bool, int, bool]:
+        """Compute readiness from an already-locked state snapshot."""
+        token = state["token"]
+        needs_token = token is None or state["expires_at"] <= now + 60
+        recent_count = sum(ts > now - 86400 for ts in state["requests"])
+        spacing_ok = (
+            state["last_quote_attempt"] is None
+            or now - state["last_quote_attempt"] >= MIN_QUOTE_GAP
+        )
+        if not needs_token:
+            if recent_count + 1 > self._request_cap:
+                return TokenReadiness(TOKEN_ISSUE_DENIED), needs_token, recent_count, spacing_ok
+            return TokenReadiness(TOKEN_USABLE), needs_token, recent_count, spacing_ok
+        if recent_count + 2 > self._request_cap:
+            return TokenReadiness(TOKEN_ISSUE_DENIED), needs_token, recent_count, spacing_ok
+        if not allow_new_token:
+            return TokenReadiness(TOKEN_ISSUE_DENIED), needs_token, recent_count, spacing_ok
+        if state["last_token_attempt"] is not None \
+                and now - state["last_token_attempt"] < MIN_TOKEN_ISSUE_GAP:
+            return (
+                TokenReadiness(
+                    TOKEN_ISSUE_GAP_ACTIVE,
+                    gap_ends_at=float(state["last_token_attempt"]) + MIN_TOKEN_ISSUE_GAP,
+                ),
+                needs_token,
+                recent_count,
+                spacing_ok,
+            )
+        return TokenReadiness(TOKEN_ISSUABLE), needs_token, recent_count, spacing_ok
+
     def inspect_token_readiness(
         self, credentials: KisCredentials, *, allow_new_token: bool = False,
     ) -> TokenReadiness:
@@ -295,24 +372,10 @@ class KisSharedState:
             with self._lock():
                 state = self._read(fingerprint)
                 now = self._now(state)
-                token = state["token"]
-                needs_token = token is None or state["expires_at"] <= now + 60
-                recent_count = sum(ts > now - 86400 for ts in state["requests"])
-                if not needs_token:
-                    if recent_count + 1 > self._request_cap:
-                        return TokenReadiness(TOKEN_ISSUE_DENIED)
-                    return TokenReadiness(TOKEN_USABLE)
-                if recent_count + 2 > self._request_cap:
-                    return TokenReadiness(TOKEN_ISSUE_DENIED)
-                if not allow_new_token:
-                    return TokenReadiness(TOKEN_ISSUE_DENIED)
-                if state["last_token_attempt"] is not None \
-                        and now - state["last_token_attempt"] < MIN_TOKEN_ISSUE_GAP:
-                    return TokenReadiness(
-                        TOKEN_ISSUE_GAP_ACTIVE,
-                        gap_ends_at=float(state["last_token_attempt"]) + MIN_TOKEN_ISSUE_GAP,
-                    )
-                return TokenReadiness(TOKEN_ISSUABLE)
+                readiness, _, _, _ = self._token_readiness_from_state(
+                    state, now, allow_new_token=allow_new_token,
+                )
+                return readiness
         except KisSharedStateError as exc:
             code = str(exc)
             if code in _READINESS_STATE_UNAVAILABLE:
@@ -321,12 +384,62 @@ class KisSharedState:
                 return TokenReadiness(TOKEN_ISSUE_DENIED)
             return TokenReadiness(TOKEN_STATE_UNAVAILABLE)
 
+    def inspect_http_preflight(
+        self, credentials: KisCredentials, *, allow_new_token: bool = False,
+    ) -> HttpPreflight:
+        """Advisory under-flock snapshot. No debit, no transport.
+
+        Not authoritative for MD08 spend decisions — concurrent MD05/MD06 may
+        consume slots after return. MD08 must re-validate via HttpCriticalGate
+        inside call_quote under the same flock as each HTTP attempt.
+        """
+        if not isinstance(credentials, KisCredentials):
+            raise KisSharedStateError("INVALID_KIS_CREDENTIALS")
+        fingerprint = hashlib.sha256(credentials.appkey.encode("utf-8")).hexdigest()
+        with self._lock():
+            state = self._read(fingerprint)
+            now = self._now(state)
+            readiness, needs_token, used, spacing_ok = self._token_readiness_from_state(
+                state, now, allow_new_token=allow_new_token,
+            )
+            return HttpPreflight(
+                used_requests_24h=used,
+                request_cap=self._request_cap,
+                slots_remaining=max(self._request_cap - used, 0),
+                quote_spacing_ok=spacing_ok,
+                token_readiness=readiness,
+                needs_token=needs_token,
+                advisory_only=True,
+            )
+
+    def _critical_snap(
+        self, state: dict, now: float, *, allow_new_token: bool, phase: str,
+    ) -> HttpCriticalSnapshot:
+        readiness, needs_token, used, spacing_ok = self._token_readiness_from_state(
+            state, now, allow_new_token=allow_new_token,
+        )
+        return HttpCriticalSnapshot(
+            used_requests_24h=used,
+            request_cap=self._request_cap,
+            slots_remaining=max(self._request_cap - used, 0),
+            quote_spacing_ok=spacing_ok,
+            token_readiness=readiness,
+            needs_token=needs_token,
+            phase=phase,
+        )
+
     def call_quote(
         self, credentials: KisCredentials, transport: Transport, *,
         path: str, tr_id: str, params: Mapping[str, str],
         live_enabled: bool = False, allow_new_token: bool = False,
+        critical_gate: HttpCriticalGate | None = None,
     ) -> Mapping[str, object]:
-        """At most token POST + quote GET; never automatic retry."""
+        """At most token POST + quote GET; never automatic retry.
+
+        Optional critical_gate runs under this flock immediately before each
+        outbound HTTP (token POST and quote GET). MD05/MD06 omit it — contract
+        unchanged. Gate must not acquire locks that invert order vs KIS flock.
+        """
         if not live_enabled:
             raise KisSharedStateError("KIS_LIVE_READ_DISABLED")
         if not isinstance(credentials, KisCredentials):
@@ -354,6 +467,13 @@ class KisSharedState:
                 if state["last_token_attempt"] is not None \
                         and now - state["last_token_attempt"] < MIN_TOKEN_ISSUE_GAP:
                     raise KisSharedStateError("KIS_SHARED_TOKEN_ISSUE_TOO_SOON")
+                if critical_gate is not None:
+                    critical_gate.before_token_http(
+                        self._critical_snap(
+                            state, now, allow_new_token=allow_new_token,
+                            phase="BEFORE_TOKEN_POST",
+                        )
+                    )
                 # An independent marker survives state-file loss. Place it
                 # BEFORE quota reservation/transport and fail closed on I/O.
                 self._mark_token_attempt_once()
@@ -382,6 +502,19 @@ class KisSharedState:
                 state["expires_at"] = now + ttl - 60
                 self._write(state)
             now = self._now(state)
+            if critical_gate is not None:
+                # Re-read after possible token POST; gate sees live ledger.
+                state = self._read(fingerprint)
+                now = self._now(state)
+                critical_gate.before_quote_http(
+                    self._critical_snap(
+                        state, now, allow_new_token=allow_new_token,
+                        phase="BEFORE_QUOTE_GET",
+                    )
+                )
+                token = state["token"]
+                if not _valid_token(token):
+                    raise KisSharedStateError("KIS_SHARED_TOKEN_MISSING_ISSUE_DENIED")
             # Debit quota and timestamp before GET, including failed attempts.
             state["last_quote_attempt"] = now
             self._reserve(state, now)
