@@ -1,0 +1,7 @@
+# MD08D owner long-history management UI — default OFF overlay only.
+# Not installed/activated by merge. Separate owner approval required.
+# Does NOT unlock live KIS HTTPS or flip MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED.
+services:
+  backend:
+    environment:
+      FOLIOSENTRY_MD08_OWNER_MANAGEMENT_ENABLED: "${FOLIOSENTRY_MD08_OWNER_MANAGEMENT_ENABLED:-no}"

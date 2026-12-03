@@ -543,8 +543,14 @@
 ## MD08C2 merged / MD08C3 collector CLI + process safety (2026-12-03)
 - **MD08C2** PR **#57** merged `main@e87d8b7d2c0713ff6bf0c03e3a2eace0fb9ee08e` — default-OFF collector adapter + persistence (`backend/app/md08_long_history_collector.py`, `docs/MD08C2_COLLECTOR_PERSISTENCE.md`). Reported hosted CI success on that merge lineage.
 - Finite **in-flight** overall-deadline timeout with **cancel + wait-until-worker-exit**. Phase budgets declared only on synthetic C2 path. Pilot DB identity `005930/XKRX/KRW` + `AAPL/XNAS/USD` fixed **365d**. PriceBar RAW/PARTIAL/`is_final=false`/`source_observed_at=null`. FakeStore ≠ PG proof.
-- **MD08C3** Draft PR **#58** = **offline collector runtime** (CLI + HTTPS adapter + process hard timeout + FD supervisor channel). `MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED=False` — real MD08→KIS HTTPS cannot be unlocked by env/permit/`outbound_enabled` alone; flip only in a **separate activation PR** after MiniPC preflight. MD05/MD06 KIS callers untouched. Docs: `docs/MD08C3_COLLECTOR_RUNTIME.md`.
+- **MD08C3** PR **#58** merged `main@8fdcc2c460588d9b4efd08b56d3e21697b896889` — offline collector runtime (CLI + HTTPS adapter + process hard timeout + FD supervisor channel). Post-merge Hosted CI run **#434** SUCCESS. `MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED=False` — real MD08→KIS HTTPS cannot be unlocked by env/permit/`outbound_enabled` alone; flip only in a **separate activation PR** after MiniPC preflight. MD05/MD06 KIS callers untouched. Docs: `docs/MD08C3_COLLECTOR_RUNTIME.md`.
 - Supervisor sealed pipe FD required; env token alone rejected. **`fd_adopted` is not full OS authentication** — real supervisor execution relationship + cgroup containment are activation-required checks (`C3_CGROUP_CONTAINMENT_VERIFIED_IN_CLOUD=False`).
 - Process/HTTPS offline tests: TERM→KILL, PDEATHSIG setup fail-closed, loopback delayed/trickle, synthetic subprocess collect (KIS outbound 0). Phase kernel hard-cut not claimed. Hard timeout ≤90s.
 - MD06 observation **file contract** wired; live systemd observation generation, mount/credential paths, parent-death containment, runtime activation gate = MiniPC preflight → activation PR. No ops install/timer registration from this PR.
-- Preserve MD05/MD06D/SIG01–03/MD08B/C1/C2 policies. No live KIS/token, ops/DB migration, deploy, trade signals/alerts, or main merge from MD08C3 alone.
+- Preserve MD05/MD06D/SIG01–03/MD08B/C1/C2 policies. No live KIS/token, ops/DB migration, deploy, trade signals/alerts from MD08C3 alone.
+
+## MD08C3 merged / MD08D Owner 관리 UI (2026-12-03)
+- MD08D adds owner-only default-off `FOLIOSENTRY_MD08_OWNER_MANAGEMENT_ENABLED` (`compose.md08d.yml`). Capability / plan-preview / status GETs + command POST UI on 실제 종목 관리. Reuses planner/progress store/C1–C3 gates — **no** duplicate KIS path, **no** HTTP `collect-window`, **no** DB migration.
+- Pilot fixed `PILOT_1Y_005930_AAPL` (삼성전자·Apple 1Y). Plan preview shows window 수·예상 요청 수; status shows progress ratio, inserted/unchanged, Korean state, coverage 미확정. 완료율 ≠ coverage 확정.
+- 조회/변경 분리. POST는 명시적 승인·현재 job/attempt 검증·중복/stale 거부 후, activation 전 **항상** 서버 503 `MD08_C3_LIVE_HTTPS_ACTIVATION_REQUIRED` (`MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED=False` 유지). UI disable만으로 보호하지 않음.
+- Docs: `docs/MD08D_OWNER_HISTORY_MANAGEMENT.md`. Merge/deploy/live collect/MiniPC enablement remain separate approvals.

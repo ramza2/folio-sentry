@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { useOwnerAuth } from "./AuthGate";
+import LongHistoryManagementPanel from "./LongHistoryManagementPanel";
 import ReferenceHistoryChart from "./ReferenceHistoryChart";
 import { hiddenQuoteLabel } from "./realQuoteStatus";
 import { calculateValuation, summarizeValuations, formatMoney, formatReturn } from "./referenceValuation";
@@ -298,6 +299,13 @@ export default function RealPortfolioPage() {
           ))}
         </section>
       )}
+
+      <LongHistoryManagementPanel
+        csrfToken={csrfToken}
+        busy={busy}
+        onBusy={execute}
+      />
+
       <section className="card real-card">
         <div className="real-section-title">
           <h3>보유·관심 목록</h3><span>{rows.length}건{nextRows ? " 이상" : ""}</span>
