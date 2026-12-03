@@ -199,10 +199,16 @@ class Md08KisHttpsAdapter:
 
         self._require_not_cancelled()
         overall_deadline = self._mono() + self._overall
-        connect_budget = min(self._connect, self._remaining(overall_deadline))
+        # Absolute phase deadlines (not only overall-remaining).
+        connect_deadline = self._mono() + self._connect
         query = ("?" + urlencode(params)) if params else ""
         payload = json.dumps(body).encode("utf-8") if body is not None else None
         request_path = path + query
+        connect_budget = min(
+            self._connect,
+            self._remaining(overall_deadline),
+            self._remaining(connect_deadline),
+        )
 
         with self._lock:
             self._cancelled = False
@@ -219,17 +225,21 @@ class Md08KisHttpsAdapter:
         self._calls += 1
         try:
             self._require_not_cancelled()
-            # Connect phase
             connect = getattr(conn, "connect", None)
             if callable(connect):
                 try:
                     connect()
                 except (OSError, TimeoutError, socket.timeout) as exc:
                     raise HttpsAdapterError("MD08_C3_TRANSPORT_TIMEOUT") from exc
-            self._remaining(overall_deadline)
+            self._remaining(min(overall_deadline, connect_deadline))
 
-            # Response-header phase budget
-            response_budget = min(self._response, self._remaining(overall_deadline))
+            # Absolute response-header deadline.
+            response_deadline = self._mono() + self._response
+            response_budget = min(
+                self._response,
+                self._remaining(overall_deadline),
+                self._remaining(response_deadline),
+            )
             sock = getattr(conn, "sock", None)
             if sock is not None and hasattr(sock, "settimeout"):
                 sock.settimeout(response_budget)
@@ -242,25 +252,28 @@ class Md08KisHttpsAdapter:
                 if self._cancelled:
                     raise HttpsAdapterError("MD08_C3_TRANSPORT_CANCELLED") from None
                 raise HttpsAdapterError("MD08_C3_TRANSPORT_TIMEOUT") from exc
+            self._remaining(min(overall_deadline, response_deadline))
 
             if not isinstance(reply, HTTPResponse) and not hasattr(reply, "status"):
                 raise HttpsAdapterError("MD08_C3_TRANSPORT_FAILED")
             status = int(getattr(reply, "status"))
-            # Explicit redirect rejection (no auto-follow).
             if status in (301, 302, 303, 307, 308):
                 raise HttpsAdapterError("MD08_C3_REDIRECT_REJECTED")
             if status != 200:
                 raise HttpsAdapterError("MD08_C3_TRANSPORT_FAILED")
 
-            # Body phase budget
-            body_budget = min(self._body, self._remaining(overall_deadline))
+            # Absolute body deadline.
+            body_deadline = self._mono() + self._body
+            body_budget = min(
+                self._body,
+                self._remaining(overall_deadline),
+                self._remaining(body_deadline),
+            )
             if sock is not None and hasattr(sock, "settimeout"):
                 sock.settimeout(body_budget)
             try:
-                # Trickle-safe: read in chunks until size/deadline.
                 chunks: list[bytes] = []
                 total = 0
-                body_deadline = self._mono() + body_budget
                 while True:
                     self._remaining(min(overall_deadline, body_deadline))
                     self._require_not_cancelled()
@@ -279,11 +292,12 @@ class Md08KisHttpsAdapter:
                     raise HttpsAdapterError("MD08_C3_TRANSPORT_CANCELLED") from None
                 raise HttpsAdapterError("MD08_C3_TRANSPORT_TIMEOUT") from exc
 
-            content_type = ""
             headers_obj = getattr(reply, "headers", None)
+            content_type = ""
             if headers_obj is not None:
                 content_type = str(headers_obj.get("Content-Type", "")).lower()
-            if content_type and not content_type.startswith("application/json"):
+            # Content-Type is mandatory (empty/missing rejected).
+            if not content_type.startswith("application/json"):
                 raise HttpsAdapterError("MD08_C3_NON_JSON_REPLY")
             try:
                 value = json.loads(raw)

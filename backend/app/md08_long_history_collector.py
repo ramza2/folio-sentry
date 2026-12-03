@@ -284,16 +284,19 @@ def bind_pilot_instrument(
 
 
 def _is_c3_live_adapter(transport: object) -> bool:
-    return bool(getattr(transport, "md08c3_live_https_adapter", False))
+    """Only the real Md08KisHttpsAdapter class qualifies — marker attrs alone fail."""
+    # Local import avoids cycles at module load.
+    from app.md08_https_adapter import Md08KisHttpsAdapter
+
+    return isinstance(transport, Md08KisHttpsAdapter)
 
 
 def require_synthetic_transport(transport: object) -> None:
-    """Reject live HTTPS unless C3 ops authorization + MD08 live adapter."""
+    """Reject live HTTPS unless C3 ops authorization + real Md08KisHttpsAdapter."""
     if isinstance(transport, FiniteInFlightTransport):
         require_synthetic_transport(transport.inner)
         return
     if isinstance(transport, KisHttpsTransport) and not _is_c3_live_adapter(transport):
-        # Bare KisHttpsTransport remains blocked; use Md08KisHttpsAdapter.
         raise CollectorError("MD08_C2_LIVE_HTTPS_BLOCKED_UNTIL_C3")
     if _is_c3_live_adapter(transport):
         if not ops_live_https_authorized():
@@ -301,12 +304,17 @@ def require_synthetic_transport(transport: object) -> None:
         if not getattr(transport, "md08c3_cancellable", False):
             raise CollectorError("MD08_C3_TRANSPORT_NOT_CANCELLABLE")
         return
+    # Marker-only impostors (arbitrary objects with md08c3_live_https_adapter=True).
+    if getattr(transport, "md08c3_live_https_adapter", False) and not _is_c3_live_adapter(
+        transport
+    ):
+        raise CollectorError("MD08_C3_LIVE_ADAPTER_IMPOSTOR")
     if not getattr(transport, "md08c2_synthetic_transport", False):
         raise CollectorError("MD08_C2_SYNTHETIC_TRANSPORT_REQUIRED")
 
 
 def require_transport_for_mode(transport: object, *, live: bool) -> None:
-    """Ops live path requires authorized C3 adapter; tests use synthetic."""
+    """Ops live path requires authorized real C3 adapter; tests use synthetic."""
     if live:
         if not ops_live_https_authorized():
             raise CollectorError("MD08_C3_LIVE_HTTPS_NOT_AUTHORIZED")
@@ -314,6 +322,8 @@ def require_transport_for_mode(transport: object, *, live: bool) -> None:
             require_transport_for_mode(transport.inner, live=True)
             return
         if not _is_c3_live_adapter(transport):
+            if getattr(transport, "md08c3_live_https_adapter", False):
+                raise CollectorError("MD08_C3_LIVE_ADAPTER_IMPOSTOR")
             raise CollectorError("MD08_C3_LIVE_ADAPTER_REQUIRED")
         if not getattr(transport, "outbound_enabled", False):
             raise CollectorError("MD08_C3_LIVE_HTTPS_DISABLED")

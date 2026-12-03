@@ -1,9 +1,9 @@
 """MD08C3: owner-gated long-history collector runtime (default OFF).
 
-Wires C1 execution safety + C2 persistence + C3 process hard timeout + HTTPS
-adapter + MD06 observation + DB instrument resolve. Ops activation requires
-verified env flags AND separate owner approval — this module never auto-enables
-live MiniPC collection. No trade signals/alerts. Safe status/codes only.
+Live collect runs **only** through the verified supervisor → isolated worker
+path. Direct ``collect_one_window_ops`` without a supervisor permit is rejected.
+Hard timeouts are clamped to MD06 headroom; env/boolean alone cannot bypass
+process isolation. No trade signals/alerts. Safe status/codes only.
 """
 from __future__ import annotations
 
@@ -11,8 +11,9 @@ from dataclasses import dataclass
 from datetime import date
 import os
 from pathlib import Path
+import secrets
 import stat
-from typing import Callable, Literal, Mapping
+from typing import Callable, Literal, Mapping, Sequence
 
 from sqlalchemy.orm import Session
 
@@ -21,6 +22,7 @@ from app.kis_shared_state import KisSharedState
 from app.md08_execution_safety import (
     ENV_ALLOW_NEW_TOKEN,
     ENV_ENABLED,
+    MD06_HEADROOM_SECONDS,
     Md08ExecutionSafetyController,
     ScheduleProvider,
 )
@@ -42,31 +44,38 @@ from app.md08_long_history_collector import (
 )
 from app.md08_long_history_planner import (
     MD08C_CONTRACT,
+    InstrumentPlan,
     PilotApproval,
     plan_instrument,
     validate_pilot_approval,
 )
 from app.md08_md06_observation import (
     Md06RealtimeScheduleProvider,
+    count_active_tracked_targets,
     validate_shared_state_directory,
 )
 from app.md08_process_isolation import (
     C3_PROCESS_HARD_TIMEOUT_IMPLEMENTED,
     DEFAULT_HARD_TIMEOUT_SECONDS,
+    MAX_HARD_TIMEOUT_SECONDS,
     ProcessIsolationError,
     ProcessRunResult,
     assert_flock_not_released_while_worker_alive,
+    clamp_hard_timeout_seconds,
     python_module_argv,
     run_with_hard_timeout,
 )
 from app.md08_progress_store import JobRecord, Md08ProgressStore, instrument_key
 
-POLICY_VERSION = "MD08C3_COLLECTOR_RUNTIME_V1"
+POLICY_VERSION = "MD08C3_COLLECTOR_RUNTIME_V2"
 ENV_OPS_LIVE_HTTPS = "FOLIOSENTRY_MD08_OPS_LIVE_HTTPS_APPROVED"
 ENV_OWNER_APPROVAL_ID = "FOLIOSENTRY_MD08_OWNER_APPROVAL_ID"
 ENV_HARD_TIMEOUT = "FOLIOSENTRY_MD08_PROCESS_HARD_TIMEOUT_SECONDS"
+ENV_SUPERVISOR_PERMIT = "FOLIOSENTRY_MD08_C3_SUPERVISOR_PERMIT"
+ENV_SYNTHETIC_INTEGRATION = "FOLIOSENTRY_MD08_C3_SYNTHETIC_INTEGRATION"
 PILOT_SCOPE: Literal["PILOT_1Y_005930_AAPL"] = "PILOT_1Y_005930_AAPL"
 ENABLED_VALUE = "yes"
+assert MAX_HARD_TIMEOUT_SECONDS < MD06_HEADROOM_SECONDS
 
 
 class RuntimeErrorCode(RuntimeError):
@@ -89,6 +98,27 @@ class RuntimeStatus:
     alert_allowed: Literal[False] = False
 
 
+@dataclass(frozen=True, slots=True)
+class PlanPreview:
+    """Read-only plan preview — does not create durable job state."""
+
+    approval_id: str
+    scope: str
+    target_end: date
+    instrument_keys: tuple[str, ...]
+    window_counts: Mapping[str, int]
+    durable_job_created: Literal[False] = False
+
+
+@dataclass(frozen=True, slots=True)
+class SupervisorPermit:
+    """Process-local permit minted only by the isolated supervisor path."""
+
+    token: str
+    approval_id: str
+    allow_synthetic: bool = False
+
+
 def _env_yes(name: str) -> bool:
     return os.environ.get(name, "no").strip().lower() == ENABLED_VALUE
 
@@ -98,7 +128,6 @@ def verify_runtime_gates(
     approval: PilotApproval | None = None,
     require_ops_live: bool = False,
 ) -> None:
-    """Wire gates to real env/approval conditions — not constants alone."""
     if LIVE_HTTPS_AUTHORIZED_BY_CONSTANTS_ALONE:
         raise RuntimeErrorCode("MD08_C3_CONSTANTS_ALONE_FORBIDDEN")
     if not C2_FINITE_TRANSPORT_TIMEOUT_IMPLEMENTED:
@@ -152,13 +181,12 @@ def build_pilot_approval(approval_id: str) -> PilotApproval:
     return approval
 
 
-def plan_pilot_job(
-    progress: Md08ProgressStore,
+def preview_pilot_plan(
     *,
     approval: PilotApproval,
     target_end: date,
-) -> JobRecord:
-    """Create durable job plans for the fixed pilot — no HTTP."""
+) -> PlanPreview:
+    """Read-only window planning — no durable progress write."""
     validate_pilot_approval(approval)
     if approval.scope != PILOT_SCOPE:
         raise RuntimeErrorCode("MD08_C3_APPROVAL_SCOPE_INVALID")
@@ -166,14 +194,90 @@ def plan_pilot_job(
         plan_instrument("KR", "005930", target_end=target_end, depth="1Y", approval=approval),
         plan_instrument("US", "AAPL", target_end=target_end, depth="1Y", approval=approval),
     )
-    assert_pilot_keys_only(tuple(instrument_key(p.market, p.symbol) for p in plans))
-    return progress.create_job(approval=approval, plans=plans)
+    keys = tuple(instrument_key(p.market, p.symbol) for p in plans)
+    assert_pilot_keys_only(keys)
+    return PlanPreview(
+        approval_id=approval.approval_id,
+        scope=approval.scope,
+        target_end=target_end,
+        instrument_keys=keys,
+        window_counts={instrument_key(p.market, p.symbol): len(p.windows) for p in plans},
+    )
+
+
+def create_pilot_job(
+    progress: Md08ProgressStore,
+    *,
+    approval: PilotApproval,
+    target_end: date,
+) -> JobRecord:
+    """Mutating durable job creation — requires caller approval confirm."""
+    preview = preview_pilot_plan(approval=approval, target_end=target_end)
+    plans = (
+        plan_instrument("KR", "005930", target_end=target_end, depth="1Y", approval=approval),
+        plan_instrument("US", "AAPL", target_end=target_end, depth="1Y", approval=approval),
+    )
+    job = progress.create_job(approval=approval, plans=plans)
+    if job.approval_id != preview.approval_id or job.approval_scope != preview.scope:
+        raise RuntimeErrorCode("MD08_C3_JOB_APPROVAL_MISMATCH")
+    if tuple(sorted(job.instrument_keys)) != tuple(sorted(preview.instrument_keys)):
+        raise RuntimeErrorCode("MD08_C3_JOB_INSTRUMENT_MISMATCH")
+    return job
+
+
+# Back-compat alias used by earlier tests — mutating.
+def plan_pilot_job(
+    progress: Md08ProgressStore,
+    *,
+    approval: PilotApproval,
+    target_end: date,
+) -> JobRecord:
+    return create_pilot_job(progress, approval=approval, target_end=target_end)
+
+
+def mint_supervisor_permit(
+    *,
+    approval: PilotApproval,
+    allow_synthetic: bool = False,
+) -> SupervisorPermit:
+    """Only the isolated supervisor path should mint permits."""
+    validate_pilot_approval(approval)
+    if allow_synthetic and not _env_yes(ENV_SYNTHETIC_INTEGRATION):
+        raise RuntimeErrorCode("MD08_C3_SYNTHETIC_INTEGRATION_DISABLED")
+    if allow_synthetic and ops_live_https_authorized():
+        # Never mix synthetic integration with live ops authorization.
+        raise RuntimeErrorCode("MD08_C3_SYNTHETIC_LIVE_MIX_FORBIDDEN")
+    return SupervisorPermit(
+        token=secrets.token_hex(16),
+        approval_id=approval.approval_id,
+        allow_synthetic=bool(allow_synthetic),
+    )
+
+
+def require_supervisor_permit(
+    permit: SupervisorPermit | None,
+    *,
+    approval: PilotApproval,
+) -> SupervisorPermit:
+    if permit is None:
+        # Also accept env-injected permit from isolated worker.
+        token = os.environ.get(ENV_SUPERVISOR_PERMIT, "").strip()
+        if not token:
+            raise RuntimeErrorCode("MD08_C3_SUPERVISOR_REQUIRED")
+        permit = SupervisorPermit(
+            token=token,
+            approval_id=os.environ.get(ENV_OWNER_APPROVAL_ID, "").strip() or approval.approval_id,
+            allow_synthetic=_env_yes(ENV_SYNTHETIC_INTEGRATION),
+        )
+    if permit.approval_id != approval.approval_id:
+        raise RuntimeErrorCode("MD08_C3_SUPERVISOR_APPROVAL_MISMATCH")
+    if not permit.token or len(permit.token) < 16:
+        raise RuntimeErrorCode("MD08_C3_SUPERVISOR_PERMIT_INVALID")
+    return permit
 
 
 @dataclass
 class OpsCollectorBundle:
-    """Fully wired ops bundle. FakeStore / synthetic transport injection forbidden."""
-
     controller: Md08ExecutionSafetyController
     collector: Md08LongHistoryCollector
     progress: Md08ProgressStore
@@ -227,7 +331,6 @@ def build_ops_bundle(
     schedule_provider: ScheduleProvider | None = None,
     self_holds_lock: Callable[[], bool] | None = None,
 ) -> OpsCollectorBundle:
-    """Construct the ops path. Rejects FakeStore and arbitrary transport injection."""
     validate_shared_state_directory(md06_dir)
     require_private_progress_dir(progress_dir)
     validate_pilot_approval(approval)
@@ -252,12 +355,13 @@ def build_ops_bundle(
         lambda: getattr(controller, "_owner_thread_id", None) is not None
     )
     provider = schedule_provider or Md06RealtimeScheduleProvider(
-        md06_dir, self_holds_lock=holds,
+        md06_dir,
+        self_holds_lock=holds,
+        active_target_counts=lambda: count_active_tracked_targets(session_factory),
     )
     resolver = make_session_factory_resolver(session_factory)
     assert_ops_resolver(resolver)
 
-    # Ops path: session_factory only — no FakeStore persist_batch injection.
     collector = Md08LongHistoryCollector(
         controller=controller,
         progress_store=progress,
@@ -269,7 +373,6 @@ def build_ops_bundle(
     )
     live_ok = ops_live_https_authorized() and outbound_https
     transport = Md08KisHttpsAdapter(outbound_enabled=live_ok)
-    # credentials reserved for future collect; unused when live blocked.
     _ = credentials
     assert MD08C_CONTRACT.c3_process_hard_timeout_implemented is True
     return OpsCollectorBundle(
@@ -291,40 +394,93 @@ def collect_one_window_ops(
     key: str,
     *,
     credentials: KisCredentials,
+    supervisor_permit: SupervisorPermit | None = None,
+    transport=None,
 ) -> WindowCollectionResult:
-    """Single-window collect under execution lock. Requires ops live auth."""
+    """Single-window collect — **supervisor permit required** (no direct bypass)."""
+    permit = require_supervisor_permit(supervisor_permit, approval=bundle.approval)
+    # Verify job/approval/window identity before any HTTP.
+    job = bundle.progress.load_job()
+    if job.approval_id != bundle.approval.approval_id:
+        raise RuntimeErrorCode("MD08_C3_JOB_APPROVAL_MISMATCH")
+    if job.approval_scope != PILOT_SCOPE or job.target_depth != "1Y":
+        raise RuntimeErrorCode("MD08_C3_APPROVAL_SCOPE_INVALID")
+    window = bundle.progress.current_window(key)
+    if window is None:
+        raise RuntimeErrorCode("MD08_C3_NO_CURRENT_WINDOW")
+
+    if permit.allow_synthetic:
+        if not _env_yes(ENV_SYNTHETIC_INTEGRATION):
+            raise RuntimeErrorCode("MD08_C3_SYNTHETIC_INTEGRATION_DISABLED")
+        if ops_live_https_authorized():
+            raise RuntimeErrorCode("MD08_C3_SYNTHETIC_LIVE_MIX_FORBIDDEN")
+        if transport is None:
+            raise RuntimeErrorCode("MD08_C3_SYNTHETIC_TRANSPORT_REQUIRED")
+        require_transport_for_mode(transport, live=False)
+        verify_runtime_gates(approval=bundle.approval, require_ops_live=False)
+        with bundle.controller.execution_lock():
+            return bundle.collector.collect_current_window(
+                key,
+                credentials=credentials,
+                transport=transport,
+                schedule_provider=bundle.schedule_provider,
+                live_enabled=True,
+            )
+
     verify_runtime_gates(approval=bundle.approval, require_ops_live=True)
-    require_transport_for_mode(bundle.transport, live=True)
+    live_transport = transport if transport is not None else bundle.transport
+    require_transport_for_mode(live_transport, live=True)
     with bundle.controller.execution_lock():
         return bundle.collector.collect_current_window(
             key,
             credentials=credentials,
-            transport=bundle.transport,
+            transport=live_transport,
             schedule_provider=bundle.schedule_provider,
             live_enabled=True,
         )
 
 
+def resolve_hard_timeout_seconds(requested: float | None) -> float:
+    if requested is None:
+        raw = os.environ.get(ENV_HARD_TIMEOUT, "").strip()
+        requested = float(raw) if raw else DEFAULT_HARD_TIMEOUT_SECONDS
+    return clamp_hard_timeout_seconds(float(requested))
+
+
+def merge_isolated_env(
+    base: Mapping[str, str],
+    *,
+    approval: PilotApproval,
+    permit: SupervisorPermit,
+) -> dict[str, str]:
+    """Build child env without overwriting a pre-set mismatched approval id."""
+    env = dict(base)
+    existing = env.get(ENV_OWNER_APPROVAL_ID, "").strip()
+    if existing and existing != approval.approval_id:
+        raise RuntimeErrorCode("MD08_C3_ISOLATED_APPROVAL_ENV_CONFLICT")
+    if not existing:
+        env[ENV_OWNER_APPROVAL_ID] = approval.approval_id
+    env[ENV_SUPERVISOR_PERMIT] = permit.token
+    if permit.allow_synthetic:
+        env[ENV_SYNTHETIC_INTEGRATION] = "yes"
+    return env
+
+
 def run_isolated_worker(
-    argv: list[str],
+    argv: Sequence[str],
     *,
     hard_timeout_seconds: float | None = None,
     env: Mapping[str, str] | None = None,
 ) -> ProcessRunResult:
-    """Parent entry: hard-timeout isolate a collector worker subprocess."""
-    if hard_timeout_seconds is None:
-        raw = os.environ.get(ENV_HARD_TIMEOUT, "").strip()
-        hard_timeout_seconds = (
-            float(raw) if raw else DEFAULT_HARD_TIMEOUT_SECONDS
-        )
+    """Parent supervisor: hard-timeout isolate a collector worker subprocess."""
+    timeout = resolve_hard_timeout_seconds(hard_timeout_seconds)
     try:
         result = run_with_hard_timeout(
             argv,
-            hard_timeout_seconds=hard_timeout_seconds,
+            hard_timeout_seconds=timeout,
             env=env,
         )
     except ProcessIsolationError as exc:
-        # Parent must treat alive workers as fatal — do not pretend flock is free.
         assert_flock_not_released_while_worker_alive(
             worker_alive=True, flock_release_attempted=True,
         )
@@ -334,6 +490,8 @@ def run_isolated_worker(
             worker_alive=True, flock_release_attempted=True,
         )
         raise RuntimeErrorCode("MD08_C3_CANCEL_UNRESPONSIVE_WORKER_ALIVE")
+    if not result.process_group_exited:
+        raise RuntimeErrorCode("MD08_C3_PROCESS_GROUP_STILL_ALIVE")
     return result
 
 
@@ -342,7 +500,6 @@ def worker_argv_for_command(command: str, *args: str) -> list[str]:
 
 
 def safe_status_line(status: RuntimeStatus) -> str:
-    """Counts/state only — never tokens, bodies, OHLCV."""
     parts = [
         f"MD08C3_STATUS={status.job_state or 'NONE'}",
         f"ENABLED={'yes' if status.enabled else 'no'}",
@@ -362,16 +519,26 @@ __all__ = (
     "ENV_HARD_TIMEOUT",
     "ENV_OPS_LIVE_HTTPS",
     "ENV_OWNER_APPROVAL_ID",
+    "ENV_SUPERVISOR_PERMIT",
+    "ENV_SYNTHETIC_INTEGRATION",
     "PILOT_SCOPE",
     "POLICY_VERSION",
     "OpsCollectorBundle",
+    "PlanPreview",
     "RuntimeErrorCode",
     "RuntimeStatus",
+    "SupervisorPermit",
     "build_ops_bundle",
     "build_pilot_approval",
     "collect_one_window_ops",
+    "create_pilot_job",
+    "merge_isolated_env",
+    "mint_supervisor_permit",
     "plan_pilot_job",
+    "preview_pilot_plan",
     "require_private_progress_dir",
+    "require_supervisor_permit",
+    "resolve_hard_timeout_seconds",
     "run_isolated_worker",
     "safe_status_line",
     "verify_runtime_gates",

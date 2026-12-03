@@ -1,8 +1,19 @@
 """MD08C3: real MD06 KR/US schedule / timer / window observation adapter.
 
 Reads private schedule + last-status files, optional systemd timer facts, and
-recomputes market-local windows with TZ/DST. Missing/stale/unclear → fail
-closed (UNCLEAR). Own MD08 lock is never reported as MD06 running.
+recomputes market-local windows with TZ/DST. Missing/stale/unclear/disabled →
+fail closed (UNCLEAR).
+
+Distinctions:
+- Real-time observation freshness (timer facts) is separate from last-status age
+  (default 36h).
+- ``timer unit enabled`` ≠ ``service currently running``.
+  ScheduleInput.timer_active is set **only** when the collect service is active.
+  Enabled timers contribute via next_timer_fire_at reservation, not timer_active.
+- Own MD08 lock is never reported as MD06 running.
+
+Host↔container delivery of systemd facts remains a separate MiniPC read-only
+verification (not claimed PASS by this module alone).
 """
 from __future__ import annotations
 
@@ -16,15 +27,21 @@ import stat
 from typing import Callable, Literal
 from zoneinfo import ZoneInfo
 
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
 from app.md08_execution_safety import MD06_COLLECTOR_LOCK, observe_md06_schedule
 from app.md08_long_history_planner import (
     MD06_MAX_TARGETS,
     Md06ScheduleInput,
     md06_timer_fire_at,
 )
+from app.portfolio_models import Instrument, TrackedInstrument
 
-POLICY_VERSION = "MD08C3_MD06_OBSERVE_V1"
+POLICY_VERSION = "MD08C3_MD06_OBSERVE_V2"
 DEFAULT_STATUS_MAX_AGE = timedelta(hours=36)
+# Real-time timer/service observation must be fresh (seconds), not 36h.
+DEFAULT_OBSERVATION_MAX_AGE = timedelta(seconds=60)
 SCHEDULE_KEYS = frozenset({"enabled", "allow_new_token", "backend_image"})
 
 
@@ -37,8 +54,8 @@ class SystemdTimerFacts:
     """Injected or host-observed timer/service facts (no secrets)."""
 
     market: Literal["KR", "US"]
-    timer_active: bool
-    service_active: bool
+    timer_active: bool  # systemd timer unit ActiveState=active (enabled schedule)
+    service_active: bool  # collect@.service currently running
     next_fire_at: datetime | None
     unit_file_state: str  # enabled|disabled|static|unknown
     observed_at: datetime
@@ -68,7 +85,6 @@ def _private(info: os.stat_result, kind, mode: int) -> bool:
 
 
 def validate_shared_state_directory(directory: Path) -> Path:
-    """Require absolute 0700 owner-only directory (KIS/MD06 shared state)."""
     if not isinstance(directory, Path):
         raise Md06ObservationError("MD08_C3_STATE_PATH_INVALID")
     if not directory.is_absolute():
@@ -161,11 +177,6 @@ def probe_md06_collector_lock_held_by_other(
     *,
     self_holds_lock: bool,
 ) -> bool:
-    """Return True only when another process holds md06-collector.lock.
-
-    When MD08 itself holds the lock (``self_holds_lock=True``), always False —
-    never treat own lock as MD06 running.
-    """
     if self_holds_lock:
         return False
     validate_shared_state_directory(directory)
@@ -187,7 +198,6 @@ def probe_md06_collector_lock_held_by_other(
 def next_scheduled_fire(
     market: Literal["KR", "US"], now: datetime,
 ) -> datetime:
-    """Next Tue–Sat market-local 07:00 after ``now`` (DST-aware)."""
     local_now = _require_aware(now).astimezone(
         ZoneInfo("Asia/Seoul" if market == "KR" else "America/New_York")
     )
@@ -195,18 +205,60 @@ def next_scheduled_fire(
     for offset in range(0, 8):
         candidate_day = day.fromordinal(day.toordinal() + offset)
         fire = md06_timer_fire_at(market, candidate_day)
-        if fire.weekday() not in (1, 2, 3, 4, 5):  # Tue-Sat
+        if fire.weekday() not in (1, 2, 3, 4, 5):
             continue
         if fire > local_now:
             return fire
     raise Md06ObservationError("MD08_C3_NEXT_FIRE_UNAVAILABLE")
 
 
-class Md06RealtimeScheduleProvider:
-    """Build dual-market ScheduleProvider inputs from real host observations.
+def validate_next_fire(
+    market: Literal["KR", "US"],
+    now: datetime,
+    next_fire: datetime,
+) -> datetime:
+    """Reject past/naive/wrong-TZ fires; must match Tue–Sat 07:00 market-local."""
+    fire = _require_aware(next_fire)
+    now_a = _require_aware(now)
+    if fire <= now_a:
+        raise Md06ObservationError("MD08_C3_NEXT_FIRE_NOT_FUTURE")
+    local = fire.astimezone(
+        ZoneInfo("Asia/Seoul" if market == "KR" else "America/New_York")
+    )
+    if local.weekday() not in (1, 2, 3, 4, 5) or local.hour != 7 or local.minute != 0:
+        raise Md06ObservationError("MD08_C3_NEXT_FIRE_INVALID")
+    expected = md06_timer_fire_at(market, local.date())
+    if fire != expected:
+        raise Md06ObservationError("MD08_C3_NEXT_FIRE_MISMATCH")
+    return fire
 
-    Synthetic tests inject ``timer_facts`` / clocks. Ops path uses host files.
-    """
+
+def count_active_tracked_targets(
+    session_factory: Callable[[], Session],
+) -> tuple[int, int]:
+    """DB active tracked instrument counts for KR/US (MD06 target pressure)."""
+    session = session_factory()
+    try:
+        rows = session.execute(
+            select(Instrument.market, func.count())
+            .join(TrackedInstrument, TrackedInstrument.instrument_id == Instrument.id)
+            .where(Instrument.active.is_(True))
+            .group_by(Instrument.market)
+        ).all()
+        counts = {"KR": 0, "US": 0}
+        for market, count in rows:
+            if market in counts:
+                counts[market] = int(count)
+        kr, us = counts["KR"], counts["US"]
+        if kr > MD06_MAX_TARGETS or us > MD06_MAX_TARGETS:
+            raise Md06ObservationError("MD08_C3_TARGET_COUNT_EXCEEDS_MAX")
+        return kr, us
+    finally:
+        session.close()
+
+
+class Md06RealtimeScheduleProvider:
+    """Build dual-market ScheduleProvider inputs from real host observations."""
 
     def __init__(
         self,
@@ -218,6 +270,7 @@ class Md06RealtimeScheduleProvider:
         now: Callable[[], datetime] | None = None,
         require_schedule_config: bool = True,
         status_max_age: timedelta = DEFAULT_STATUS_MAX_AGE,
+        observation_max_age: timedelta = DEFAULT_OBSERVATION_MAX_AGE,
     ):
         self._dir = validate_shared_state_directory(state_directory)
         self._timer_facts = timer_facts
@@ -225,7 +278,8 @@ class Md06RealtimeScheduleProvider:
         self._self_holds = self_holds_lock or (lambda: False)
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._require_config = bool(require_schedule_config)
-        self._max_age = status_max_age
+        self._status_max_age = status_max_age
+        self._observation_max_age = observation_max_age
 
     def _unclear(self, market: Literal["KR", "US"], now: datetime) -> Md06ScheduleInput:
         return observe_md06_schedule(
@@ -241,13 +295,18 @@ class Md06RealtimeScheduleProvider:
         now = _require_aware(self._now())
         try:
             if self._require_config:
-                read_md06_schedule_config(self._dir)
+                cfg = read_md06_schedule_config(self._dir)
+                # Disabled MD06 schedule config → fail closed (not "quiet allow").
+                if cfg["enabled"] is not True:
+                    return self._unclear("KR", now), self._unclear("US", now)
         except Md06ObservationError:
             return self._unclear("KR", now), self._unclear("US", now)
 
         try:
             kr_targets, us_targets = self._targets()
             if type(kr_targets) is not int or type(us_targets) is not int:
+                raise Md06ObservationError("MD08_C3_TARGET_COUNT_INVALID")
+            if isinstance(kr_targets, bool) or isinstance(us_targets, bool):
                 raise Md06ObservationError("MD08_C3_TARGET_COUNT_INVALID")
             if kr_targets < 0 or us_targets < 0:
                 raise Md06ObservationError("MD08_C3_TARGET_COUNT_INVALID")
@@ -261,8 +320,6 @@ class Md06RealtimeScheduleProvider:
         )
 
         if self._timer_facts is None:
-            # Without injectable/host facts, window is still computable but
-            # timer/service clarity is UNCLEAR → fail closed.
             return self._unclear("KR", now), self._unclear("US", now)
 
         try:
@@ -277,28 +334,45 @@ class Md06RealtimeScheduleProvider:
         ) -> Md06ScheduleInput:
             if facts.market != market or facts.clarity == "UNCLEAR":
                 return self._unclear(market, now)
-            age = now - _require_aware(facts.observed_at)
-            if age < timedelta(0) or age > self._max_age:
+            if facts.unit_file_state not in ("enabled", "disabled", "static"):
                 return self._unclear(market, now)
-            # Stale last-status (if present) also fail-closed.
+            # Real-time observation freshness (separate from last-status 36h).
+            age = now - _require_aware(facts.observed_at)
+            if age < timedelta(0) or age > self._observation_max_age:
+                return self._unclear(market, now)
+            # Last-status freshness is independent (36h). Stale → fail closed.
             try:
                 snap = read_md06_last_status(
-                    self._dir, market, now=now, max_age=self._max_age,
+                    self._dir, market, now=now, max_age=self._status_max_age,
                 )
             except Md06ObservationError:
                 return self._unclear(market, now)
             if snap is not None and not snap.fresh:
                 return self._unclear(market, now)
-            timer_active = bool(facts.timer_active or facts.service_active)
+
+            # timer unit enabled ≠ service running.
+            # ScheduleInput.timer_active := service currently executing only.
+            service_running = bool(facts.service_active)
             next_fire = facts.next_fire_at
-            if next_fire is None:
+            if facts.unit_file_state == "disabled" and not service_running:
+                # Disabled timer and idle service: still KNOWN with no next fire
+                # pressure only when targets==0; otherwise unclear for safety.
+                if targets > 0 and next_fire is None:
+                    return self._unclear(market, now)
+            if next_fire is None and (facts.timer_active or facts.unit_file_state == "enabled"):
                 try:
                     next_fire = next_scheduled_fire(market, now)
                 except Md06ObservationError:
                     return self._unclear(market, now)
+            if next_fire is not None:
+                try:
+                    next_fire = validate_next_fire(market, now, next_fire)
+                except Md06ObservationError:
+                    return self._unclear(market, now)
+
             return observe_md06_schedule(
                 market, now,
-                timer_active=timer_active,
+                timer_active=service_running,
                 collector_lock_held=lock_held,
                 active_target_count=targets,
                 schedule_clarity="KNOWN",
@@ -314,27 +388,29 @@ class Md06RealtimeScheduleProvider:
 def synthetic_quiet_facts(
     now: datetime,
     *,
-    kr_timer: bool = False,
-    us_timer: bool = False,
+    kr_service: bool = False,
+    us_service: bool = False,
+    kr_timer_enabled: bool = False,
+    us_timer_enabled: bool = False,
 ) -> tuple[SystemdTimerFacts, SystemdTimerFacts]:
-    """Test helper: KNOWN quiet timers with DST-aware next fire."""
+    """Test helper: KNOWN facts. timer_active flag here = unit ActiveState."""
     now = _require_aware(now)
     return (
         SystemdTimerFacts(
             market="KR",
-            timer_active=kr_timer,
-            service_active=False,
-            next_fire_at=next_scheduled_fire("KR", now),
-            unit_file_state="enabled" if kr_timer else "disabled",
+            timer_active=kr_timer_enabled,
+            service_active=kr_service,
+            next_fire_at=next_scheduled_fire("KR", now) if kr_timer_enabled else None,
+            unit_file_state="enabled" if kr_timer_enabled else "disabled",
             observed_at=now,
             clarity="KNOWN",
         ),
         SystemdTimerFacts(
             market="US",
-            timer_active=us_timer,
-            service_active=False,
-            next_fire_at=next_scheduled_fire("US", now),
-            unit_file_state="enabled" if us_timer else "disabled",
+            timer_active=us_timer_enabled,
+            service_active=us_service,
+            next_fire_at=next_scheduled_fire("US", now) if us_timer_enabled else None,
+            unit_file_state="enabled" if us_timer_enabled else "disabled",
             observed_at=now,
             clarity="KNOWN",
         ),
@@ -342,16 +418,19 @@ def synthetic_quiet_facts(
 
 
 __all__ = (
+    "DEFAULT_OBSERVATION_MAX_AGE",
     "DEFAULT_STATUS_MAX_AGE",
     "POLICY_VERSION",
     "Md06ObservationError",
     "Md06RealtimeScheduleProvider",
     "Md06StatusSnapshot",
     "SystemdTimerFacts",
+    "count_active_tracked_targets",
     "next_scheduled_fire",
     "probe_md06_collector_lock_held_by_other",
     "read_md06_last_status",
     "read_md06_schedule_config",
     "synthetic_quiet_facts",
+    "validate_next_fire",
     "validate_shared_state_directory",
 )

@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Host-only MD08C3 wrapper (default OFF). Not installed/activated by merge.
 
-Pins a healthy FolioSentry backend container and runs the owner CLI under an
-in-container hard timeout. No auto retry/schedule. Live HTTPS remains gated by
-separate private env approval — this script does not enable MiniPC collection.
+Always routes mutating collect through ``--isolated`` so the in-container CLI
+supervises a worker process group. Outer ``timeout(1)`` and inner MD08 hard
+timeout both target process groups (timeout uses its own group; CLI isolation
+uses start_new_session). Caps align with MD06 headroom — no unbounded override.
+
+Live HTTPS remains gated by separate private env approval.
 """
 from __future__ import annotations
 
@@ -18,11 +21,18 @@ import sys
 PROJECT = "foliosentry-prod"
 IMAGE = re.compile(r"sha256:[0-9a-f]{64}")
 CONTAINER = re.compile(r"[0-9a-f]{64}")
-COMMANDS = ("plan", "status", "start", "pause", "resume", "recover", "cancel")
-# Stay under a conservative host budget; inner timeout SIGTERM/KILL the child.
-WRAPPER_EXEC_TIMEOUT_SEC = 19 * 60
-KILL_GRACE_SEC = 30
-HOST_CLIENT_TIMEOUT_SEC = WRAPPER_EXEC_TIMEOUT_SEC + KILL_GRACE_SEC + 15
+COMMANDS = (
+    "plan", "plan-create", "status", "start", "pause", "resume", "recover", "cancel",
+    "collect-window",
+)
+# Inner MD08 hard timeout max is 90s (< MD06 headroom 120). Outer timeout covers
+# supervisor + TERM/KILL grace so docker-exec leftovers do not outlive the host.
+INNER_HARD_TIMEOUT_SEC = 90
+TERM_GRACE_SEC = 5
+KILL_WAIT_SEC = 15
+WRAPPER_EXEC_TIMEOUT_SEC = INNER_HARD_TIMEOUT_SEC + TERM_GRACE_SEC + KILL_WAIT_SEC + 30
+HOST_CLIENT_TIMEOUT_SEC = WRAPPER_EXEC_TIMEOUT_SEC + 30
+ISOLATED_COMMANDS = frozenset({"start", "collect-window"})
 
 
 def private(info, kind, mode):
@@ -66,7 +76,7 @@ def main(argv=None) -> int:
     parser.add_argument("--instrument", default="")
     parser.add_argument("--target-end", default="")
     args = parser.parse_args(argv)
-    if not args.confirm_owner_command:
+    if args.command != "plan" and args.command != "status" and not args.confirm_owner_command:
         print("MD08C3_ERROR=MD08_C3_OWNER_CONFIRM_REQUIRED")
         return 2
     if os.geteuid() == 0:
@@ -81,10 +91,11 @@ def main(argv=None) -> int:
     if not config["enabled"]:
         print("MD08C3_STATUS=DISABLED")
         return 2
-    # Default-off live HTTPS even when wrapper enabled for plan/status/start.
-    if config["ops_live_https"]:
-        # Still requires container env + separate owner approval; never silent.
-        pass
+    # Do not overwrite a pre-set mismatched approval env on the host.
+    existing = os.environ.get("FOLIOSENTRY_MD08_OWNER_APPROVAL_ID", "").strip()
+    if existing and existing != config["approval_id"]:
+        print("MD08C3_ERROR=MD08_C3_ISOLATED_APPROVAL_ENV_CONFLICT")
+        return 1
     ids = docker([
         "ps", "--no-trunc", "-q",
         "--filter", f"label=com.docker.compose.project={PROJECT}",
@@ -102,6 +113,23 @@ def main(argv=None) -> int:
     if check != "|".join((config["backend_image"], "healthy", expected_user, PROJECT, "backend")):
         print("MD08C3_ERROR=BACKEND_IDENTITY_MISMATCH")
         return 1
+
+    cli = [
+        "python", "-m", "app.md08_collector_cli", args.command,
+        "--approval-id", config["approval_id"],
+    ]
+    if args.command not in ("plan", "status"):
+        cli.append("--confirm-owner-command")
+    if args.command in ISOLATED_COMMANDS:
+        cli.extend([
+            "--isolated",
+            "--hard-timeout-seconds", str(INNER_HARD_TIMEOUT_SEC),
+        ])
+    if args.instrument:
+        cli.extend(["--instrument", args.instrument])
+    if args.target_end:
+        cli.extend(["--target-end", args.target_end])
+
     cmd = [
         "exec", "--user", expected_user,
         "-e", "FOLIOSENTRY_MD08_LONG_HISTORY_ENABLED=yes",
@@ -110,23 +138,19 @@ def main(argv=None) -> int:
         "-e", "FOLIOSENTRY_MD08_OPS_LIVE_HTTPS_APPROVED="
         + ("yes" if config["ops_live_https"] else "no"),
         "-e", f"FOLIOSENTRY_MD08_OWNER_APPROVAL_ID={config['approval_id']}",
-        cid, "timeout", f"--kill-after={KILL_GRACE_SEC}s", f"{WRAPPER_EXEC_TIMEOUT_SEC}s",
-        "python", "-m", "app.md08_collector_cli", args.command,
-        "--approval-id", config["approval_id"],
-        "--confirm-owner-command",
+        "-e", f"FOLIOSENTRY_MD08_PROCESS_HARD_TIMEOUT_SECONDS={INNER_HARD_TIMEOUT_SEC}",
+        cid,
+        # timeout(1) sends signals to its process group; CLI --isolated uses a
+        # nested new session for the worker — both must exit before we return.
+        "timeout", f"--kill-after={KILL_WAIT_SEC}s", f"{WRAPPER_EXEC_TIMEOUT_SEC}s",
+        *cli,
     ]
-    if args.instrument:
-        cmd.extend(["--instrument", args.instrument])
-    if args.target_end:
-        cmd.extend(["--target-end", args.target_end])
     try:
         result = docker(cmd, timeout=HOST_CLIENT_TIMEOUT_SEC)
     except subprocess.TimeoutExpired:
         print("MD08C3_STATUS=HARD_TIMEOUT")
         return 1
-    line = (result.stdout or "").strip().splitlines()
-    # Echo only MD08C3_* lines (counts/codes). Never raw upstream bodies.
-    for row in line:
+    for row in (result.stdout or "").strip().splitlines():
         if row.startswith("MD08C3_"):
             print(row)
     if result.returncode in (124, 137):

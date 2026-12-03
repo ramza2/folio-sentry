@@ -567,5 +567,6 @@ Figma Make 시안 승인 이후에만 `AGENTS.md`와 `docs/API_CONTRACT.md`를 �
 - [x] **MD08C2** PR #57 merged `main@e87d8b7` (reported hosted CI success on that lineage).
 
 ## MD08C3 collector CLI + HTTPS adapter + process safety (2026-12-03)
-- [x] Default-OFF owner CLI; real KIS HTTPS adapter (allowlist/RAW/pilot/no-redirect/size + phase+overall deadlines); process hard timeout TERM→KILL; MD06 observation (TZ/DST/freshness/own-lock≠MD06); session_factory pilot resolve; runtime env gates; `compose.md08.yml` + host wrapper runbook only — `docs/MD08C3_COLLECTOR_RUNTIME.md`.
+- [x] Default-OFF owner CLI; real KIS HTTPS adapter (allowlist/RAW/pilot/Content-Type/no-redirect/size + absolute phase+overall deadlines); process hard timeout TERM→KILL with MD06 headroom clamp; supervisor-only collect; MD06 observation V2 (timer≠service, target counts, freshness≠36h status, own-lock≠MD06); plan preview vs plan-create; isolated env conflict guard; synthetic supervised path; `compose.md08.yml` + host wrapper runbook only — `docs/MD08C3_COLLECTOR_RUNTIME.md`.
+- [x] Safety review remediation: real process/flock/intent/descendant/stdout/parent-signal tests; delayed/trickle HTTPS timeouts; impostor adapter rejection; host wrapper `--isolated` + timeout group alignment (Draft PR #58).
 - [ ] Separate owner approval for MiniPC ops wiring / live 1Y pilot; 3Y/5Y / more instruments; SIG03 input-bound extension — each separate. No cap relaxation or trade/alert enablement by default.
