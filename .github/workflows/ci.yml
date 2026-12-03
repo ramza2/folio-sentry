@@ -287,6 +287,17 @@ jobs:
           else
             echo "FOLIOSENTRY_MD08C2_NOT_PRESENT_PRE_MERGE"
           fi
+      - name: MD08C3 pilot resolve (isolated PostgreSQL)
+        env:
+          FOLIOSENTRY_MD08C3_ISOLATED_DB_TEST: "yes"
+        run: |
+          if test -f scripts/test_md08c3_runtime_isolated_ci.py; then
+            test -f migrations/versions/20261119_portfolio01.py
+            test -f app/md08_collector_runtime.py
+            python scripts/test_md08c3_runtime_isolated_ci.py
+          else
+            echo "FOLIOSENTRY_MD08C3_NOT_PRESENT_PRE_MERGE"
+          fi
 
   deploy01-production-config:
     needs: changes

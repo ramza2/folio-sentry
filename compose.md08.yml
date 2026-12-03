@@ -1,0 +1,12 @@
+# MD08C3 long-history collector — default OFF overlay only.
+# Not installed/activated by merge. Separate owner approval required for any
+# MiniPC enablement, live HTTPS, new token, or timer registration.
+services:
+  backend:
+    environment:
+      FOLIOSENTRY_MD08_LONG_HISTORY_ENABLED: "${FOLIOSENTRY_MD08_LONG_HISTORY_ENABLED:-no}"
+      FOLIOSENTRY_MD08_NEW_TOKEN_ISSUE_ALLOWED: "${FOLIOSENTRY_MD08_NEW_TOKEN_ISSUE_ALLOWED:-no}"
+      FOLIOSENTRY_MD08_OPS_LIVE_HTTPS_APPROVED: "${FOLIOSENTRY_MD08_OPS_LIVE_HTTPS_APPROVED:-no}"
+      FOLIOSENTRY_MD08_OWNER_APPROVAL_ID: "${FOLIOSENTRY_MD08_OWNER_APPROVAL_ID:-}"
+      # Clamped by MD08C3 to ≤90s (< MD06 120s headroom); cannot raise unbounded.
+      FOLIOSENTRY_MD08_PROCESS_HARD_TIMEOUT_SECONDS: "${FOLIOSENTRY_MD08_PROCESS_HARD_TIMEOUT_SECONDS:-90}"

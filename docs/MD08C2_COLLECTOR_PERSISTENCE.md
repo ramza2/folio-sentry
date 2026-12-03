@@ -18,8 +18,8 @@ reference storage contracts.
 
 | Verified in MD08C2 | Unverified / deferred |
 |--------------------|------------------------|
-| Finite **in-flight** timeout with **cancel + wait-until-worker-exit** (never return while alive; no `WORKER_NOT_TERMINATED` flock-release path). Overall deadline is the **enforced** cut (`ENFORCED_TIMEOUT_KIND=OVERALL_DEADLINE`); phase connect/response/body are **declared only** (`PHASE_TIMEOUTS_ENFORCED=False`). Cancel-unresponsive → keep waiting; process kill is **C3 isolation**. Local mock delayed headers/body/trickle + cancel-exception tests. | Ops wiring, host timers, real MD06 schedule on MiniPC; C3 process hard timeout |
-| **Live `KisHttpsTransport` blocked until C3** + ops authorization. Explicit `md08c2_synthetic_transport` contract. `live_activation_timeouts_ready` / constants alone never authorize live HTTPS. | C3 process hard timeout + real HTTPS adapter + ops activation |
+| Finite **in-flight** timeout with **cancel + wait-until-worker-exit** (never return while alive; no `WORKER_NOT_TERMINATED` flock-release path). Overall deadline is the **enforced** cut (`ENFORCED_TIMEOUT_KIND=OVERALL_DEADLINE`); phase connect/response/body are **declared only** (`PHASE_TIMEOUTS_ENFORCED=False`). Cancel-unresponsive → keep waiting; process kill is **C3 isolation**. Local mock delayed headers/body/trickle + cancel-exception tests. | Ops wiring, host timers, real MD06 schedule on MiniPC |
+| **Live HTTPS blocked** without C3 ops authorization. Explicit `md08c2_synthetic_transport` contract. Constants alone never authorize live HTTPS. | Separate MiniPC ops activation (C3 code lands separately) |
 | Pilot DB identity bind + **pre-HTTP** identity/active; progress **`hold_lock` held continuously** from pre-persist revalidation through DB commit and progress advance (no mid unlock; nested `hold_lock` → `MD08_PROGRESS_LOCK_REENTRY`) | Arbitrary instruments / 3Y/5Y |
 | Parse/validate; US older BYMD filtered; **after window-end / abnormal dates fail-closed**; no auto pagination/retry | US max rows / depth / continuation (UNCONFIRMED) |
 | PriceBar RAW/PARTIAL/`is_final=false`/`source_observed_at=null`; conflict → rollback + `ConflictFailureRef`; `DbCommitProof` only after commit path | — |
@@ -35,15 +35,15 @@ reference storage contracts.
 | Gate | Owner | Status |
 |------|-------|--------|
 | Finite **in-flight** transport timeout + cancel/terminate | **MD08C2** (`FiniteInFlightTransport`) | **Implemented** (synthetic + local mock HTTP) |
-| Process **hard timeout** around collector invocation | MD08C3 CLI/systemd | **Required, not implemented** |
-| Live `KisHttpsTransport` / MiniPC enablement | C3 + separate ops approval | **Blocked** (`ops_live_https_authorized() → False`) |
+| Process **hard timeout** around collector invocation | **MD08C3** CLI/process isolation | **Implemented in MD08C3** (see `docs/MD08C3_COLLECTOR_RUNTIME.md`) |
+| Live HTTPS / MiniPC enablement | C3 + separate ops approval | **Default blocked** (`ops_live_https_authorized()` needs verified env) |
 | C1 `_TimeoutTransport` pre-call deadline | C1 | **Not** mid-request enforcement |
 
 `C2_FINITE_TRANSPORT_TIMEOUT_IMPLEMENTED=True`,
-`C3_PROCESS_HARD_TIMEOUT_IMPLEMENTED=False`,
+`C3_PROCESS_HARD_TIMEOUT_IMPLEMENTED=True` (after MD08C3),
 `LIVE_HTTPS_AUTHORIZED_BY_CONSTANTS_ALONE=False`,
-`ops_live_https_authorized() → False`.
-Do **not** enable MiniPC live long-history collection until C3 + separate
+`ops_live_https_authorized() → False` unless verified owner envs are set.
+Do **not** enable MiniPC live long-history collection without separate
 owner approval.
 
 ---
@@ -105,5 +105,5 @@ coverage→COMPLETE/history-end, trade signals/alerts, new dependencies,
 process hard timeout, ops enablement.
 
 ## Next
-- **MD08C3**: process hard timeout + gated CLI/ops wiring on top of C1/C2;
-  synthetic then separately approved live 1Y pilot.
+- **MD08C3**: landed as Draft (process hard timeout + HTTPS adapter + CLI;
+  still default OFF; see `docs/MD08C3_COLLECTOR_RUNTIME.md`).

@@ -3,14 +3,13 @@
 Builds on MD08C1 ``Md08ExecutionSafetyController``. Provides:
 - Finite **in-flight** transport timeouts with **cancel + worker termination**
   before returning (shared flock must not release while outbound worker lives)
-- Explicit synthetic/test transport contract; **KisHttpsTransport blocked until C3**
+- Explicit synthetic/test transport contract; live HTTPS gated by C3 ops auth
 - Pilot-only DB identity binding (005930/XKRX/KRW, AAPL/XNAS/USD) to fixed 365d
 - Pre-HTTP + pre-persist identity/active checks; hold_lock revalidation before DB
 - Parse/validate → reference PriceBar persist → DbCommitProof / ConflictFailureRef
 
-No CLI/ops wiring (MD08C3). No live KIS/token/ops/DB migration by merge alone.
-C2 timeout alone does **not** authorize live activation — C3 process hard timeout
-and real ops wiring remain required. ``live_activation_timeouts_ready`` constants
+CLI/ops process isolation lives in MD08C3. Live KIS/token/ops/DB migration still
+require separate owner approval. ``live_activation_timeouts_ready`` constants
 alone are never a live PASS.
 """
 from __future__ import annotations
@@ -19,6 +18,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from http.client import HTTPConnection
 import json
+import os
 from typing import Callable, Literal, Mapping, Protocol
 from uuid import UUID
 import threading
@@ -47,6 +47,9 @@ from app.md08_execution_safety import (
     ScheduleProvider,
     bind_raw_daily_request,
 )
+from app.md08_process_isolation import (
+    C3_PROCESS_HARD_TIMEOUT_IMPLEMENTED as _C3_HARD_TIMEOUT_FLAG,
+)
 from app.md08_long_history_planner import (
     MD08C_CONTRACT,
     CalendarWindow,
@@ -67,11 +70,15 @@ from app.price_quality import PriceBarQualityError, validate_reference_batch
 from app.price_repository import PriceBarStorageError, PriceBarWriteResult, insert_reference_daily_batch
 
 POLICY_VERSION = "MD08C2_COLLECTOR_V1"
+ENV_OPS_LIVE_HTTPS = "FOLIOSENTRY_MD08_OPS_LIVE_HTTPS_APPROVED"
+ENV_OWNER_APPROVAL_ID = "FOLIOSENTRY_MD08_OWNER_APPROVAL_ID"
+ENABLED_VALUE = "yes"
 
 # C2 delivers finite in-flight transport timeout+cancel. C1 pre-call alone is NOT enough.
 C2_FINITE_TRANSPORT_TIMEOUT_IMPLEMENTED = True
-# C3 process hard timeout still required before any live MiniPC activation.
-C3_PROCESS_HARD_TIMEOUT_IMPLEMENTED = False
+# C3 process hard timeout is implemented (see md08_process_isolation). Ops live
+# HTTPS still requires verified env + separate owner approval — not constants.
+C3_PROCESS_HARD_TIMEOUT_IMPLEMENTED = bool(_C3_HARD_TIMEOUT_FLAG) and True
 # Constant flags alone never authorize live HTTPS / ops activation.
 LIVE_HTTPS_AUTHORIZED_BY_CONSTANTS_ALONE = False
 
@@ -85,8 +92,8 @@ DEFAULT_OVERALL_TIMEOUT_SECONDS = DEFAULT_TRANSPORT_TIMEOUT_SECONDS  # 15.0
 # process hard timeout / isolation to kill the whole process.
 WORKER_TERMINATION_GRACE_SECONDS = 5.0
 # Overall deadline is the enforced in-flight timeout. Phase budgets
-# (connect/response/body) are declared caps for future live adapters — C2 does
-# not separately enforce mid-request phase cuts beyond the overall join.
+# (connect/response/body) are declared caps for synthetic C2 paths; live C3
+# HTTPS adapter enforces phase cuts separately (PHASE_TIMEOUTS_ENFORCED on adapter).
 ENFORCED_TIMEOUT_KIND = "OVERALL_DEADLINE"
 PHASE_TIMEOUTS_ENFORCED = False
 
@@ -200,21 +207,56 @@ def live_activation_timeouts_ready() -> bool:
     )
 
 
+def _env_yes(name: str) -> bool:
+    return os.environ.get(name, "no").strip().lower() == ENABLED_VALUE
+
+
 def ops_live_https_authorized() -> bool:
-    """Live KisHttpsTransport / MiniPC activation. Constants alone never PASS."""
+    """Live MD08 HTTPS authorization (still blocked until activation PR).
+
+    MD08C3 offline runtime: ``MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED`` is False,
+    so env / permit / outbound_enabled alone cannot authorize real MD08→KIS
+    HTTPS. A separate activation PR (after MiniPC preflight) must flip that
+    constant; then C2+C3 timeouts, MD08 enabled, ops-live env, and owner
+    approval id are still required. Does not gate MD05/MD06 transports.
+    """
+    # Local import avoids import cycles at module load.
+    from app.md08_https_adapter import MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED
+
+    if MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED is not True:
+        return False
     if LIVE_HTTPS_AUTHORIZED_BY_CONSTANTS_ALONE:
         return False
-    # C3 + separate ops wiring required; C2 alone insufficient.
-    return False
+    if not C2_FINITE_TRANSPORT_TIMEOUT_IMPLEMENTED:
+        return False
+    if not C3_PROCESS_HARD_TIMEOUT_IMPLEMENTED:
+        return False
+    if not LIVE_ACTIVATION_REQUIRES_C2_C3_TIMEOUTS:
+        return False
+    if not C3_PROCESS_HARD_TIMEOUT_REQUIRED:
+        return False
+    if not _env_yes(ENV_ENABLED):
+        return False
+    if not _env_yes(ENV_OPS_LIVE_HTTPS):
+        return False
+    approval_id = os.environ.get(ENV_OWNER_APPROVAL_ID, "").strip()
+    if not approval_id:
+        return False
+    return True
 
 
 def assert_c2_does_not_alone_authorize_live() -> None:
-    if ops_live_https_authorized():
-        raise CollectorError("MD08_C2_LIVE_GATE_UNEXPECTED")
-    if C2_FINITE_TRANSPORT_TIMEOUT_IMPLEMENTED and not C3_PROCESS_HARD_TIMEOUT_IMPLEMENTED:
+    # C2 finite timeout alone must never imply ops authorization.
+    if C2_FINITE_TRANSPORT_TIMEOUT_IMPLEMENTED and not _env_yes(ENV_OPS_LIVE_HTTPS):
+        if ops_live_https_authorized():
+            raise CollectorError("MD08_C2_LIVE_GATE_UNEXPECTED")
         return
     if live_activation_timeouts_ready() and not ops_live_https_authorized():
         return  # timeouts ready ≠ live authorized
+    if ops_live_https_authorized() and not (
+        _env_yes(ENV_ENABLED) and _env_yes(ENV_OPS_LIVE_HTTPS)
+    ):
+        raise CollectorError("MD08_C2_LIVE_GATE_UNEXPECTED")
 
 
 def bind_pilot_instrument(
@@ -248,17 +290,56 @@ def bind_pilot_instrument(
     )
 
 
+def _is_c3_live_adapter(transport: object) -> bool:
+    """Only the real Md08KisHttpsAdapter class qualifies — marker attrs alone fail."""
+    # Local import avoids cycles at module load.
+    from app.md08_https_adapter import Md08KisHttpsAdapter
+
+    return isinstance(transport, Md08KisHttpsAdapter)
+
+
 def require_synthetic_transport(transport: object) -> None:
-    """Reject live KisHttpsTransport until C3 + ops authorization."""
-    if isinstance(transport, KisHttpsTransport):
-        raise CollectorError("MD08_C2_LIVE_HTTPS_BLOCKED_UNTIL_C3")
+    """Reject live HTTPS unless C3 ops authorization + real Md08KisHttpsAdapter."""
     if isinstance(transport, FiniteInFlightTransport):
         require_synthetic_transport(transport.inner)
         return
-    if ops_live_https_authorized():
-        raise CollectorError("MD08_C2_LIVE_GATE_UNEXPECTED")
+    if isinstance(transport, KisHttpsTransport) and not _is_c3_live_adapter(transport):
+        raise CollectorError("MD08_C2_LIVE_HTTPS_BLOCKED_UNTIL_C3")
+    if _is_c3_live_adapter(transport):
+        if not ops_live_https_authorized():
+            raise CollectorError("MD08_C3_LIVE_HTTPS_NOT_AUTHORIZED")
+        if not getattr(transport, "md08c3_cancellable", False):
+            raise CollectorError("MD08_C3_TRANSPORT_NOT_CANCELLABLE")
+        return
+    # Marker-only impostors (arbitrary objects with md08c3_live_https_adapter=True).
+    if getattr(transport, "md08c3_live_https_adapter", False) and not _is_c3_live_adapter(
+        transport
+    ):
+        raise CollectorError("MD08_C3_LIVE_ADAPTER_IMPOSTOR")
     if not getattr(transport, "md08c2_synthetic_transport", False):
         raise CollectorError("MD08_C2_SYNTHETIC_TRANSPORT_REQUIRED")
+
+
+def require_transport_for_mode(transport: object, *, live: bool) -> None:
+    """Ops live path requires activation + authorized real C3 adapter; tests use synthetic."""
+    if live:
+        from app.md08_https_adapter import MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED
+
+        if MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED is not True:
+            raise CollectorError("MD08_C3_LIVE_HTTPS_ACTIVATION_REQUIRED")
+        if not ops_live_https_authorized():
+            raise CollectorError("MD08_C3_LIVE_HTTPS_NOT_AUTHORIZED")
+        if isinstance(transport, FiniteInFlightTransport):
+            require_transport_for_mode(transport.inner, live=True)
+            return
+        if not _is_c3_live_adapter(transport):
+            if getattr(transport, "md08c3_live_https_adapter", False):
+                raise CollectorError("MD08_C3_LIVE_ADAPTER_IMPOSTOR")
+            raise CollectorError("MD08_C3_LIVE_ADAPTER_REQUIRED")
+        if not getattr(transport, "outbound_enabled", False):
+            raise CollectorError("MD08_C3_LIVE_HTTPS_DISABLED")
+        return
+    require_synthetic_transport(transport)
 
 
 class CooperativeCancelTransport:
@@ -268,8 +349,10 @@ class CooperativeCancelTransport:
     md08c2_cancellable: Literal[True] = True
 
     def __init__(self, inner: Transport, *, cancel_event: threading.Event | None = None):
-        if isinstance(inner, KisHttpsTransport):
+        if isinstance(inner, KisHttpsTransport) and not _is_c3_live_adapter(inner):
             raise CollectorError("MD08_C2_LIVE_HTTPS_BLOCKED_UNTIL_C3")
+        if _is_c3_live_adapter(inner):
+            raise CollectorError("MD08_C3_LIVE_ADAPTER_NOT_SYNTHETIC")
         if not getattr(inner, "md08c2_synthetic_transport", False):
             raise CollectorError("MD08_C2_SYNTHETIC_TRANSPORT_REQUIRED")
         self._inner = inner
@@ -377,14 +460,13 @@ class FiniteInFlightTransport:
     Raising while the worker lives is forbidden (would release flocks). Process
     kill of a permanently stuck worker is **C3 process hard timeout / isolation**.
 
-    Live ``KisHttpsTransport`` is rejected until C3 + ops authorization.
+    Live C3 ``Md08KisHttpsAdapter`` is allowed only when ops-authorized.
+    Bare ``KisHttpsTransport`` remains rejected.
     """
 
     c2_finite_in_flight_timeout: Literal[True] = True
     c1_precall_only_insufficient: Literal[True] = True
-    md08c2_synthetic_transport: Literal[True] = True
     enforced_timeout_kind: Literal["OVERALL_DEADLINE"] = "OVERALL_DEADLINE"
-    phase_timeouts_enforced: Literal[False] = False
     # Cancel-unresponsive workers require C3 process isolation — not a C2 raise.
     cancel_unresponsive_requires_c3_process_isolation: Literal[True] = True
 
@@ -398,10 +480,21 @@ class FiniteInFlightTransport:
         body_timeout: float = DEFAULT_BODY_TIMEOUT_SECONDS,
         mono_clock: Callable[[], float] = time.monotonic,
         termination_grace_seconds: float = WORKER_TERMINATION_GRACE_SECONDS,
+        allow_live_adapter: bool = False,
     ):
-        require_synthetic_transport(inner)
-        if not getattr(inner, "md08c2_cancellable", False):
-            raise CollectorError("MD08_C2_TRANSPORT_NOT_CANCELLABLE")
+        if allow_live_adapter and _is_c3_live_adapter(inner):
+            if not ops_live_https_authorized():
+                raise CollectorError("MD08_C3_LIVE_HTTPS_NOT_AUTHORIZED")
+            if not getattr(inner, "md08c3_cancellable", False):
+                raise CollectorError("MD08_C3_TRANSPORT_NOT_CANCELLABLE")
+            self.md08c2_synthetic_transport = False  # type: ignore[assignment]
+            self.phase_timeouts_enforced = True  # type: ignore[assignment]
+        else:
+            require_synthetic_transport(inner)
+            self.md08c2_synthetic_transport = True  # type: ignore[assignment]
+            self.phase_timeouts_enforced = PHASE_TIMEOUTS_ENFORCED  # type: ignore[assignment]
+            if not getattr(inner, "md08c2_cancellable", False):
+                raise CollectorError("MD08_C2_TRANSPORT_NOT_CANCELLABLE")
         for value in (connect_timeout, response_timeout, body_timeout, overall_deadline_mono):
             if type(value) not in (int, float) or value != value:
                 raise CollectorError("MD08_C2_TRANSPORT_TIMEOUT_INVALID")
@@ -420,14 +513,14 @@ class FiniteInFlightTransport:
         self._grace = float(termination_grace_seconds)
         self._worker_alive_after_timeout = False
         self._cancel_unresponsive_observed = False
-        # Declared phase budgets — not independently enforced by this wrapper.
+        self._allow_live_adapter = bool(allow_live_adapter)
+        # Declared phase budgets — live adapter also enforces its own phase cuts.
         self.phase_timeouts = {
             "connect": self._connect,
             "response": self._response,
             "body": self._body,
         }
         assert self.enforced_timeout_kind == ENFORCED_TIMEOUT_KIND
-        assert self.phase_timeouts_enforced is PHASE_TIMEOUTS_ENFORCED
 
     @property
     def inner(self) -> Transport:
@@ -475,12 +568,17 @@ class FiniteInFlightTransport:
         self._worker_alive_after_timeout = False
 
     def __call__(self, method, path, headers, params=None, body=None):
-        require_synthetic_transport(self._inner)
+        if self._allow_live_adapter and _is_c3_live_adapter(self._inner):
+            if not ops_live_https_authorized():
+                raise CollectorError("MD08_C3_LIVE_HTTPS_NOT_AUTHORIZED")
+        else:
+            require_synthetic_transport(self._inner)
         remaining = self.remaining_seconds
         if remaining <= 0:
             raise CollectorError("MD08_C2_TRANSPORT_TIMEOUT")
-        # Phase budgets are advisory metadata only (PHASE_TIMEOUTS_ENFORCED=False).
+        # Phase budgets are advisory metadata only for synthetic paths.
         # Enforced cut is the overall deadline via join(timeout=remaining).
+        # Live C3 adapter additionally enforces its own connect/response/body.
         if min(self._connect, self._response, self._body) <= 0:
             raise CollectorError("MD08_C2_TRANSPORT_TIMEOUT")
 
@@ -525,14 +623,20 @@ def wrap_finite_in_flight(
     body_timeout: float = DEFAULT_BODY_TIMEOUT_SECONDS,
     mono_clock: Callable[[], float] = time.monotonic,
     termination_grace_seconds: float = WORKER_TERMINATION_GRACE_SECONDS,
+    allow_live_adapter: bool = False,
 ) -> FiniteInFlightTransport:
-    require_synthetic_transport(inner)
-    if isinstance(inner, KisHttpsTransport):
-        raise CollectorError("MD08_C2_LIVE_HTTPS_BLOCKED_UNTIL_C3")
+    live = bool(allow_live_adapter and _is_c3_live_adapter(inner))
+    if live:
+        if not ops_live_https_authorized():
+            raise CollectorError("MD08_C3_LIVE_HTTPS_NOT_AUTHORIZED")
+    else:
+        require_synthetic_transport(inner)
+        if isinstance(inner, KisHttpsTransport) and not _is_c3_live_adapter(inner):
+            raise CollectorError("MD08_C2_LIVE_HTTPS_BLOCKED_UNTIL_C3")
     if type(overall_timeout_seconds) not in (int, float) or overall_timeout_seconds <= 0:
         raise CollectorError("MD08_C2_TRANSPORT_TIMEOUT_INVALID")
     # Ensure cancellable: wrap non-cancellable synthetics with CooperativeCancel.
-    if not getattr(inner, "md08c2_cancellable", False):
+    if not live and not getattr(inner, "md08c2_cancellable", False):
         inner = CooperativeCancelTransport(inner)
     deadline = mono_clock() + float(overall_timeout_seconds)
     return FiniteInFlightTransport(
@@ -543,6 +647,7 @@ def wrap_finite_in_flight(
         body_timeout=body_timeout,
         mono_clock=mono_clock,
         termination_grace_seconds=termination_grace_seconds,
+        allow_live_adapter=live,
     )
 
 
@@ -625,7 +730,7 @@ def revalidate_instrument_row(
 class Md08LongHistoryCollector:
     """Default-OFF long-history engine on top of the C1 controller.
 
-    CLI / systemd / Compose activation is deferred to MD08C3.
+    CLI / process hard timeout / Compose overlay live in MD08C3.
     """
 
     def __init__(
@@ -647,6 +752,7 @@ class Md08LongHistoryCollector:
         wall_clock: Callable[[], datetime] | None = None,
         stop_on_empty: bool = False,
         hooks: _PersistHooks | None = None,
+        ops_path: bool = False,
     ):
         validate_pilot_approval(approval)
         self._ctrl = controller
@@ -654,6 +760,15 @@ class Md08LongHistoryCollector:
         self._resolve = resolve_instrument
         self._approval = approval
         self._session_factory = session_factory
+        self._ops_path = bool(ops_path)
+        if self._ops_path:
+            # Ops path: session_factory only — FakeStore / arbitrary persist forbidden.
+            if persist_batch is not None or empty_commit is not None:
+                raise CollectorError("MD08_C3_OPS_FAKE_PERSIST_FORBIDDEN")
+            if session_factory is None:
+                raise CollectorError("MD08_C3_SESSION_FACTORY_REQUIRED")
+            if not getattr(resolve_instrument, "md08c3_db_resolver", False):
+                raise CollectorError("MD08_C3_OPS_RESOLVER_REQUIRED")
         if persist_batch is not None:
             self._persist_batch = persist_batch
         elif session_factory is not None:
@@ -668,7 +783,6 @@ class Md08LongHistoryCollector:
         else:
             raise CollectorError("MD08_C2_EMPTY_COMMIT_REQUIRED")
         if enabled is None:
-            import os
             self._enabled = os.environ.get(ENV_ENABLED, "no").strip().lower() == "yes"
         else:
             self._enabled = bool(enabled)
@@ -682,7 +796,7 @@ class Md08LongHistoryCollector:
         self._hooks = hooks or _PersistHooks()
         assert MD08C_CONTRACT.c2_collector_adapter_default_off is True
         assert C2_FINITE_TRANSPORT_TIMEOUT_IMPLEMENTED is True
-        assert C3_PROCESS_HARD_TIMEOUT_IMPLEMENTED is False
+        assert C3_PROCESS_HARD_TIMEOUT_IMPLEMENTED is True
         assert LIVE_HTTPS_AUTHORIZED_BY_CONSTANTS_ALONE is False
         assert_c2_does_not_alone_authorize_live()
 
@@ -819,14 +933,21 @@ class Md08LongHistoryCollector:
 
         Caller must already hold ``controller.execution_lock()`` and have
         started/resumed the job. Default ``live_enabled=False`` ⇒ zero outbound.
-        Live ``KisHttpsTransport`` is blocked until C3 + ops authorization.
+        Live HTTPS requires C3 ops authorization + ``Md08KisHttpsAdapter``.
         """
         self._require_enabled()
         if not live_enabled:
             raise CollectorError("MD08_C2_LIVE_DISABLED")
-        if ops_live_https_authorized():
-            raise CollectorError("MD08_C2_LIVE_GATE_UNEXPECTED")
-        require_synthetic_transport(transport)
+        live_adapter = _is_c3_live_adapter(transport) or (
+            isinstance(transport, FiniteInFlightTransport)
+            and _is_c3_live_adapter(transport.inner)
+        )
+        if live_adapter:
+            require_transport_for_mode(transport, live=True)
+        else:
+            if ops_live_https_authorized() and self._ops_path:
+                raise CollectorError("MD08_C3_LIVE_ADAPTER_REQUIRED")
+            require_synthetic_transport(transport)
 
         # DB identity before any HTTP.
         bound = self._resolve_bound(key)
@@ -851,6 +972,7 @@ class Md08LongHistoryCollector:
             response_timeout=self._response,
             body_timeout=self._body,
             mono_clock=self._mono,
+            allow_live_adapter=live_adapter,
         )
         if finite.c2_finite_in_flight_timeout is not True:
             raise CollectorError("MD08_C2_TRANSPORT_CONTRACT")
@@ -1072,6 +1194,8 @@ __all__ = (
     "ENFORCED_TIMEOUT_KIND",
     "ENV_ALLOW_NEW_TOKEN",
     "ENV_ENABLED",
+    "ENV_OPS_LIVE_HTTPS",
+    "ENV_OWNER_APPROVAL_ID",
     "LIVE_HTTPS_AUTHORIZED_BY_CONSTANTS_ALONE",
     "PHASE_TIMEOUTS_ENFORCED",
     "WORKER_TERMINATION_GRACE_SECONDS",
@@ -1092,6 +1216,7 @@ __all__ = (
     "ops_live_https_authorized",
     "parse_and_validate_window_batch",
     "require_synthetic_transport",
+    "require_transport_for_mode",
     "revalidate_instrument_row",
     "wrap_finite_in_flight",
 )

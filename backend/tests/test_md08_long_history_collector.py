@@ -329,15 +329,17 @@ def _payload_for_window(market: str, window: CalendarWindow, *, full=True):
 
 # --- Contract / live gate ---
 
-def test_c2_timeout_implemented_c3_still_blocks_live():
+def test_c2_timeout_implemented_c3_timeout_ready_but_ops_live_default_off():
     assert C2_FINITE_TRANSPORT_TIMEOUT_IMPLEMENTED is True
-    assert C3_PROCESS_HARD_TIMEOUT_IMPLEMENTED is False
+    assert C3_PROCESS_HARD_TIMEOUT_IMPLEMENTED is True
     assert LIVE_HTTPS_AUTHORIZED_BY_CONSTANTS_ALONE is False
-    assert live_activation_timeouts_ready() is False
-    assert ops_live_https_authorized() is False
+    assert live_activation_timeouts_ready() is True
+    assert ops_live_https_authorized() is False  # default env off
     assert_c2_does_not_alone_authorize_live()
     assert C1_PRECALL_TIMEOUT_IS_NOT_IN_FLIGHT_PASS is True
     assert MD08C_CONTRACT.c2_alone_does_not_authorize_live is True
+    assert MD08C_CONTRACT.c3_process_hard_timeout_implemented is True
+    assert MD08C_CONTRACT.c3_ops_live_requires_separate_owner_approval is True
     assert POLICY_VERSION == "MD08C2_COLLECTOR_V1"
 
 

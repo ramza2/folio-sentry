@@ -134,6 +134,18 @@ class WorkflowCostAndSafetyContract(unittest.TestCase):
         script = ROOT / "backend/scripts/test_md08c2_persist_isolated_ci.py"
         self.assertTrue(script.is_file())
 
+    def test_md08c3_runtime_isolated_ci_step_present(self):
+        block = self.jobs["auth-db-migration"]
+        for value in (
+            "FOLIOSENTRY_MD08C3_ISOLATED_DB_TEST:",
+            "python scripts/test_md08c3_runtime_isolated_ci.py",
+            "test -f app/md08_collector_runtime.py",
+            "FOLIOSENTRY_MD08C3_NOT_PRESENT_PRE_MERGE",
+        ):
+            self.assertIn(value, block)
+        script = ROOT / "backend/scripts/test_md08c3_runtime_isolated_ci.py"
+        self.assertTrue(script.is_file())
+
     def test_existing_tests_and_guards_still_present(self):
         for job, check in (
             ("backend", "python -m pytest -q"),
