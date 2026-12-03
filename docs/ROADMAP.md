@@ -532,7 +532,9 @@ Figma Make 시안 승인 이후에만 `AGENTS.md`와 `docs/API_CONTRACT.md`를 �
 
 ## SIG03C reference backtest research stats — 2026-12-02
 - [x] Pure offline research stats on recomputed SIG03B cutoffs: Decimal close-change at 1/5/10/20 observation steps; per-bias + ALL_SCORED aggregates; directional hit rate (UP/DOWN only, flat in denominator); incomplete/zero-sample nulls; explicit `sample_status` `NO_SAMPLES` / `LOW_SAMPLE` / `THRESHOLD_MET`; `MIN_SAMPLE_THRESHOLD=20`; completed OK strips contradictory forward-defer markers; no significance or validation claims; evaluation/outcome separation; RAW close-change caveats.
-- [ ] SIG03C Draft PR #51 CI/review; merge remains separate approval. No API/UI, DB migration, KIS, deploy, trade signals, or alerts in this step.
+- [x] SIG03C PR #51 merge + hosted CI PASS (`main@3fd3bc5`). Still reference-only; no API/UI, trade signals, or alerts in that step.
 
-## SIG03D owner-only research API/UI — next
-- [ ] SIG03D owner-only research API/UI exposure of SIG03C stats (separate approval; still reference-only unless redesigned). No live trade signals or alerts unless separately approved.
+## SIG03D owner-only research API/UI — 2026-12-03
+- [x] Owner-only default-off capability + GET readiness/backtest research from stored RAW snapshot (≤120, truncation flag); compose.sig03.yml; MD07 prerequisite; single SIG03C compute; optional evaluations; contradiction cleanup; Decimal FRACTION rates.
+- [x] Real-instrument chart panel: counts/windows/horizon selector/group stats/sample-status Korean copy; null→—; instrument-switch clear+abort; SIG01/SIG02/30/90d preserved; strict FE validation of reference-only and trade/alert blocks.
+- [ ] SIG03D Draft PR CI/review; merge, MiniPC rollout, and display activation remain separate approvals. No live trade signals or alerts unless separately approved.
