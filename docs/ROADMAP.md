@@ -545,4 +545,12 @@ Figma Make 시안 승인 이후에만 `AGENTS.md`와 `docs/API_CONTRACT.md`를 �
 ## MD08A long reference history acquisition — design (2026-12-03)
 - [x] Design-only doc: app ≤100 calendar-day window vs official KR example ≤100 rows/call; US max rows/depth/continuation UNCONFIRMED; RAW PARTIAL storage; MD06 90d + caps 40/60 — `docs/MD08A_LONG_HISTORY_ACQUISITION.md`.
 - [x] Review follow-up: 4/11/19 GET figures labeled planning estimates; fixed 15× depth table; dynamic MD06 reservation + mutual exclusion/lock order + pre-HTTP revalidation; market-local window vs KST timer schedule; atomic progress after DB commit; empty/short → `UNVERIFIED_COVERAGE`; `COUNT(*) OVER()` required MD08B prerequisite; pilot 005930/AAPL 1Y only.
-- [ ] MD08B offline scaffolding + required SIG03 snapshot consistency (default OFF code); then gated collector; MiniPC 1Y pilot; 3Y/5Y and SIG03 input-bound extension — each separate explicit approval. No cap relaxation or trade/alert enablement by default.
+- [x] MD08A PR #53 merged `main@35af8a389e007555a7a476129f884afec2ff433b` (docs only; no live KIS/ops/deploy).
+
+## MD08B1 offline long-history planner + progress store (2026-12-03)
+- [x] Pure planner: inclusive ≤100 calendar-day windows; gap/dup/boundary checks; KR calendar-day ≠ trading-bar-count wording; pilot `005930`/`AAPL` **1Y** approval contract only (no auto 3Y/5Y); dynamic budget reservation from 24h ledger + KR/US MD06 targets + token headroom (caps 40/60); market-local TZ/DST allow-to-run; coverage classification never proves completeness/history end; exported `MD08C_CONTRACT`.
+- [x] Durable progress store: job/progress schema + transitions/cancel/resume; atomic temp/fsync/rename/dir-fsync; private 0700/0600; flock concurrency; advance only after explicit DB-commit proof; same-window resume limit; `PROCESSING_COMPLETE` ≠ coverage verified.
+- [x] Synthetic tests for date bounds/leap/DST/budget/reserve/cancel/fail/pause/resume/corruption/crash — `backend/tests/test_md08_long_history_planner.py`. Docs: `docs/MD08B1_LONG_HISTORY_PLANNER.md`.
+- [ ] **MD08B2** required: SIG03 `COUNT(*) OVER()` snapshot consistency + empty + PostgreSQL concurrent-insert tests (before any live MD08 collect).
+- [ ] MD08C default-off gated collector implementing real MD06 mutual exclusion, bounded slice, pre-HTTP revalidation (lock-check alone ≠ safety).
+- [ ] MiniPC 1Y pilot collect; 3Y/5Y / more instruments; SIG03 input-bound extension — each separate explicit approval. No cap relaxation or trade/alert enablement by default.
