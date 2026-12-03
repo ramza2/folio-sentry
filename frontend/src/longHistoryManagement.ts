@@ -8,6 +8,7 @@ export type OwnerCommand =
   | "resume"
   | "recover"
   | "cancel";
+export type ProgressAvailability = "READY" | "NO_JOB";
 
 export interface LongHistoryCapability {
   long_history_management_enabled: boolean;
@@ -27,7 +28,7 @@ export interface LongHistoryCapability {
 }
 
 export interface InstrumentPlanPreview {
-  instrument_key: string;
+  instrument_key: PilotInstrumentKey;
   window_count: number;
   estimated_request_count: number;
 }
@@ -36,10 +37,12 @@ export interface LongHistoryPlanPreview {
   approval_id: string;
   scope: "PILOT_1Y_005930_AAPL";
   target_end: string;
-  instrument_keys: string[];
-  instruments: InstrumentPlanPreview[];
+  instrument_keys: [PilotInstrumentKey, PilotInstrumentKey];
+  instruments: [InstrumentPlanPreview, InstrumentPlanPreview];
   total_estimated_request_count: number;
   planning_window_estimate_per_instrument: 4;
+  estimated_requests_are_planning_only: true;
+  estimated_requests_note_ko: string;
   durable_job_created: false;
   coverage_verified: false;
   history_end_proven: false;
@@ -50,8 +53,8 @@ export interface LongHistoryPlanPreview {
 }
 
 export interface InstrumentProgress {
-  instrument_key: string;
-  market: string;
+  instrument_key: PilotInstrumentKey;
+  market: "KR" | "US";
   symbol: string;
   state: string;
   target_start: string;
@@ -69,11 +72,13 @@ export interface InstrumentProgress {
   processing_complete: boolean;
   current_attempt_id: string;
   last_pause_reason: string | null;
+  last_pause_reason_ko: string | null;
   state_label_ko: string;
 }
 
 export interface LongHistoryStatus {
   has_job: boolean;
+  progress_availability: ProgressAvailability;
   job_id: string | null;
   approval_id: string | null;
   approval_scope: string | null;
@@ -81,6 +86,7 @@ export interface LongHistoryStatus {
   state: string | null;
   state_label_ko: string | null;
   pause_reason: string | null;
+  pause_reason_ko: string | null;
   processing_complete: boolean;
   coverage_verified: false;
   history_end_proven: false;
@@ -89,6 +95,7 @@ export interface LongHistoryStatus {
   execution_allowed: false;
   live_https_runtime_activated: false;
   ops_live_https_authorized: boolean;
+  estimated_requests_are_planning_only: true;
   block_reason: string | null;
   block_reason_ko: string | null;
   reference_only: true;
@@ -99,6 +106,10 @@ export interface LongHistoryStatus {
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const RATIO = /^(0|1)(?:\.\d{1,6})?$/;
+const PILOT_KEYS: PilotInstrumentKey[] = ["KR:005930", "US:AAPL"];
+const TERMINAL = new Set([
+  "FAILED", "CANCELLED", "PROCESSING_COMPLETE", "COVERAGE_UNVERIFIED_STOP",
+]);
 const CAPABILITY_KEYS = [
   "long_history_management_enabled",
   "collector_enabled",
@@ -123,6 +134,21 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function exactKeys(raw: Record<string, unknown>, keys: readonly string[]): boolean {
   return Object.keys(raw).length === keys.length &&
     keys.every((key) => Object.hasOwn(raw, key));
+}
+
+function nonNegInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+function parsePilotKey(value: unknown): PilotInstrumentKey {
+  if (value === "KR:005930" || value === "US:AAPL") return value;
+  throw new Error("파일럿 종목 키가 올바르지 않습니다.");
+}
+
+function ratioMatches(done: number, total: number, ratio: string): boolean {
+  const expected = total <= 0 ? 0 : Math.min(done, total) / total;
+  const actual = Number(ratio);
+  return Number.isFinite(actual) && Math.abs(actual - expected) < 1e-9;
 }
 
 async function apiRequest(
@@ -178,16 +204,16 @@ export function parseLongHistoryCapability(raw: unknown): LongHistoryCapability 
 function parseInstrumentPlan(raw: unknown): InstrumentPlanPreview {
   if (!isRecord(raw) ||
       Object.keys(raw).length !== 3 ||
-      typeof raw.instrument_key !== "string" ||
-      typeof raw.window_count !== "number" ||
-      !Number.isInteger(raw.window_count) ||
-      raw.window_count < 0 ||
-      typeof raw.estimated_request_count !== "number" ||
-      !Number.isInteger(raw.estimated_request_count) ||
+      !nonNegInt(raw.window_count) ||
+      !nonNegInt(raw.estimated_request_count) ||
       raw.estimated_request_count !== raw.window_count) {
     throw new Error("계획 미리보기 종목 형식이 올바르지 않습니다.");
   }
-  return raw as unknown as InstrumentPlanPreview;
+  return {
+    instrument_key: parsePilotKey(raw.instrument_key),
+    window_count: raw.window_count,
+    estimated_request_count: raw.estimated_request_count,
+  };
 }
 
 export function parseLongHistoryPlan(raw: unknown): LongHistoryPlanPreview {
@@ -197,10 +223,13 @@ export function parseLongHistoryPlan(raw: unknown): LongHistoryPlanPreview {
       typeof raw.target_end !== "string" ||
       !DATE.test(raw.target_end) ||
       !Array.isArray(raw.instrument_keys) ||
+      raw.instrument_keys.length !== 2 ||
       !Array.isArray(raw.instruments) ||
-      typeof raw.total_estimated_request_count !== "number" ||
-      !Number.isInteger(raw.total_estimated_request_count) ||
+      raw.instruments.length !== 2 ||
+      !nonNegInt(raw.total_estimated_request_count) ||
       raw.planning_window_estimate_per_instrument !== 4 ||
+      raw.estimated_requests_are_planning_only !== true ||
+      typeof raw.estimated_requests_note_ko !== "string" ||
       raw.durable_job_created !== false ||
       raw.coverage_verified !== false ||
       raw.history_end_proven !== false ||
@@ -210,50 +239,116 @@ export function parseLongHistoryPlan(raw: unknown): LongHistoryPlanPreview {
       raw.policy_version !== "MD08D_OWNER_MANAGEMENT_V1") {
     throw new Error("계획 미리보기 응답 형식이 올바르지 않습니다.");
   }
-  const instruments = raw.instruments.map(parseInstrumentPlan);
+  const keys = raw.instrument_keys.map(parsePilotKey) as [
+    PilotInstrumentKey,
+    PilotInstrumentKey,
+  ];
+  if (new Set(keys).size !== 2 ||
+      !PILOT_KEYS.every((key) => keys.includes(key))) {
+    throw new Error("계획 미리보기에 파일럿 두 종목이 모두 필요합니다.");
+  }
+  const instruments = raw.instruments.map(parseInstrumentPlan) as [
+    InstrumentPlanPreview,
+    InstrumentPlanPreview,
+  ];
+  if (new Set(instruments.map((row) => row.instrument_key)).size !== 2) {
+    throw new Error("계획 미리보기 종목 키가 중복되었습니다.");
+  }
+  if (!PILOT_KEYS.every((key) =>
+    instruments.some((row) => row.instrument_key === key))) {
+    throw new Error("계획 미리보기에 파일럿 두 종목이 모두 필요합니다.");
+  }
   const total = instruments.reduce((sum, row) => sum + row.estimated_request_count, 0);
   if (total !== raw.total_estimated_request_count) {
     throw new Error("예상 요청 수 합계가 일치하지 않습니다.");
   }
   return {
     ...(raw as unknown as LongHistoryPlanPreview),
+    instrument_keys: keys,
     instruments,
   };
 }
 
 function parseInstrumentProgress(raw: unknown): InstrumentProgress {
   if (!isRecord(raw) ||
-      typeof raw.instrument_key !== "string" ||
-      typeof raw.market !== "string" ||
-      typeof raw.symbol !== "string" ||
       typeof raw.state !== "string" ||
       typeof raw.target_start !== "string" ||
       !DATE.test(raw.target_start) ||
       typeof raw.target_end !== "string" ||
       !DATE.test(raw.target_end) ||
-      typeof raw.window_count !== "number" ||
-      typeof raw.windows_done !== "number" ||
-      typeof raw.next_window_index !== "number" ||
+      !nonNegInt(raw.window_count) ||
+      !nonNegInt(raw.windows_done) ||
+      !nonNegInt(raw.next_window_index) ||
       typeof raw.progress_ratio !== "string" ||
       !RATIO.test(raw.progress_ratio) ||
-      typeof raw.inserted_count !== "number" ||
-      typeof raw.unchanged_count !== "number" ||
-      typeof raw.conflict_count !== "number" ||
+      !nonNegInt(raw.inserted_count) ||
+      !nonNegInt(raw.unchanged_count) ||
+      !nonNegInt(raw.conflict_count) ||
       typeof raw.unverified_coverage !== "boolean" ||
       raw.coverage_verified !== false ||
       raw.history_end_proven !== false ||
       typeof raw.processing_complete !== "boolean" ||
       typeof raw.current_attempt_id !== "string" ||
       (raw.last_pause_reason !== null && typeof raw.last_pause_reason !== "string") ||
+      (raw.last_pause_reason_ko !== null && typeof raw.last_pause_reason_ko !== "string") ||
       typeof raw.state_label_ko !== "string") {
     throw new Error("진행 상태 종목 형식이 올바르지 않습니다.");
   }
-  return raw as unknown as InstrumentProgress;
+  const key = parsePilotKey(raw.instrument_key);
+  const market = key.startsWith("KR:") ? "KR" : "US";
+  const symbol = key.slice(3);
+  if (raw.market !== market || raw.symbol !== symbol) {
+    throw new Error("진행 상태 종목 식별자가 일치하지 않습니다.");
+  }
+  if (raw.target_start > raw.target_end) {
+    throw new Error("진행 상태 날짜 범위가 올바르지 않습니다.");
+  }
+  if (raw.windows_done > raw.window_count) {
+    throw new Error("완료 window 수가 전체 window 수를 초과합니다.");
+  }
+  if (raw.next_window_index > raw.window_count) {
+    throw new Error("다음 window 인덱스가 올바르지 않습니다.");
+  }
+  if (TERMINAL.has(raw.state)) {
+    if (raw.windows_done !== raw.window_count && raw.state === "PROCESSING_COMPLETE") {
+      throw new Error("처리 완료 상태의 window 진행이 일치하지 않습니다.");
+    }
+    if (raw.state === "PROCESSING_COMPLETE" && raw.processing_complete !== true) {
+      throw new Error("처리 완료 플래그가 상태와 일치하지 않습니다.");
+    }
+  }
+  if (!ratioMatches(raw.windows_done, raw.window_count, raw.progress_ratio)) {
+    throw new Error("진행률과 window 수가 일치하지 않습니다.");
+  }
+  return {
+    instrument_key: key,
+    market,
+    symbol,
+    state: raw.state,
+    target_start: raw.target_start,
+    target_end: raw.target_end,
+    window_count: raw.window_count,
+    windows_done: raw.windows_done,
+    next_window_index: raw.next_window_index,
+    progress_ratio: raw.progress_ratio,
+    inserted_count: raw.inserted_count,
+    unchanged_count: raw.unchanged_count,
+    conflict_count: raw.conflict_count,
+    unverified_coverage: raw.unverified_coverage,
+    coverage_verified: false,
+    history_end_proven: false,
+    processing_complete: raw.processing_complete,
+    current_attempt_id: raw.current_attempt_id,
+    last_pause_reason: raw.last_pause_reason,
+    last_pause_reason_ko: raw.last_pause_reason_ko,
+    state_label_ko: raw.state_label_ko,
+  };
 }
 
 export function parseLongHistoryStatus(raw: unknown): LongHistoryStatus {
   if (!isRecord(raw) ||
       typeof raw.has_job !== "boolean" ||
+      (raw.progress_availability !== "READY" && raw.progress_availability !== "NO_JOB") ||
       (raw.job_id !== null && typeof raw.job_id !== "string") ||
       (raw.approval_id !== null && typeof raw.approval_id !== "string") ||
       (raw.approval_scope !== null && typeof raw.approval_scope !== "string") ||
@@ -261,6 +356,7 @@ export function parseLongHistoryStatus(raw: unknown): LongHistoryStatus {
       (raw.state !== null && typeof raw.state !== "string") ||
       (raw.state_label_ko !== null && typeof raw.state_label_ko !== "string") ||
       (raw.pause_reason !== null && typeof raw.pause_reason !== "string") ||
+      (raw.pause_reason_ko !== null && typeof raw.pause_reason_ko !== "string") ||
       typeof raw.processing_complete !== "boolean" ||
       raw.coverage_verified !== false ||
       raw.history_end_proven !== false ||
@@ -270,6 +366,7 @@ export function parseLongHistoryStatus(raw: unknown): LongHistoryStatus {
       raw.execution_allowed !== false ||
       raw.live_https_runtime_activated !== false ||
       typeof raw.ops_live_https_authorized !== "boolean" ||
+      raw.estimated_requests_are_planning_only !== true ||
       (raw.block_reason !== null && typeof raw.block_reason !== "string") ||
       (raw.block_reason_ko !== null && typeof raw.block_reason_ko !== "string") ||
       raw.reference_only !== true ||
@@ -278,9 +375,47 @@ export function parseLongHistoryStatus(raw: unknown): LongHistoryStatus {
       raw.policy_version !== "MD08D_OWNER_MANAGEMENT_V1") {
     throw new Error("장기 일봉 수집 상태 형식이 올바르지 않습니다.");
   }
+
+  if (raw.progress_availability === "NO_JOB") {
+    if (raw.has_job !== false ||
+        raw.job_id !== null ||
+        raw.instruments.length !== 0 ||
+        raw.progress_ratio !== null ||
+        raw.state !== null) {
+      throw new Error("빈 진행 상태 응답이 일관되지 않습니다.");
+    }
+    return raw as unknown as LongHistoryStatus;
+  }
+
+  if (raw.has_job !== true ||
+      typeof raw.job_id !== "string" ||
+      typeof raw.approval_id !== "string" ||
+      typeof raw.state !== "string" ||
+      raw.instruments.length !== 2) {
+    throw new Error("진행 중 작업 응답이 일관되지 않습니다.");
+  }
+  const instruments = raw.instruments.map(parseInstrumentProgress);
+  if (new Set(instruments.map((row) => row.instrument_key)).size !== 2) {
+    throw new Error("진행 상태 종목 키가 중복되었습니다.");
+  }
+  if (!PILOT_KEYS.every((key) =>
+    instruments.some((row) => row.instrument_key === key))) {
+    throw new Error("진행 상태에 파일럿 두 종목이 모두 필요합니다.");
+  }
+  const totalWindows = instruments.reduce((sum, row) => sum + row.window_count, 0);
+  const doneWindows = instruments.reduce((sum, row) => sum + row.windows_done, 0);
+  if (typeof raw.progress_ratio !== "string" ||
+      !ratioMatches(doneWindows, totalWindows, raw.progress_ratio)) {
+    throw new Error("전체 진행률과 window 수가 일치하지 않습니다.");
+  }
+  if (TERMINAL.has(raw.state) &&
+      raw.state === "PROCESSING_COMPLETE" &&
+      raw.processing_complete !== true) {
+    throw new Error("작업 처리 완료 플래그가 상태와 일치하지 않습니다.");
+  }
   return {
     ...(raw as unknown as LongHistoryStatus),
-    instruments: raw.instruments.map(parseInstrumentProgress),
+    instruments,
   };
 }
 
@@ -317,6 +452,12 @@ export async function loadLongHistoryStatus(
   return parseLongHistoryStatus(raw);
 }
 
+export function canRunOwnerCommands(
+  capability: { execution_allowed: boolean } | null,
+): boolean {
+  return capability !== null && capability.execution_allowed === true;
+}
+
 export async function postLongHistoryCommand(
   csrf: string,
   body: {
@@ -329,7 +470,11 @@ export async function postLongHistoryCommand(
     target_end?: string | null;
     reason?: string | null;
   },
+  options: { executionAllowed: boolean },
 ): Promise<never> {
+  if (!options.executionAllowed) {
+    throw new Error("실행이 허용되지 않아 명령을 보내지 않았습니다.");
+  }
   if (!csrf || csrf.length < 32) throw new Error("유효한 인증 세션이 필요합니다.");
   await apiRequest("market-data/long-history/commands", {
     method: "POST",
@@ -364,4 +509,13 @@ export function coverageLabel(row: {
   if (row.unverified_coverage) return "커버리지 미확정";
   if (row.processing_complete) return "처리 완료 · 커버리지 미확정";
   return "커버리지 미확정(진행 중)";
+}
+
+export function formatWindowProgress(row: InstrumentProgress): string {
+  return `조회 구간(window) ${row.windows_done}/${row.window_count}`;
+}
+
+export function formatInsertCounts(row: InstrumentProgress): string {
+  return `신규 저장 ${row.inserted_count} · 동일 유지 ${row.unchanged_count}` +
+    (row.conflict_count > 0 ? ` · 충돌 ${row.conflict_count}` : "");
 }

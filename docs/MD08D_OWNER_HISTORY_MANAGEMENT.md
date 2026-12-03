@@ -1,11 +1,12 @@
 # MD08D — Owner long-history management UI (default OFF)
 
-Status: **Draft owner management UI**. Reuses MD08B/C1/C2/C3 planner,
-progress store, and runtime gates. Does **not** unlock live KIS HTTPS.
-`MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED=False` remains hard-blocked.
+Status: **Draft owner management UI** (hardened). Reuses MD08B/C1/C2/C3
+planner, progress store validators, and runtime gates. Does **not** unlock
+live KIS HTTPS. `MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED=False` remains
+hard-blocked.
 
-Base: `main@8fdcc2c460588d9b4efd08b56d3e21697b896889` (MD08C3 PR **#58** merge;
-post-merge CI run **#434** SUCCESS).
+Base: `main@8fdcc2c460588d9b4efd08b56d3e21697b896889` (MD08C3 PR **#58**).
+Draft PR **#59**.
 
 Related: `docs/MD08A_LONG_HISTORY_ACQUISITION.md`,
 `docs/MD08B1_LONG_HISTORY_PLANNER.md`, `docs/MD08C1_EXECUTION_SAFETY.md`,
@@ -19,9 +20,10 @@ Related: `docs/MD08A_LONG_HISTORY_ACQUISITION.md`,
 |----------|--------------------|
 | Owner-only capability / plan preview / status GET | Live KIS / new token |
 | Korean management panel on 실제 종목 관리 | DB migration / ops timer changes |
-| Command UI: plan-create · start · pause · resume · recover · cancel | Actual durable mutate / collect until activation |
+| Command UI prepared; buttons **disabled** + handler blocked when `execution_allowed=false` | Actual durable mutate / collect until activation |
 | Pilot fixed `PILOT_1Y_005930_AAPL` | 3Y/5Y or extra instruments |
 | Server-side execution block (not UI-disable alone) | Trade signals / alerts |
+| Read-only status snapshot (no mkdir / lock create / state rewrite) | Changing C1/C2/C3 write/lock contracts |
 | Default-off `FOLIOSENTRY_MD08_OWNER_MANAGEMENT_ENABLED` | Main merge / deploy / MiniPC enablement |
 
 ---
@@ -44,17 +46,39 @@ Returns booleans + fixed pilot metadata. `execution_allowed` is always
 `GET /market-data/long-history-plan?approval_id=…&target_end=YYYY-MM-DD`
 
 Reuses `preview_pilot_plan`. Response includes per-instrument `window_count`,
-`estimated_request_count` (1 GET/window), and
-`total_estimated_request_count`. `durable_job_created=false`.
+`estimated_request_count` (1 GET/window planning estimate), and
+`total_estimated_request_count` (often ~8 for 1Y×2). Fields
+`estimated_requests_are_planning_only=true` and Korean note clarify this is
+**not** coverage proof. `durable_job_created=false`.
 
-### Status (GET, progress-file metadata only)
+### Status (GET, read-only snapshot)
 
 `GET /market-data/long-history-status`
 
-Reads existing `Md08ProgressStore` when a private progress dir is present.
-Shows job/instrument state, progress ratio, `inserted_count` /
-`unchanged_count`, Korean state labels, and **coverage unverified** flags.
-`processing_complete` ≠ coverage verified.
+Uses `read_state_snapshot_readonly()`:
+
+- Never mkdir, never create `md08-state.lock`, never rewrite state.
+- Reuses `_read_json` + `_state_from_dict` validators.
+- Optional shared flock on an **existing** lock only (`O_RDONLY`, no create).
+
+Success:
+
+- `progress_availability=NO_JOB` + `has_job=false` only when the private dir
+  is valid and no state file exists.
+- `progress_availability=READY` + job/instrument fields when a validated
+  snapshot exists (progress ratio, inserted/unchanged, Korean labels,
+  coverage unverified). `processing_complete` ≠ coverage verified.
+
+Errors (**not** disguised as empty job):
+
+| Code | Meaning |
+|------|---------|
+| `MD08D_PROGRESS_PATH_UNCONFIGURED` | empty configured path |
+| `MD08D_PROGRESS_PATH_MISSING` | directory absent |
+| `MD08D_PROGRESS_PERMISSION` | unsafe ownership/mode |
+| `MD08D_PROGRESS_CORRUPT` | JSON/schema validation failed |
+| `MD08D_PROGRESS_LOCK_BUSY` | exclusive writer holds lock |
+| `MD08D_PROGRESS_READ_FAILED` | other read failure |
 
 ### Commands (POST + CSRF)
 
@@ -63,6 +87,7 @@ Shows job/instrument state, progress ratio, `inserted_count` /
 Body requires `confirm_owner_command=true`, explicit `approval_id`, and for
 start/pause/resume/recover/cancel the current `job_id` (plus
 `instrument_key`/`attempt_id` for resume/recover). Stale job/attempt → 409.
+Progress path errors use the same discrimination as status GET.
 **After validation, every command returns 503
 `MD08_C3_LIVE_HTTPS_ACTIVATION_REQUIRED`** until a separate activation PR
 flips the runtime constant. No HTTP `collect-window`. No second KIS path.
@@ -76,20 +101,29 @@ Env flag (UI only): `FOLIOSENTRY_MD08_OWNER_MANAGEMENT_ENABLED=yes`
 ## Frontend
 
 - `LongHistoryManagementPanel` on `RealPortfolioPage` (capability gated).
-- Plan preview form; progress with inserted/unchanged and coverage copy.
-- Command buttons prepared but server-refused; Korean block reason shown.
-- Abort + monotonic request id race guard (`shouldApplyLongHistoryResult`).
-- Strict parsers in `longHistoryManagement.ts`; no DEMO fallback, no localStorage secrets.
+- When `execution_allowed=false`: all six mutation buttons `disabled` and
+  click handlers refuse to POST (`canRunOwnerCommands` / `postLongHistoryCommand`).
+- Capability/status load failures show an error panel — never silent hide or
+  “작업 없음” mislabel.
+- Plan preview invalidated when approval ID / target end changes.
+- Abort + monotonic request id + mount guard against races.
+- Strict parsers: exactly two pilot keys, identity, duplicates, date range,
+  non-negative integer counts, window/index/ratio consistency, empty/terminal
+  consistency.
+- Korean copy for window / inserted / unchanged / pause reasons; ~8 GET is a
+  planning estimate only.
 
 ---
 
 ## Tests
 
 - Backend: `backend/tests/test_md08d_owner_api.py` — default-off, 401, plan
-  preview no-mutation, empty/job status, all commands blocked, stale
-  job/attempt, CSRF, no KIS touch.
-- Frontend: `frontend/src/longHistoryManagement.test.mjs` — parsers, coverage
-  vs completion, race guard.
+  no-mutation, empty/job status, path/permission/corrupt/lock-busy
+  discrimination, readonly no lock create, all commands blocked, stale
+  job/attempt, CSRF, no KIS.
+- Frontend: `frontend/src/longHistoryManagement.test.mjs` — parsers,
+  coverage vs completion, race guard, execution helper, empty/terminal
+  invariants.
 - Preserve MD05/MD06/SIG01–03/MD08 offline suites (regression).
 
 ---
@@ -98,4 +132,5 @@ Env flag (UI only): `FOLIOSENTRY_MD08_OWNER_MANAGEMENT_ENABLED=yes`
 
 Live KIS/token, MiniPC ops/DB/migration, service/timer changes, deploy,
 main merge, flipping `MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED`, trade/alert
-enablement, chart range expansion beyond MD07 90d.
+enablement, chart range expansion beyond MD07 90d, changing C1/C2/C3
+exclusive write/lock semantics.

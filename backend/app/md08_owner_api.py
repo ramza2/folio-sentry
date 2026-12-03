@@ -23,7 +23,6 @@ from app.md08_collector_runtime import (
     PlanPreview,
     build_pilot_approval,
     preview_pilot_plan,
-    require_private_progress_dir,
 )
 from app.md08_execution_safety import ENV_ENABLED
 from app.md08_https_adapter import MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED
@@ -33,9 +32,10 @@ from app.md08_long_history_planner import (
     PLANNING_WINDOWS_ESTIMATE,
 )
 from app.md08_progress_store import (
-    Md08ProgressStore,
     ProgressStoreError,
+    StoreState,
     instrument_key,
+    read_state_snapshot_readonly,
 )
 from app.portfolio_api import error
 
@@ -89,6 +89,8 @@ class LongHistoryPlanPreview(StrictDTO):
     instruments: list[InstrumentPlanPreview]
     total_estimated_request_count: int
     planning_window_estimate_per_instrument: Literal[4]
+    estimated_requests_are_planning_only: Literal[True] = True
+    estimated_requests_note_ko: str
     durable_job_created: Literal[False] = False
     coverage_verified: Literal[False] = False
     history_end_proven: Literal[False] = False
@@ -118,11 +120,13 @@ class InstrumentProgressDTO(StrictDTO):
     processing_complete: bool
     current_attempt_id: str
     last_pause_reason: str | None
+    last_pause_reason_ko: str | None
     state_label_ko: str
 
 
 class LongHistoryStatus(StrictDTO):
     has_job: bool
+    progress_availability: Literal["READY", "NO_JOB"]
     job_id: str | None
     approval_id: str | None
     approval_scope: str | None
@@ -130,6 +134,7 @@ class LongHistoryStatus(StrictDTO):
     state: str | None
     state_label_ko: str | None
     pause_reason: str | None
+    pause_reason_ko: str | None
     processing_complete: bool
     coverage_verified: Literal[False]
     history_end_proven: Literal[False]
@@ -138,6 +143,7 @@ class LongHistoryStatus(StrictDTO):
     execution_allowed: Literal[False]
     live_https_runtime_activated: Literal[False]
     ops_live_https_authorized: bool
+    estimated_requests_are_planning_only: Literal[True] = True
     block_reason: str | None
     block_reason_ko: str | None
     reference_only: Literal[True] = True
@@ -168,11 +174,36 @@ STATE_LABELS_KO: dict[str, str] = {
     "PROCESSING_COMPLETE": "처리 완료(커버리지 미확정)",
     "COVERAGE_UNVERIFIED_STOP": "커버리지 미확정 중단",
 }
+PAUSE_REASON_LABELS_KO: dict[str, str] = {
+    "MD08_PAUSED": "소유자 일시정지",
+    "MD08_BUDGET_RESERVATION_SHORTFALL": "요청 예산 부족으로 대기",
+    "MD08_USED_AT_OR_ABOVE_SPEND_CAP": "일일 요청 상한 도달로 대기",
+    "MD08_TOKEN_UNUSABLE_NEW_ISSUE_UNAPPROVED": "토큰 사용 불가·신규 발급 미승인",
+    "MD08_TOKEN_NOT_READY_GAP": "토큰 재발급 간격 대기",
+    "MD08_TOKEN_NOT_READY_DENIED": "토큰 준비 거부",
+    "MD08_MD06_WINDOW_OPEN": "MD06 수집 창과 충돌로 대기",
+    "MD08_MD06_LOCK_HELD": "MD06 잠금 점유로 대기",
+    "MD08_MD06_TIMER_ACTIVE": "MD06 타이머 활성으로 대기",
+    "MD08_MD06_SCHEDULE_UNCLEAR": "MD06 일정 불명확으로 대기",
+    "MD08_MD06_HEADROOM_INSUFFICIENT": "MD06 여유 시간 부족으로 대기",
+    "MD08_PEER_INSTRUMENT_STOPPED": "다른 파일럿 종목 중단으로 정지",
+}
+PROGRESS_ERROR_KO: dict[str, str] = {
+    "MD08D_PROGRESS_PATH_UNCONFIGURED": "진행 상태 저장 경로가 구성되지 않았습니다.",
+    "MD08D_PROGRESS_PATH_MISSING": "진행 상태 저장 폴더가 아직 없습니다.",
+    "MD08D_PROGRESS_PERMISSION": "진행 상태 저장 경로 권한이 안전하지 않습니다.",
+    "MD08D_PROGRESS_CORRUPT": "진행 상태 파일이 손상되었거나 검증에 실패했습니다.",
+    "MD08D_PROGRESS_LOCK_BUSY": "다른 수집 작업이 진행 상태 잠금을 사용 중입니다.",
+    "MD08D_PROGRESS_READ_FAILED": "진행 상태를 읽는 중 오류가 발생했습니다.",
+}
 
 BLOCK_REASON = "MD08_C3_LIVE_HTTPS_ACTIVATION_REQUIRED"
 BLOCK_REASON_KO = (
     "실제 장기 일봉 수집은 MD08C3 실시간 HTTPS 런타임 활성화 전이라 "
     "서버에서 차단됩니다. UI 버튼만으로는 실행되지 않습니다."
+)
+PLANNING_ESTIMATE_NOTE_KO = (
+    "예상 요청 수는 계획상 GET 횟수 추정이며 실제 수집 coverage를 보장하지 않습니다."
 )
 
 
@@ -188,20 +219,12 @@ def _block_fields() -> tuple[str, str]:
     return BLOCK_REASON, BLOCK_REASON_KO
 
 
-def _progress_dir() -> Path | None:
-    raw = os.environ.get(
-        "FOLIOSENTRY_MD08_PROGRESS_DIR",
-        str(Path.home() / ".config" / "folio-sentry" / "md08-progress"),
-    ).strip()
-    if not raw:
-        return None
-    path = Path(raw)
-    if not path.exists():
-        return None
-    try:
-        return require_private_progress_dir(path)
-    except Exception:
-        return None
+def _configured_progress_dir() -> Path | None:
+    raw = os.environ.get("FOLIOSENTRY_MD08_PROGRESS_DIR", "").strip()
+    if raw:
+        return Path(raw)
+    # Default private path used by CLI; absence is PATH_MISSING not unconfigured.
+    return Path.home() / ".config" / "folio-sentry" / "md08-progress"
 
 
 def _ratio(done: int, total: int) -> str:
@@ -215,6 +238,42 @@ def _state_ko(state: str | None) -> str | None:
     if state is None:
         return None
     return STATE_LABELS_KO.get(state, state)
+
+
+def _pause_ko(reason: str | None) -> str | None:
+    if reason is None:
+        return None
+    return PAUSE_REASON_LABELS_KO.get(reason, reason)
+
+
+def _map_progress_error(code: str) -> tuple[str, str]:
+    if code in {"MD08_PROGRESS_PATH_MISSING", "MD08_C3_PROGRESS_PATH_MISSING"}:
+        mapped = "MD08D_PROGRESS_PATH_MISSING"
+    elif code in {
+        "MD08_PROGRESS_DIR_UNSAFE",
+        "MD08_PROGRESS_FILE_UNSAFE",
+        "MD08_C3_PROGRESS_PERMS_INVALID",
+    }:
+        mapped = "MD08D_PROGRESS_PERMISSION"
+    elif code == "MD08_PROGRESS_LOCK_BUSY":
+        mapped = "MD08D_PROGRESS_LOCK_BUSY"
+    elif code in {
+        "MD08_PROGRESS_CORRUPT",
+        "MD08_PROGRESS_POLICY_MISMATCH",
+        "MD08_PROGRESS_APPROVAL_SCOPE_FIXED",
+        "MD08_PROGRESS_PAYLOAD_TOO_LARGE",
+    }:
+        mapped = "MD08D_PROGRESS_CORRUPT"
+    elif code == "MD08_PROGRESS_PATH_NOT_ABSOLUTE":
+        mapped = "MD08D_PROGRESS_PATH_UNCONFIGURED"
+    else:
+        mapped = "MD08D_PROGRESS_READ_FAILED"
+    return mapped, PROGRESS_ERROR_KO[mapped]
+
+
+def _progress_error_response(code: str) -> JSONResponse:
+    mapped, message = _map_progress_error(code)
+    return error(503, mapped, message)
 
 
 def _preview_payload(preview: PlanPreview) -> dict:
@@ -236,6 +295,8 @@ def _preview_payload(preview: PlanPreview) -> dict:
         "instruments": instruments,
         "total_estimated_request_count": total,
         "planning_window_estimate_per_instrument": PLANNING_WINDOWS_ESTIMATE["1Y"],
+        "estimated_requests_are_planning_only": True,
+        "estimated_requests_note_ko": PLANNING_ESTIMATE_NOTE_KO,
         "durable_job_created": False,
         "coverage_verified": False,
         "history_end_proven": False,
@@ -250,6 +311,7 @@ def _empty_status() -> dict:
     reason, reason_ko = _block_fields()
     return {
         "has_job": False,
+        "progress_availability": "NO_JOB",
         "job_id": None,
         "approval_id": None,
         "approval_scope": None,
@@ -257,6 +319,7 @@ def _empty_status() -> dict:
         "state": None,
         "state_label_ko": None,
         "pause_reason": None,
+        "pause_reason_ko": None,
         "processing_complete": False,
         "coverage_verified": False,
         "history_end_proven": False,
@@ -265,6 +328,7 @@ def _empty_status() -> dict:
         "execution_allowed": False,
         "live_https_runtime_activated": False,
         "ops_live_https_authorized": ops_live_https_authorized(),
+        "estimated_requests_are_planning_only": True,
         "block_reason": reason,
         "block_reason_ko": reason_ko,
         "reference_only": True,
@@ -274,8 +338,7 @@ def _empty_status() -> dict:
     }
 
 
-def _status_from_store(store: Md08ProgressStore) -> dict:
-    state = store.load_state()
+def _status_from_snapshot(state: StoreState) -> dict:
     job = state.job
     instruments: list[dict] = []
     total_windows = 0
@@ -305,11 +368,13 @@ def _status_from_store(store: Md08ProgressStore) -> dict:
             "processing_complete": bool(row.processing_complete),
             "current_attempt_id": row.current_attempt_id,
             "last_pause_reason": row.last_pause_reason,
+            "last_pause_reason_ko": _pause_ko(row.last_pause_reason),
             "state_label_ko": _state_ko(row.state) or row.state,
         })
     reason, reason_ko = _block_fields()
     return {
         "has_job": True,
+        "progress_availability": "READY",
         "job_id": job.job_id,
         "approval_id": job.approval_id,
         "approval_scope": job.approval_scope,
@@ -317,6 +382,7 @@ def _status_from_store(store: Md08ProgressStore) -> dict:
         "state": job.state,
         "state_label_ko": _state_ko(job.state),
         "pause_reason": job.pause_reason,
+        "pause_reason_ko": _pause_ko(job.pause_reason),
         "processing_complete": bool(job.processing_complete),
         "coverage_verified": False,
         "history_end_proven": False,
@@ -325,6 +391,7 @@ def _status_from_store(store: Md08ProgressStore) -> dict:
         "execution_allowed": False,
         "live_https_runtime_activated": False,
         "ops_live_https_authorized": ops_live_https_authorized(),
+        "estimated_requests_are_planning_only": True,
         "block_reason": reason,
         "block_reason_ko": reason_ko,
         "reference_only": True,
@@ -332,6 +399,31 @@ def _status_from_store(store: Md08ProgressStore) -> dict:
         "alert_allowed": False,
         "policy_version": POLICY_VERSION,
     }
+
+
+def _load_readonly_snapshot() -> StoreState | None | JSONResponse:
+    """Return snapshot, None (no job), or JSONResponse error — never mkdir/write."""
+    if "FOLIOSENTRY_MD08_PROGRESS_DIR" in os.environ and not os.environ.get(
+        "FOLIOSENTRY_MD08_PROGRESS_DIR", ""
+    ).strip():
+        return error(
+            503,
+            "MD08D_PROGRESS_PATH_UNCONFIGURED",
+            PROGRESS_ERROR_KO["MD08D_PROGRESS_PATH_UNCONFIGURED"],
+        )
+    progress_dir = _configured_progress_dir()
+    if progress_dir is None:
+        return error(
+            503,
+            "MD08D_PROGRESS_PATH_UNCONFIGURED",
+            PROGRESS_ERROR_KO["MD08D_PROGRESS_PATH_UNCONFIGURED"],
+        )
+    try:
+        return read_state_snapshot_readonly(progress_dir)
+    except ProgressStoreError as exc:
+        return _progress_error_response(str(exc))
+    except Exception:
+        return _progress_error_response("MD08_PROGRESS_READ_FAILED")
 
 
 def _require_ui() -> JSONResponse | None:
@@ -421,33 +513,21 @@ def long_history_status():
     blocked = _require_ui()
     if blocked is not None:
         return blocked
-    progress_dir = _progress_dir()
-    if progress_dir is None:
+    snapshot = _load_readonly_snapshot()
+    if isinstance(snapshot, JSONResponse):
+        return snapshot
+    if snapshot is None:
         return _empty_status()
-    try:
-        store = Md08ProgressStore(progress_dir)
-        return _status_from_store(store)
-    except ProgressStoreError:
-        return _empty_status()
-    except Exception:
-        return _empty_status()
+    return _status_from_snapshot(snapshot)
 
 
 def _validate_mutate_against_job(
     payload: OwnerCommandRequest,
-    store: Md08ProgressStore | None,
+    state: StoreState | None,
 ) -> JSONResponse | None:
     if payload.command not in COMMANDS_NEEDING_JOB:
         return None
-    if store is None:
-        return error(
-            409,
-            "MD08D_NO_ACTIVE_JOB",
-            "진행 중인 장기 수집 작업이 없습니다.",
-        )
-    try:
-        state = store.load_state()
-    except ProgressStoreError:
+    if state is None:
         return error(
             409,
             "MD08D_NO_ACTIVE_JOB",
@@ -546,23 +626,21 @@ def long_history_command(payload: OwnerCommandRequest, request: Request):
                 "파일럿 종목 키가 올바르지 않습니다.",
             )
 
-    progress_dir = _progress_dir()
-    store = Md08ProgressStore(progress_dir) if progress_dir is not None else None
-    stale = _validate_mutate_against_job(payload, store)
+    snapshot = _load_readonly_snapshot()
+    if isinstance(snapshot, JSONResponse):
+        # Path/permission/corrupt/lock errors must not look like "no job".
+        return snapshot
+    stale = _validate_mutate_against_job(payload, snapshot)
     if stale is not None:
         return stale
 
     # Duplicate start while RUNNING is treated as stale/conflict before block.
-    if store is not None and payload.command == "start":
-        try:
-            job = store.load_job()
-            if job.state == "RUNNING":
-                return error(
-                    409,
-                    "MD08D_DUPLICATE_RUN",
-                    "이미 실행 중인 작업이 있어 중복 시작을 거부합니다.",
-                )
-        except ProgressStoreError:
-            pass
+    if snapshot is not None and payload.command == "start":
+        if snapshot.job.state == "RUNNING":
+            return error(
+                409,
+                "MD08D_DUPLICATE_RUN",
+                "이미 실행 중인 작업이 있어 중복 시작을 거부합니다.",
+            )
 
     return _reject_execution()

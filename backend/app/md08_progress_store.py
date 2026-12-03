@@ -1703,6 +1703,79 @@ class Md08ProgressStore:
         return self._with_lock(body)
 
 
+def read_state_snapshot_readonly(directory: Path) -> StoreState | None:
+    """MD08D/status read path: validate existing atomic state without writes.
+
+    - Never mkdir, never create ``md08-state.lock``, never rewrite state.
+    - Reuses ``_read_json`` + ``_state_from_dict`` validators.
+    - Optional shared flock on an *existing* lock file only (``O_RDONLY``,
+      no ``O_CREAT``). Writer ``LOCK_EX`` ⇒ ``MD08_PROGRESS_LOCK_BUSY``.
+    - Missing state file with a valid private directory ⇒ ``None`` (no job).
+    Does not change C1/C2/C3 write or exclusive-lock contracts on
+    ``Md08ProgressStore``.
+    """
+    path = Path(directory)
+    if not path.is_absolute():
+        raise ProgressStoreError("MD08_PROGRESS_PATH_NOT_ABSOLUTE")
+    try:
+        path.lstat()
+    except FileNotFoundError as exc:
+        raise ProgressStoreError("MD08_PROGRESS_PATH_MISSING") from exc
+    except OSError as exc:
+        raise ProgressStoreError("MD08_PROGRESS_READ_FAILED") from exc
+    try:
+        _private_dir(path)
+    except ProgressStoreError:
+        raise
+    except OSError as exc:
+        raise ProgressStoreError("MD08_PROGRESS_READ_FAILED") from exc
+
+    lock_path = path / STATE_LOCK_FILE
+    lock_fd: int | None = None
+    if lock_path.exists():
+        try:
+            lock_fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                _private_file(lock_path)
+            except ProgressStoreError:
+                os.close(lock_fd)
+                lock_fd = None
+                raise
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                os.close(lock_fd)
+                lock_fd = None
+                raise ProgressStoreError("MD08_PROGRESS_LOCK_BUSY") from exc
+        except ProgressStoreError:
+            raise
+        except OSError as exc:
+            if lock_fd is not None:
+                try:
+                    os.close(lock_fd)
+                except OSError:
+                    pass
+                lock_fd = None
+            raise ProgressStoreError("MD08_PROGRESS_READ_FAILED") from exc
+
+    try:
+        state_path = path / STATE_FILE
+        if not state_path.exists():
+            return None
+        try:
+            return _state_from_dict(_read_json(state_path))
+        except ProgressStoreError:
+            raise
+        except OSError as exc:
+            raise ProgressStoreError("MD08_PROGRESS_READ_FAILED") from exc
+    finally:
+        if lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
+
+
 __all__ = (
     "ConflictFailureRef",
     "DbCommitProof",
@@ -1723,4 +1796,5 @@ __all__ = (
     "StoreState",
     "WAIT_PAUSE_REASONS",
     "instrument_key",
+    "read_state_snapshot_readonly",
 )
