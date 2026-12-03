@@ -11,7 +11,8 @@ Baseline: `ramza2/folio-sentry` `main@65642252bf36cdd5a160b024e3b4044d46f61c9d`
 Related contracts (read-only inputs to this design):
 `docs/PHASE1_MARKET_DATA_ADAPTER.md`, `docs/MD05A_MANUAL_KIS_DAILY_REFERENCE.md`,
 `docs/MD06_REFERENCE_DAILY_COLLECTION.md`, `docs/MD06D_TOKEN_READINESS.md`,
-`docs/MD03_PRICE_BAR_STORAGE.md`, `docs/SIG01A_REFERENCE_INDICATORS.md`,
+`docs/MD03_PRICE_BAR_STORAGE.md`, `docs/MD04C5_OFFLINE_SOURCE_REVIEW.md`,
+`docs/SIG01A_REFERENCE_INDICATORS.md`,
 `docs/SIG03A_REFERENCE_DATA_READINESS.md` … `docs/SIG03D_REFERENCE_BACKTEST_UI.md`,
 `docs/AUTH_DESIGN.md`.
 
@@ -33,13 +34,14 @@ SIG03 research safety (`reference_only`, no trade/alert authorization).
 - Trade signals, alerts, DEMO mixing, ADJUSTED persistence as the default store
 - Silent full-universe backfill; unattended multi-day crawls without durable
   pause/resume and owner scope
+- Treating empty/short provider replies as proven history end
 
 ---
 
-## 1. Confirmed KIS KR/US daily contracts (in-repo)
+## 1. Confirmed KIS KR/US daily contracts (in-repo + official KR example)
 
-These are **implemented FolioSentry contracts** backed by code and docs. They
-are not a substitute for every upstream portal sentence.
+These are **implemented FolioSentry contracts** and one **official KR example
+statement**. They are not a substitute for every upstream portal sentence.
 
 | Item | KR | US |
 |------|----|----|
@@ -51,6 +53,27 @@ are not a substitute for every upstream portal sentence.
 | ADJUSTED selector (this app) | `FID_ORG_ADJ_PRC=0` | `MODP=1` |
 | Host | real investment `https://openapi.koreainvestment.com:9443` only | same |
 | Orders/balances | allowlist reject | allowlist reject |
+
+### Two different “100” limits (do not conflate)
+
+| Limit | What it is | Evidence | Market |
+|-------|------------|----------|--------|
+| **App calendar window** | FolioSentry rejects `(end − start).days > 99` → request span **≤100 calendar days** | `kis_readonly.fetch_daily` | KR + US (app gate) |
+| **Official KR max rows / call** | Official example docstring: real/demo account, **한 번의 호출에 최대 100건**; end-date arg note “최대 100개” | [koreainvestment/open-trading-api `inquire_daily_itemchartprice.py`](https://github.com/koreainvestment/open-trading-api/blob/74b0a082fa67a0be5bf53f561719c853890ed2df/examples_llm/domestic_stock/inquire_daily_itemchartprice/inquire_daily_itemchartprice.py) (same upstream pin as MD04C5) | **KR only** (example text) |
+| App defensive batch reject | `output2` length **>200** → reject | `market_data.normalize_kis_daily_response` | KR + US (app gate) |
+
+Implications for KR window planning:
+- A ≤100 **calendar-day** request can still contain **more than 100 trading
+  sessions** only in theory; the official example caps **returned rows at 100**.
+  MD08 planners must therefore treat KR as **≤100 rows per GET**, not merely
+  ≤100 calendar days. Prefer windows that cannot exceed 100 sessions (e.g.
+  shorter calendar spans or trading-day-aware slicing once a calendar is
+  attested — until then stay conservative and fail closed on unexpected truncation).
+- Receiving exactly 100 KR rows does **not** prove the calendar window was fully
+  covered; it may indicate row-cap truncation → `UNVERIFIED_COVERAGE` (§3 / §5).
+
+**US max rows per response, historical depth, and continuation/pagination remain
+`UNCONFIRMED`** (§2). Do not copy the KR “100건” example onto US `dailyprice`.
 
 ### App-enforced period / count / page limits
 | Gate | Value | Source |
@@ -84,67 +107,74 @@ Do **not** invent values for the following in MD08 implementation until
 documented from an approved upstream source **and** (where needed) a separate
 owner-approved measurement. Treat as `UNCONFIRMED`:
 
-1. **Provider hard max rows per KR/US daily response** beyond the app’s
-   defensive 200-row reject (whether portal guarantees 100 trading days, 100
-   calendar days, or another shape).
-2. **Official pagination / continuation** for either daily endpoint (cursor,
-   `NXT_*`, page index, “more” flag). FolioSentry has none today.
-3. **Maximum historical depth** KIS will serve for these TRs (1y/3y/5y or
-   listing-date limits).
-4. **Account-level KIS rate / daily quotas** beyond FolioSentry’s conservative
+1. **US max rows per `dailyprice` response**, US historical depth, and any
+   US/KR **continuation / pagination** protocol (`NXT_*`, page index, “more”
+   flag). FolioSentry implements none. KR official example states **100 rows /
+   call**; that does **not** confirm US row caps or multi-page APIs.
+2. **Maximum historical depth** KIS will serve for these TRs (1y/3y/5y or
+   listing-date limits) for KR or US.
+3. **Account-level KIS rate / daily quotas** beyond FolioSentry’s conservative
    40/60 and 1.25s spacing (portal “per second” claims vary by account product).
-5. **US `MODP` 0/1 semantics as attested finality or corporate-action proof**
+4. **US `MODP` 0/1 semantics as attested finality or corporate-action proof**
    (MD04C5: example text exists; promotion evidence incomplete).
-6. **Whether empty/short windows mean holiday, delist, permission, or truncation**.
-7. **Provider observation timestamp / close finality / correction feeds** for
+5. **Whether empty/short windows mean holiday, delist, permission, truncation,
+   or history end** (§5 — must record `UNVERIFIED_COVERAGE`, never `COMPLETE`).
+6. **Provider observation timestamp / close finality / correction feeds** for
    stored bars (MD04B blockers remain; PARTIAL stays).
-8. **Cross-host or multi-app shared budget** with other KIS clients on the same
+7. **Cross-host or multi-app shared budget** with other KIS clients on the same
    App Key (FolioSentry coordinates one MiniPC user state file only).
+8. **Root cause of SIG03 browser login session FAIL→relogin** (§8) — idle
+   timeout is a hypothesis only.
 
-Any MD08 probe that measures (1)–(4) requires **explicit live-KIS approval**,
-counts-only logging, and must not raise production caps by itself.
+Any MD08 probe that measures provider row/depth/quota behavior requires
+**explicit live-KIS approval**, counts-only logging, and must not raise
+production caps by itself.
 
 ---
 
 ## 3. Feasibility: 1 / 3 / 5 year history
 
-### Windowing model (design assumption from **confirmed** ≤100 calendar-day gate)
-Backfill walks **contiguous calendar windows of at most 100 days**, newest-first
-or oldest-gap-first (see §5), RAW only, reusing `fetch_daily` +
-`insert_reference_daily_batch`.
+### Windowing model
+Backfill walks contiguous windows bounded by:
+- app **≤100 calendar days** per `fetch_daily`, and
+- for KR, official example **≤100 rows / GET** (prefer conservative spans so a
+  full trading calendar cannot exceed 100 sessions without a verified calendar).
 
-Approximate **quote GETs per instrument** (ceiling of calendar days / 100),
-ignoring token POST and ignoring MD06 overlap:
+RAW only; reuse `fetch_daily` + `insert_reference_daily_batch`.
 
-| Target depth | Calendar days | ≈ Windows / instrument |
-|--------------|---------------|-------------------------|
-| 1y | ~365 | **4** |
-| 3y | ~1095 | **11** |
-| 5y | ~1825 | **19** |
+### Planning estimates (not guaranteed call volume or completeness)
+The **4 / 11 / 19** GET figures below are **planning estimates** under the
+assumption of **exactly one HTTP GET per planned window** and
+`ceil(calendar_days / 100)` windows. They are **not**:
+- measured live call counts,
+- guarantees of provider coverage or completeness,
+- inclusive of token POSTs, MD05/MD06 contention, retries, or conflict stops,
+- adjusted for KR row-cap truncation (which may force **more** windows).
 
-Trading-day counts are lower (~250/y) but **do not reduce HTTP calls** under the
-current date-window API contract; empty/weekend spans still consume a window
-request if requested that way. Actual returned bars remain unverified coverage.
+| Target depth | Calendar days | Planning estimate: windows / instrument |
+|--------------|---------------|-----------------------------------------|
+| 1y | ~365 | **~4** |
+| 3y | ~1095 | **~11** |
+| 5y | ~1825 | **~19** |
 
-### Call volume vs shared budget (order-of-magnitude)
-Assume usable cached token (1 slot per quote) and auto-style discipline even for
-a future opt-in backfill caller:
+Trading-day counts are lower (~250/y) but **do not automatically reduce** HTTP
+calls under a calendar-window planner. Actual returned bars remain unverified
+coverage (`UNVERIFIED_COVERAGE`).
 
-| Scope | 1y | 3y | 5y |
-|-------|----|----|-----|
+### Call volume vs shared budget (order-of-magnitude planning only)
+
+| Scope | 1y (est.) | 3y (est.) | 5y (est.) |
+|-------|-----------|-----------|-----------|
 | 1 instrument | ~4 | ~11 | ~19 |
-| 2 instruments (e.g. 005930 + AAPL) | ~8 | ~22 | ~38 |
-| 15 instruments × 5y | ~285 | — | **multi-day** mandatory |
+| 2 instruments (pilot: 005930 + AAPL) | ~8 | ~22 | ~38 |
+| 15 instruments | ~60 | ~165 | ~285 (**multi-day** under cap 40) |
 
-With **auto cap 40 / 24h** and MD06 consuming up to 15 quotes/market on collect
-days (KR morning + US evening), a **5y × 2 instruments** job can fit in a single
-quiet day **only if** MD06 runs leave enough residual slots and no token reissue
-is required mid-job. **15 × 5y cannot** finish inside one 40-budget day without
-raising caps (forbidden without separate policy approval) → durable multi-day
-resume is mandatory for any non-trivial fleet.
+Caps stay **auto 40 / manual 60** per rolling 24h. A quiet-day fit for large
+jobs is **not** promised; durable multi-day resume is mandatory whenever
+remaining budget after MD06 reservation is insufficient.
 
-Minimum wall time ≈ `(N_quotes - 1) × 1.25s` plus DB work; not the binding
-constraint versus the 24h budget.
+Minimum wall time ≈ `(N_quotes − 1) × 1.25s` plus DB work; usually not the
+binding constraint versus the 24h budget and MD06 reservation.
 
 ### Dedupe + incremental storage
 - Reuse existing reference insert: identical bar → `unchanged`; divergent OHLCV
@@ -158,84 +188,161 @@ constraint versus the 24h budget.
 
 Coverage claims remain forbidden: stored row count ≠ complete trading calendar.
 
+### First live pilot (when separately approved — not this PR)
+- Instruments: **005930** and **AAPL** only.
+- Depth: **1Y only**.
+- **3Y / 5Y** (or additional instruments) require **separate explicit user
+  approval** after 1Y pilot review. No automatic depth escalation.
+
 ---
 
-## 4. MD06D priority, shared lock, token, rate limit, pause/resume/failure
+## 4. MD06D priority, mutual exclusion, locks, budget, pause/resume
 
 ### Priority rule (hard)
-**Scheduled MD06 reference collection always wins.** MD08 long-history work:
+**Scheduled MD06 reference collection always wins.** MD08 long-history work
+must yield budget, locks, and wall-clock to MD06.
 
-1. Must **not** run inside the market-local MD06 window (Tue–Sat 06:00–12:00)
-   for that market, and should idle while KR/US collect timers/services are
-   active or `md06-collector.lock` is held.
-2. Must use the **same** `KisSharedState` flock / request ledger / token file as
-   MD05/MD06 — no second cache.
-3. Must **not** reserve or delete MD06 per-date attempt markers.
-4. Must treat MD06D readiness semantics as authoritative: if only the 24h issue
-   gap blocks, **defer or pause** the backfill; do not force issue; do not burn
-   an MD06 day.
-5. Default **deny new token issue** for MD08 unless a distinct owner flag is
-   approved (mirror `FOLIOSENTRY_MD05_NEW_TOKEN_ISSUE_ALLOWED` / MD06 schedule
-   `allow_new_token` pattern). Prefer waiting for a usable cached token.
+### Timezones vs timer schedule (do not conflate)
+| Concept | Meaning |
+|---------|---------|
+| MD06 **collection window** | Market-local Tue–Sat **06:00–12:00** (`Asia/Seoul` for KR, `America/New_York` for US, DST-aware) |
+| Host **systemd timers** | Fire at market-local 07:00; wall clock on MiniPC is typically **Asia/Seoul**, so US 07:00 ET ≈ **21:00 KST** |
+| MD08 idle rule | Do not start/continue MD08 for a market while that market’s MD06 window is open, while the collect service/timer for that market is active, or while `md06-collector.lock` is held |
 
-### Shared lock / TOCTOU
-- Take a **separate** durable MD08 job lock (not the MD06 marker). Still serialize
-  behind KIS shared flock for every HTTP attempt via `call_quote`.
-- Between readiness and `call_quote`, MD05 manual clicks can still consume
-  quota (same residual TOCTOU as MD06D). MD08 must fail closed and **pause**
-  (not auto-retry loops that thrash the budget).
+MD08 scheduling logic must reason in **market-local** terms for window
+exclusion, and separately account for **KST-facing timer fire times** when
+estimating upcoming MD06 consumption — never assume US collect is “morning KST”.
 
-### Rate / budget policy (design)
-| Control | MD08 proposal |
-|---------|----------------|
-| Quote gap | keep **1.25s** |
-| 24h cap | stay within existing 40/60; recommend a **lower reserved ceiling** for backfill (e.g. leave ≥15–20 slots for next MD06) — exact number is a later approval knob, not invented as a new hard provider limit |
-| On `TOKEN_NOT_READY_*` / rate limit / cap | **pause** job, persist progress, exit non-zero without marker burn |
-| On insert conflict / schema / identity mismatch | **fail instrument**, keep prior bars, require human review |
-| On transport/auth hard error | stop job; no automatic replay of the failed window |
-| Resume | reload durable progress; skip completed windows; never “retry forever” |
+### Dynamic budget reservation (keep caps 40/60)
+Before starting or continuing an MD08 slice, compute a **reserved headroom**
+from live inputs (not a fixed magic number alone):
 
-### Pause / resume durability (design shape)
+1. Rolling 24h shared **request ledger** (current used slots).
+2. Upcoming / in-window **scheduled KR and US MD06 jobs** (timer next-run +
+   whether today is in each market’s collect weekday window).
+3. **Actual MD06 target count** per market (active tracked ≤15; fail-closed if
+   over — same as MD06).
+4. **Token-issue headroom**: if a new token may be required for MD06 (or MD08),
+   reserve **≥2** slots for that issuance path; usable cached token still needs
+   ≥1 quote slot.
+
+MD08 may only spend `remaining = cap − used − reserved_for_md06_and_token`
+(and must leave MD06 able to complete). Exact reservation formula is an MD08B
+implementation detail; policy is **dynamic + fail closed**, caps unchanged at
+**40 auto / 60 manual**.
+
+### Mutual exclusion + lock order
+MD08 and MD06 must **not** start simultaneously.
+
+Recommended lock / gate order (design):
+
+1. Inspect host schedule / timer activity (read-only).
+2. Acquire **`md06-collector.lock`** non-blocking **or** observe it held → if
+   MD06 holds it or window active, MD08 **pauses** (MD08 never steals this lock
+   to run collect).
+3. Acquire **MD08 job lock** (separate durable lock file).
+4. Under MD08 lock: re-check market window, schedule, and that MD06 lock is free.
+5. For each HTTP attempt: enter **`KisSharedState` flock** via `call_quote`
+   only (same path as MD05/MD06).
+6. Release KIS flock after the attempt; keep MD08 job lock across the slice as
+   designed; never hold KIS flock across long sleeps (same TOCTOU rationale as
+   MD06D).
+
+MD08 must **not** reserve or delete MD06 per-date attempt markers. Default
+**deny new token issue** for MD08 unless a distinct owner flag is approved.
+
+### Immediate pre-HTTP revalidation
+Immediately before every real outbound HTTP (token or quote), under the KIS
+flock path already used by `call_quote`, revalidate:
+
+- remaining rolling-24h budget vs reservation,
+- quote spacing (`MIN_QUOTE_GAP`),
+- token usability / issue-gap / allow_new_token,
+- MD08 job still authorized and not cancelled,
+- wall-clock still outside that market’s MD06 collect window.
+
+Stale “start of job” budget math is insufficient. On any failure → **pause**,
+persist progress, exit without burning MD06 markers. No thrashing retry loops.
+
+### Pause / resume durability + crash semantics
 Private host files (0700/0600), counts-only JSON, no OHLCV/secrets, e.g.:
 
-- `md08-job.json` — job id, owner approval id, instrument list, target depth,
-  state `PENDING|RUNNING|PAUSED|FAILED|COMPLETE`
-- `md08-progress-{instrument_id}.json` — next window end, windows done, inserted /
-  unchanged / conflict counts, last pause reason code
+- `md08-job.json` — job id, owner approval id, instrument list, target depth
+  (`1Y` pilot), state `PENDING|RUNNING|PAUSED|FAILED|COMPLETE|COVERAGE_UNVERIFIED_STOP`
+- `md08-progress-{instrument_id}.json` — next window bounds, windows done,
+  inserted / unchanged / conflict counts, last pause reason code,
+  `UNVERIFIED_COVERAGE` flags
 
-Exact paths/flags are implementation-phase decisions; content must stay
-non-sensitive.
+**Atomic write:** write temp → `fsync` → rename into place (or equivalent
+durable replace). Progress file updates occur **only after** the corresponding
+DB transaction for that window has **committed**. Ordering:
+
+1. HTTP fetch (already budget-gated)
+2. DB insert batch + caller commit
+3. Then atomic progress advance to the next window
+
+**Crash recovery:** if progress was not advanced, resume **idempotently
+reprocesses the same window**. Duplicate HTTP for that window is possible;
+bounds:
+
+- same-window re-fetch allowed only under explicit resume policy,
+- still subject to 1.25s spacing + 40/60 budget + MD06 reservation,
+- insert NOOP/conflict semantics make duplicate bars safe when identical,
+- do not auto-loop unbounded retries on hard transport/auth errors — pause
+  with a reason code.
+
+### Failure table
+| Condition | Action |
+|-----------|--------|
+| `TOKEN_NOT_READY_*` / rate limit / cap / reservation shortfall | pause; persist; no MD06 marker burn |
+| Insert conflict / identity mismatch | fail instrument; keep prior bars; human review |
+| Transport/auth hard error | stop job; no automatic infinite replay |
+| Empty/short/100-row-cap ambiguous reply | §5 — **not** COMPLETE |
 
 ---
 
-## 5. Per-instrument scope, progress, quality, owner approval
+## 5. Per-instrument scope, empty replies, quality, owner approval
 
 ### Scope
-- **Only active tracked instruments** the owner explicitly selects (not “all
-  registered” by default). Start with 1–2 instruments; 15 is a hard ops stress
-  case, not the default.
-- Depth menu: `1Y` / `3Y` / `5Y` / custom calendar start (all capped by
-  unconfirmed provider depth — stop cleanly on empty older windows).
+- **Only active tracked instruments** the owner explicitly selects.
+- **First live pilot:** `005930` + `AAPL`, **1Y only** (§3). 15-instrument /
+  3Y / 5Y are stress or later-approval cases, not defaults.
 - Market/exchange/symbol/currency from DB identity only; no free-typed KIS calls.
+
+### Empty / short responses ≠ history end
+An empty `output2`, fewer bars than the requested window’s weekdays, or a KR
+reply of exactly **100** rows with a wider calendar intent must **never**:
+
+- mark the instrument job `COMPLETE`, or
+- claim proven history start / listing date / coverage end.
+
+Record **`UNVERIFIED_COVERAGE`** (counts-only). Allowed bounded behaviors:
+
+- **pause** for human review, or
+- **bounded stop** with state `COVERAGE_UNVERIFIED_STOP` after an explicit
+  policy limit (e.g. N consecutive empty older windows) — still **not** proof
+  of history end.
+
+Holidays, permissions, truncation, and delisting remain indistinguishable
+without separate evidence (§2).
 
 ### Progress / quality surfaces (read-only UI later; design now)
 Per instrument:
-- target start/end, windows completed / remaining estimate
+- target start/end, windows completed / remaining **estimate**
 - stored RAW/PARTIAL count, oldest/newest session date
 - last pause/fail reason **code** (no upstream body)
-- conflict flag if review needed
+- conflict flag; `UNVERIFIED_COVERAGE` flag
 - explicit labels: nonfinal, reference-only, coverage unverified
 
 ### Owner approval policy
-Separate approvals, fail-closed defaults:
-
 | Gate | Intent |
 |------|--------|
 | Merge MD08 design | this Draft PR |
 | Implement MD08 code (default OFF) | later PR |
 | MiniPC deploy / bind mounts | later |
 | Enable long-history **read** path | later |
-| Enable long-history **collect** for named instruments + depth | explicit |
+| Enable **1Y pilot collect** for 005930 + AAPL | explicit |
+| Enable 3Y / 5Y or more instruments | **separate** explicit approval |
 | Allow new token during MD08 | independent, default no |
 | Raise HTTP caps / shorten token gap | **out of policy** unless redesigned |
 | Trade/alert from long history | forbidden |
@@ -284,32 +391,32 @@ CPU budgets. Do not couple MD08 storage merge to SIG03 limit changes.
 
 Same SQLAlchemy `Session` / connection, but **not** a single-statement snapshot.
 Under concurrent MD06 inserts (or future MD08 writes), `stored_before_truncation`
-can disagree with the selected 120 rows (count higher than any consistent view
-of “latest 120”, or rare visibility skew depending on isolation).
+can disagree with the selected 120 rows.
 
-Today’s volume is low; long history + concurrent collect makes this more likely.
+### Required design (MD08B prerequisite — before long-history enablement)
+**Prefer `COUNT(*) OVER()` on the same SQL snapshot before `LIMIT`**, e.g. one
+statement / CTE that:
 
-### Design improvement (implementation later; no code here)
-Prefer one of:
+1. Filters RAW/PARTIAL/nonfinal / `session_date ≤ latest_allowed`,
+2. Orders by `session_date DESC`,
+3. Exposes window `COUNT(*) OVER()` as total matching rows for
+   `stored_before_truncation`,
+4. Applies `LIMIT 120` for analysis input,
+5. Handles **empty** result sets explicitly (`total=0`, `truncated=false`,
+   empty bar tuple — no divide-by-zero or null-total ambiguity).
 
-1. **Single-statement CTE / window**  
-   `COUNT(*) OVER()` (or equivalent) on the same `ORDER BY session_date DESC
-   LIMIT 120` result set for `replay_input_rows`, plus a separate total count
-   **in the same snapshot transaction**.
-2. **Explicit transaction isolation**  
-   `REPEATABLE READ` or `SET TRANSACTION …` then COUNT + SELECT; document
-   PostgreSQL behavior; still prefer (1) for one round-trip.
-3. **Derive truncated flag from lengths**  
-   If only latest 120 are needed for compute, set
-   `input_truncated = (total_available > 120)` only when `total_available` was
-   read under the same snapshot as the SELECT.
+Isolation-only double round-trips are a weaker fallback; document why if used.
 
-Acceptance tests: concurrent inserter fixture must not yield
-`stored_before_truncation < replay_input_rows` or a selected set that is not the
-latest 120 under that snapshot.
+### Tests (required with the MD08B prerequisite patch)
+- Empty instrument / zero matching rows.
+- Exactly 120 and 121 rows → truncation flag correctness.
+- **PostgreSQL concurrent-insert** fixture: writer inserts newer/older PARTIAL
+  rows during read; assert no
+  `stored_before_truncation < replay_input_rows`, and selected rows are the
+  latest 120 under that snapshot.
 
-Out of scope for MD08A code; track as **SIG03D follow-up / MD08B read path**
-item so long-history enablement does not ship without it.
+Track as **required MD08B prerequisite** (may land as its own tiny PR, but
+must land before any MD08 live collect enablement). Not implemented in MD08A.
 
 ---
 
@@ -318,18 +425,22 @@ item so long-history enablement does not ship without it.
 Ops / browser evidence on `main@6564225` (SIG03 panel): **login session
 FAIL → relogin PASS**. Per-request GET HTTP status **N/A**.
 
+### Confirmed vs unconfirmed
+| Item | Status |
+|------|--------|
+| Session FAIL then successful relogin during SIG03 browser acceptance | **Confirmed observation** |
+| Root cause (idle 30m vs absolute 8h vs cookie/UI/network) | **`UNCONFIRMED`** |
+| Hypothesis: 30-minute idle timeout during research UI reading | Plausible only — **not proven** |
+
 Current AUTH contract (`docs/AUTH_DESIGN.md`, `auth.py`):
 - absolute session TTL **8 hours**
 - idle timeout **30 minutes**
 
-Research UI (SIG01–03 panels, future MD08 progress) can outlast a 30-minute idle
-window during reading/comparison, causing abrupt re-auth. This is recorded as a
-**future AUTH improvement** (not MD08 scope):
-
-- evaluate longer idle TTL and/or soft keep-alive on authenticated GETs
-- preserve absolute TTL / CSRF / Secure cookie / single-owner rules
-- no JWT localStorage; no auth bypass
-- separate explicit AUTH PR + browser re-acceptance
+Recorded as a **future AUTH improvement** (not MD08 scope): investigate cause
+with instrumentation that does not log secrets; only then consider longer idle
+TTL and/or soft keep-alive on authenticated GETs. Preserve absolute TTL /
+CSRF / Secure cookie / single-owner rules; no JWT localStorage; no auth bypass;
+separate explicit AUTH PR + browser re-acceptance.
 
 Do not weaken lockout (5 failures / 15 minutes) while tuning retention.
 
@@ -341,31 +452,37 @@ All phases default OFF. Each phase = its own PR / approval. **No phase implies
 live KIS or deploy permission.**
 
 ### Phase MD08A — Design (this document)
-- Contracts, unconfirmed list, feasibility, MD06D priority, SIG03 bounds,
-  COUNT/SELECT plan, AUTH note, AGENTS/ROADMAP SIG03 evidence update.
+- Contracts (incl. official KR ≤100 rows / call vs app ≤100 calendar days),
+  unconfirmed list, planning estimates, MD06 mutual exclusion + dynamic
+  reservation, progress durability, empty-reply policy, SIG03 bounds,
+  COUNT/SELECT prerequisite, AUTH cause-unconfirmed note, AGENTS/ROADMAP sync.
 - Deliverable: Draft PR, docs only.
 
-### Phase MD08B — Offline scaffolding (no network)
-- Progress file schema + pure planners (window split ≤100 calendar days).
-- Synthetic tests for window math, pause reasons, budget reservation accounting
-  **without** raising real caps.
-- Optional SIG03 snapshot consistency patch (COUNT/SELECT) — preferred early.
+### Phase MD08B — Offline scaffolding (no network) + **required** snapshot fix
+- Progress file schema (atomic write/fsync; post-commit advance) + pure planners
+  (calendar/row-cap aware windows).
+- Synthetic tests: window math, pause reasons, dynamic budget reservation,
+  crash same-window idempotent resume, empty/`UNVERIFIED_COVERAGE` handling.
+- **Required:** SIG03 `COUNT(*) OVER()` snapshot consistency + empty +
+  PostgreSQL concurrent-insert tests (§7).
 - Still no MiniPC / KIS.
 
 ### Phase MD08C — Gated collector core
 - CLI or owner-auth POST (TBD) behind independent flags, default `no`.
-- Same shared state; MD06 window exclusion; durable pause/resume; RAW reference
-  inserts only; conflict fail-closed.
+- Same shared state; MD06 mutual exclusion + lock order; pre-HTTP revalidation;
+  durable pause/resume; RAW reference inserts only; conflict fail-closed.
 - Synthetic transport CI only until live approval.
 
 ### Phase MD08D — Owner UI progress (optional)
-- Per-instrument progress/quality labels; no auto poll of KIS; capability GET.
+- Per-instrument progress/quality/`UNVERIFIED_COVERAGE` labels; no auto poll of
+  KIS; capability GET.
 - Chart range expansion beyond 90d is a **separate** MD07+ decision.
 
 ### Phase MD08E — Approved limited live backfill
-- Owner selects instruments + depth; token-issue flag independent.
+- **Pilot only:** 005930 + AAPL, **1Y**, token-issue flag independent.
 - Observe MD06D priority on live MiniPC; counts-only journals.
-- Stop conditions for empty older windows / conflicts.
+- 3Y/5Y or more symbols: separate approval after pilot review.
+- Empty/short replies → `UNVERIFIED_COVERAGE`, never silent COMPLETE.
 
 ### Phase SIG03E+ (optional, after storage exists)
 - Long-replay compute policy (options in §6); never auto-enable alerts.
@@ -387,7 +504,7 @@ Recorded for AGENTS/ROADMAP synchronization (evidence only; not MD08 enablement)
 | Samsung (005930) | stored **62** / valid **60** / eval **3** |
 | Apple (AAPL) | stored **63** / valid **62** / eval **4** |
 | 1-day complete samples | **2 / 3** (research sample_status path; not strategy validation) |
-| Login session | **FAIL → relogin PASS** (idle/retention friction; §8) |
+| Login session | **FAIL → relogin PASS** (cause **UNCONFIRMED**; idle hypothesis only — §8) |
 | Per-request GET HTTP | **N/A** |
 
 Still: `reference_only`, no trade signals/alerts, quality02 PARTIAL bars,
@@ -397,13 +514,15 @@ MD06D markers preserved per prior ops notes. MD08 remains design-only.
 
 ## 11. Review summary (for Draft PR)
 
-**Safe to merge as documentation:** captures confirmed KIS/MD06/SIG03 contracts,
-explicit unconfirmed gaps, multi-day budget math, MD06D-first scheduling, and
-SIG03 120/90d preservation.
+**Safe to merge as documentation:** separates app ≤100 calendar days from
+official KR ≤100 rows/call; keeps US row/depth/continuation unconfirmed; labels
+4/11/19 as planning estimates; MD06-first dynamic reservation + mutual
+exclusion + pre-HTTP revalidation; durable progress; empty≠COMPLETE; SIG03
+`COUNT(*) OVER()` as MD08B prerequisite; 1Y pilot scope; AUTH cause unconfirmed.
 
 **Do not treat as authorization** for live backfill, cap changes, schema
 migration, or SIG03 limit increases.
 
-**Highest follow-up value before any live MD08 collect:** MD08B planner +
-SIG03 COUNT/SELECT snapshot consistency, then a default-off collector that
-refuses to run during MD06 windows.
+**Highest follow-up before any live MD08 collect:** MD08B planner + required
+SIG03 snapshot consistency tests, then a default-off collector that cannot
+start alongside MD06.

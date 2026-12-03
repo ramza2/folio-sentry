@@ -539,10 +539,10 @@ Figma Make 시안 승인 이후에만 `AGENTS.md`와 `docs/API_CONTRACT.md`를 �
 - [x] Real-instrument chart panel: stored vs truncated counts, observation-day selector, ALL_SCORED/corporate-action/no-dividend Korean copy; null→— / 2dp %; instrument-switch clear+abort; SIG01/SIG02/30/90d preserved; strict FE aggregate/hit-rate/DTO validation + backend fixture contract tests.
 - [x] SIG03D merge + MiniPC deploy/activate on ops `6564225`: `FOLIOSENTRY_SIG03_DEPLOY_ACTIVATE_PASS` (quality02 unchanged; MD05/MD07/SIG01/SIG02 preserved; scheduler pin coordinated).
 - [x] SIG03 browser acceptance: `FOLIOSENTRY_SIG03_BROWSER_ACCEPTANCE_PASS` — Samsung stored62/valid60/eval3; Apple stored63/valid62/eval4; 1-day complete samples 2/3; login session FAIL→relogin PASS; GET HTTP N/A. Research display only — no trade/alert authorization.
-- [ ] Future AUTH session retention/idle keep-alive improvement (8h absolute + 30m idle friction observed during SIG03 browser acceptance). Separate AUTH PR; do not weaken CSRF/lockout.
+- [ ] Future AUTH session retention investigation (FAIL→relogin **confirmed**; root cause **UNCONFIRMED** — idle-timeout hypothesis only). Separate AUTH PR; do not weaken CSRF/lockout.
 - [ ] Live trade signals or alerts remain separately approved (still forbidden by default).
 
 ## MD08A long reference history acquisition — design (2026-12-03)
-- [x] Design-only doc: confirmed KIS KR/US daily contracts (≤100 calendar-day window, no pagination in app, RAW PARTIAL storage, MD06 90d/40-cap/MD06D priority) vs officially UNCONFIRMED provider row/page/depth/quota items — `docs/MD08A_LONG_HISTORY_ACQUISITION.md`.
-- [x] Feasibility notes for 1/3/5y windowed calls, dedupe/incremental resume, per-instrument owner approval, SIG03 max-120 + rolling 90d eval retention, COUNT/SELECT snapshot consistency follow-up.
-- [ ] MD08B+ implementation PRs (default OFF), MiniPC enablement, live KIS backfill, SIG03 input-bound extension, chart range >90d — each requires separate explicit approval. No cap relaxation or trade/alert enablement by default.
+- [x] Design-only doc: app ≤100 calendar-day window vs official KR example ≤100 rows/call; US max rows/depth/continuation UNCONFIRMED; RAW PARTIAL storage; MD06 90d + caps 40/60 — `docs/MD08A_LONG_HISTORY_ACQUISITION.md`.
+- [x] Review follow-up: 4/11/19 GET figures labeled planning estimates; fixed 15× depth table; dynamic MD06 reservation + mutual exclusion/lock order + pre-HTTP revalidation; market-local window vs KST timer schedule; atomic progress after DB commit; empty/short → `UNVERIFIED_COVERAGE`; `COUNT(*) OVER()` required MD08B prerequisite; pilot 005930/AAPL 1Y only.
+- [ ] MD08B offline scaffolding + required SIG03 snapshot consistency (default OFF code); then gated collector; MiniPC 1Y pilot; 3Y/5Y and SIG03 input-bound extension — each separate explicit approval. No cap relaxation or trade/alert enablement by default.

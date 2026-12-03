@@ -55,6 +55,7 @@ Figma UI에서 화면만 숨기는 접근은 보안이 아니며 Backend API 접
 - 현재 기능은 인증의 첫 단계이므로 외부 인터넷에 직접 노출하거나 실 포트폴리오를 등록하지 않는다.
 
 ## 후속 개선 후보 — 세션 유지 (2026-12-03 기록)
-- SIG03 브라우저 인수에서 연구 패널 사용 중 **로그인 세션 FAIL → 재로그인 PASS**가 관측됨 (`FOLIOSENTRY_SIG03_BROWSER_ACCEPTANCE_PASS` 증거; ops `6564225`).
-- 현행 계약은 절대 만료 8시간 + 비활동 30분(`SESSION_SECONDS` / `IDLE_SECONDS`). 읽기 중심 연구 UI는 30분 idle에 끊길 수 있음.
-- 별도 AUTH PR에서 idle 연장 또는 인증 GET soft keep-alive를 검토. CSRF·Origin·Secure 쿠키·5회/15분 잠금·JWT localStorage 금지는 유지. MD08 장기 이력 작업 범위에 포함하지 않음.
+- SIG03 브라우저 인수에서 **로그인 세션 FAIL → 재로그인 PASS**가 관측됨 (`FOLIOSENTRY_SIG03_BROWSER_ACCEPTANCE_PASS` 증거; ops `6564225`). 이 관측은 **확인**.
+- **실패 원인(root cause)은 UNCONFIRMED.** 비활동 30분(`IDLE_SECONDS`) 가설은 가능하나, 절대 8시간 만료·쿠키/UI/네트워크 등과 구분되지 않았음. 가설을 확정 원인으로 적지 말 것.
+- 현행 계약은 절대 만료 8시간 + 비활동 30분(`SESSION_SECONDS` / `IDLE_SECONDS`).
+- 별도 AUTH PR에서 원인 계측(비밀·토큰 비출력) 후 idle 연장 또는 인증 GET soft keep-alive를 검토. CSRF·Origin·Secure 쿠키·5회/15분 잠금·JWT localStorage 금지는 유지. MD08 장기 이력 작업 범위에 포함하지 않음.
