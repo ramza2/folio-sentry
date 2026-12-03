@@ -27,7 +27,9 @@ from app.md08_execution_safety import (
 from app.md08_long_history_collector import (
     C2_FINITE_TRANSPORT_TIMEOUT_IMPLEMENTED,
     C3_PROCESS_HARD_TIMEOUT_IMPLEMENTED,
+    ENFORCED_TIMEOUT_KIND,
     LIVE_HTTPS_AUTHORIZED_BY_CONSTANTS_ALONE,
+    PHASE_TIMEOUTS_ENFORCED,
     PILOT_DB_IDENTITIES,
     BoundPilotInstrument,
     CancellableLoopbackHttpTransport,
@@ -467,6 +469,103 @@ def test_finite_in_flight_timeout_cancels_and_terminates_worker():
         wrapped("GET", KR_DAILY_PATH, {}, params={"a": "1"})
     assert wrapped.worker_terminated_after_timeout is True
     assert inner._cancel.is_set()
+    assert wrapped.enforced_timeout_kind == ENFORCED_TIMEOUT_KIND == "OVERALL_DEADLINE"
+    assert wrapped.phase_timeouts_enforced is PHASE_TIMEOUTS_ENFORCED is False
+    assert wrapped.cancel_unresponsive_requires_c3_process_isolation is True
+
+
+def test_cancel_unresponsive_never_returns_while_worker_alive():
+    """C2 must not raise WORKER_NOT_TERMINATED (would release flocks) while alive."""
+
+    class IgnoreCancelTransport:
+        md08c2_synthetic_transport = True
+        md08c2_cancellable = True
+
+        def __init__(self):
+            self.release = threading.Event()
+            self.cancel_calls = 0
+
+        def cancel_in_flight(self) -> None:
+            self.cancel_calls += 1
+            # Intentionally ignore — worker keeps running until release.
+
+        def __call__(self, method, path, headers, params=None, body=None):
+            while not self.release.wait(0.05):
+                pass
+            if path == TOKEN_PATH:
+                return {"access_token": "synthetic-token-123456", "expires_in": 86400}
+            return {"rt_cd": "0", "output2": []}
+
+    inner = IgnoreCancelTransport()
+    wrapped = FiniteInFlightTransport(
+        inner,
+        overall_deadline_mono=time.monotonic() + 0.1,
+        connect_timeout=1.0, response_timeout=1.0, body_timeout=1.0,
+        termination_grace_seconds=0.15,
+    )
+    box: dict[str, object] = {}
+
+    def run() -> None:
+        try:
+            wrapped("GET", KR_DAILY_PATH, {}, params={"a": "1"})
+        except BaseException as exc:  # noqa: BLE001
+            box["err"] = exc
+
+    thread = threading.Thread(target=run, name="md08c2-unresponsive-test")
+    thread.start()
+    time.sleep(0.45)  # past overall + grace
+    assert thread.is_alive(), "must keep waiting — not raise while worker lives"
+    assert wrapped.cancel_unresponsive_observed is True
+    assert inner.cancel_calls >= 1
+    inner.release.set()
+    thread.join(3.0)
+    assert not thread.is_alive()
+    assert wrapped.worker_terminated_after_timeout is True
+    err = box.get("err")
+    assert isinstance(err, CollectorError)
+    assert "MD08_C2_TRANSPORT_TIMEOUT" in str(err)
+    assert "WORKER_NOT_TERMINATED" not in str(err)
+
+
+def test_cancel_exception_still_waits_for_worker_exit():
+    """cancel_in_flight exceptions must not abort wait-for-exit / flock safety."""
+
+    class RaisingCancelTransport:
+        md08c2_synthetic_transport = True
+        md08c2_cancellable = True
+
+        def __init__(self):
+            self._started = threading.Event()
+
+        def cancel_in_flight(self) -> None:
+            raise RuntimeError("synthetic cancel boom")
+
+        def __call__(self, method, path, headers, params=None, body=None):
+            self._started.set()
+            time.sleep(0.35)  # outlive overall join; ignore cancel
+            return {"rt_cd": "0", "output2": []}
+
+    inner = RaisingCancelTransport()
+    wrapped = FiniteInFlightTransport(
+        inner,
+        overall_deadline_mono=time.monotonic() + 0.1,
+        connect_timeout=1.0, response_timeout=1.0, body_timeout=1.0,
+        termination_grace_seconds=0.2,
+    )
+    with pytest.raises(CollectorError, match="MD08_C2_TRANSPORT_TIMEOUT"):
+        wrapped("GET", KR_DAILY_PATH, {}, params={"a": "1"})
+    assert wrapped.worker_terminated_after_timeout is True
+    assert inner._started.is_set()
+
+
+def test_nested_progress_hold_lock_forbidden(tmp_path: Path):
+    collector, ctrl, store, shared, wall, mono, fake, bindings = _harness(tmp_path)
+    with ctrl.execution_lock():
+        ctrl.start_or_resume_wait()
+        with store.hold_lock():
+            with pytest.raises(ProgressStoreError, match="MD08_PROGRESS_LOCK_REENTRY"):
+                with store.hold_lock():
+                    pass
 
 
 def test_mock_http_delayed_headers_body_trickle_timeout():

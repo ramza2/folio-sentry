@@ -80,7 +80,15 @@ DEFAULT_RESPONSE_TIMEOUT_SECONDS = 10.0
 DEFAULT_BODY_TIMEOUT_SECONDS = 10.0
 DEFAULT_OVERALL_TIMEOUT_SECONDS = DEFAULT_TRANSPORT_TIMEOUT_SECONDS  # 15.0
 # After cancel, wait for worker exit before returning (flock safety).
+# Grace is only a cancel-retry cadence hint — C2 never returns while the worker
+# is still alive (that would release shared flocks). Stuck workers require C3
+# process hard timeout / isolation to kill the whole process.
 WORKER_TERMINATION_GRACE_SECONDS = 5.0
+# Overall deadline is the enforced in-flight timeout. Phase budgets
+# (connect/response/body) are declared caps for future live adapters — C2 does
+# not separately enforce mid-request phase cuts beyond the overall join.
+ENFORCED_TIMEOUT_KIND = "OVERALL_DEADLINE"
+PHASE_TIMEOUTS_ENFORCED = False
 
 # Fixed pilot DB identities — arbitrary instrument/exchange/span forbidden.
 PILOT_DB_IDENTITIES: Mapping[str, InstrumentIdentity] = {
@@ -355,10 +363,19 @@ class FiniteInFlightTransport:
     """In-flight finite timeout with cancel + worker termination before return.
 
     Unlike C1 ``_TimeoutTransport`` (pre-call only), this wrapper:
-    1. Caps overall monotonic deadline during the call,
+    1. Caps overall monotonic deadline during the call (**enforced** timeout),
     2. On overrun calls ``cancel_in_flight`` on a cancellable synthetic transport,
-    3. **Waits until the worker thread exits** before raising — so callers must
-       not release shared KIS/MD06 flocks while an outbound worker is still alive.
+    3. **Never returns while the worker thread is still alive** — so callers must
+       not release shared KIS/MD06 flocks mid-request.
+
+    Phase connect/response/body values are **declared budgets only**
+    (``PHASE_TIMEOUTS_ENFORCED=False``). They are not separate mid-request cuts;
+    the join uses the overall deadline. Live adapters / C3 may wire true phase
+    cuts later.
+
+    Cancel-unresponsive workers: C2 keeps waiting (cancel retries) until exit.
+    Raising while the worker lives is forbidden (would release flocks). Process
+    kill of a permanently stuck worker is **C3 process hard timeout / isolation**.
 
     Live ``KisHttpsTransport`` is rejected until C3 + ops authorization.
     """
@@ -366,6 +383,10 @@ class FiniteInFlightTransport:
     c2_finite_in_flight_timeout: Literal[True] = True
     c1_precall_only_insufficient: Literal[True] = True
     md08c2_synthetic_transport: Literal[True] = True
+    enforced_timeout_kind: Literal["OVERALL_DEADLINE"] = "OVERALL_DEADLINE"
+    phase_timeouts_enforced: Literal[False] = False
+    # Cancel-unresponsive workers require C3 process isolation — not a C2 raise.
+    cancel_unresponsive_requires_c3_process_isolation: Literal[True] = True
 
     def __init__(
         self,
@@ -398,11 +419,15 @@ class FiniteInFlightTransport:
         self._mono = mono_clock
         self._grace = float(termination_grace_seconds)
         self._worker_alive_after_timeout = False
+        self._cancel_unresponsive_observed = False
+        # Declared phase budgets — not independently enforced by this wrapper.
         self.phase_timeouts = {
             "connect": self._connect,
             "response": self._response,
             "body": self._body,
         }
+        assert self.enforced_timeout_kind == ENFORCED_TIMEOUT_KIND
+        assert self.phase_timeouts_enforced is PHASE_TIMEOUTS_ENFORCED
 
     @property
     def inner(self) -> Transport:
@@ -417,26 +442,46 @@ class FiniteInFlightTransport:
         """True when a timeout path confirmed the worker thread exited."""
         return not self._worker_alive_after_timeout
 
-    def cancel_in_flight(self) -> None:
-        cancel = getattr(self._inner, "cancel_in_flight", None)
-        if callable(cancel):
-            cancel()
+    @property
+    def cancel_unresponsive_observed(self) -> bool:
+        """True if cancel grace elapsed while the worker was still alive."""
+        return self._cancel_unresponsive_observed
 
-    def _wait_worker_exit(self, thread: threading.Thread) -> bool:
-        """Return True if worker exited; False if still alive after grace."""
-        deadline = self._mono() + self._grace
-        while thread.is_alive() and self._mono() < deadline:
+    def cancel_in_flight(self) -> None:
+        """Best-effort cancel. Exceptions must not abort wait-for-exit."""
+        cancel = getattr(self._inner, "cancel_in_flight", None)
+        if not callable(cancel):
+            return
+        try:
+            cancel()
+        except Exception:
+            # Cancel failures are swallowed so the wait-for-exit contract holds.
+            return
+
+    def _wait_worker_exit_until_done(self, thread: threading.Thread) -> None:
+        """Block until worker exits. Never return while the worker is alive.
+
+        Grace only paces cancel retries. After grace, keep waiting — C3 process
+        isolation is required to kill a permanently stuck process; C2 must not
+        raise ``WORKER_NOT_TERMINATED`` (that would unwind and release flocks).
+        """
+        grace_deadline = self._mono() + self._grace
+        while thread.is_alive():
             self.cancel_in_flight()
-            thread.join(timeout=min(0.1, max(deadline - self._mono(), 0.0)))
-        return not thread.is_alive()
+            if self._mono() >= grace_deadline:
+                self._cancel_unresponsive_observed = True
+                self._worker_alive_after_timeout = True
+            thread.join(timeout=0.1)
+        self._worker_alive_after_timeout = False
 
     def __call__(self, method, path, headers, params=None, body=None):
         require_synthetic_transport(self._inner)
         remaining = self.remaining_seconds
         if remaining <= 0:
             raise CollectorError("MD08_C2_TRANSPORT_TIMEOUT")
-        phase_cap = min(self._connect, self._response, self._body, remaining)
-        if phase_cap <= 0:
+        # Phase budgets are advisory metadata only (PHASE_TIMEOUTS_ENFORCED=False).
+        # Enforced cut is the overall deadline via join(timeout=remaining).
+        if min(self._connect, self._response, self._body) <= 0:
             raise CollectorError("MD08_C2_TRANSPORT_TIMEOUT")
 
         box: dict[str, object] = {}
@@ -454,12 +499,8 @@ class FiniteInFlightTransport:
         thread.join(timeout=remaining)
         if thread.is_alive():
             self.cancel_in_flight()
-            exited = self._wait_worker_exit(thread)
-            if not exited:
-                self._worker_alive_after_timeout = True
-                # Must not return while worker lives — flock release would race.
-                raise CollectorError("MD08_C2_TRANSPORT_WORKER_NOT_TERMINATED")
-            self._worker_alive_after_timeout = False
+            # Must not raise while alive — flock release would race outbound I/O.
+            self._wait_worker_exit_until_done(thread)
             raise CollectorError("MD08_C2_TRANSPORT_TIMEOUT")
         if self._mono() > self._deadline:
             raise CollectorError("MD08_C2_TRANSPORT_TIMEOUT")
@@ -714,7 +755,7 @@ class Md08LongHistoryCollector:
             raise CollectorError("MD08_C2_APPROVAL_MISMATCH")
         return window
 
-    def _revalidate_pre_persist(
+    def _assert_pre_persist_state_locked(
         self,
         *,
         key: str,
@@ -723,39 +764,44 @@ class Md08LongHistoryCollector:
         attempt_id: str,
         job_id: str,
     ) -> None:
-        """Under progress hold_lock: RUNNING, approval, attempt/window, REQUEST_ATTEMPTED."""
+        """Require progress ``hold_lock`` already held (no nested hold_lock).
+
+        Re-checks RUNNING / approval / attempt / window / REQUEST_ATTEMPTED /
+        cancel under the caller's held lock. Nested ``hold_lock()`` is forbidden
+        (``MD08_PROGRESS_LOCK_REENTRY``); nested ``_with_lock`` is OK.
+        """
         self._ctrl.require_lock_owner()
-        with self._store.hold_lock():
-            state = self._store.load_state()
-            job = state.job
-            if job.job_id != job_id:
-                raise CollectorError("MD08_C2_JOB_IDENTITY_MISMATCH")
-            if job.state != "RUNNING":
-                raise CollectorError("MD08_C2_JOB_NOT_RUNNING")
-            if job.approval_id != self._approval.approval_id:
-                raise CollectorError("MD08_C2_APPROVAL_MISMATCH")
-            if job.approval_scope != self._approval.scope:
-                raise CollectorError("MD08_C2_APPROVAL_SCOPE_MISMATCH")
-            if key not in state.instruments:
-                raise CollectorError("MD08_C2_INSTRUMENT_KEY_MISMATCH")
-            progress = state.instruments[key]
-            if progress.state != "RUNNING":
-                raise CollectorError("MD08_C2_INSTRUMENT_NOT_RUNNING")
-            if progress.current_attempt_id != attempt_id:
-                raise CollectorError("MD08_C2_ATTEMPT_IDENTITY_MISMATCH")
-            if progress.http_intent_phase != "REQUEST_ATTEMPTED":
-                raise CollectorError("MD08_C2_HTTP_PHASE_REQUIRED")
-            if progress.http_intent_attempt_id != attempt_id:
-                raise CollectorError("MD08_C2_ATTEMPT_IDENTITY_MISMATCH")
-            if progress.next_window_index >= len(progress.windows):
-                raise CollectorError("MD08_C2_NO_CURRENT_WINDOW")
-            start_s, end_s = progress.windows[progress.next_window_index]
-            if start_s != window.start.isoformat() or end_s != window.end.isoformat():
-                raise CollectorError("MD08_C2_WINDOW_MISMATCH")
-            # Cancel race: terminal peers / job mutation under lock.
-            if job.pause_reason == "MD08_CANCELLED_BY_OWNER":
-                raise CollectorError("MD08_C2_CANCELLED")
-        # Identity/active again immediately before persist (resolver may hit DB).
+        # Fail closed if caller forgot to hold — nested hold_lock would REENTRY.
+        if getattr(self._store, "_held_lock_fd", None) is None:
+            raise CollectorError("MD08_C2_PROGRESS_HOLD_LOCK_REQUIRED")
+        state = self._store.load_state()
+        job = state.job
+        if job.job_id != job_id:
+            raise CollectorError("MD08_C2_JOB_IDENTITY_MISMATCH")
+        if job.state != "RUNNING":
+            raise CollectorError("MD08_C2_JOB_NOT_RUNNING")
+        if job.approval_id != self._approval.approval_id:
+            raise CollectorError("MD08_C2_APPROVAL_MISMATCH")
+        if job.approval_scope != self._approval.scope:
+            raise CollectorError("MD08_C2_APPROVAL_SCOPE_MISMATCH")
+        if key not in state.instruments:
+            raise CollectorError("MD08_C2_INSTRUMENT_KEY_MISMATCH")
+        progress = state.instruments[key]
+        if progress.state != "RUNNING":
+            raise CollectorError("MD08_C2_INSTRUMENT_NOT_RUNNING")
+        if progress.current_attempt_id != attempt_id:
+            raise CollectorError("MD08_C2_ATTEMPT_IDENTITY_MISMATCH")
+        if progress.http_intent_phase != "REQUEST_ATTEMPTED":
+            raise CollectorError("MD08_C2_HTTP_PHASE_REQUIRED")
+        if progress.http_intent_attempt_id != attempt_id:
+            raise CollectorError("MD08_C2_ATTEMPT_IDENTITY_MISMATCH")
+        if progress.next_window_index >= len(progress.windows):
+            raise CollectorError("MD08_C2_NO_CURRENT_WINDOW")
+        start_s, end_s = progress.windows[progress.next_window_index]
+        if start_s != window.start.isoformat() or end_s != window.end.isoformat():
+            raise CollectorError("MD08_C2_WINDOW_MISMATCH")
+        if job.pause_reason == "MD08_CANCELLED_BY_OWNER":
+            raise CollectorError("MD08_C2_CANCELLED")
         again = self._resolve_bound(key)
         if again.instrument_id != bound.instrument_id or again.identity != bound.identity:
             raise CollectorError("MD08_C2_INSTRUMENT_IDENTITY_MISMATCH")
@@ -843,23 +889,8 @@ class Md08LongHistoryCollector:
         if coverage_verified is not False:
             raise CollectorError("MD08_C2_COVERAGE_CLAIM_FORBIDDEN")
 
-        self._revalidate_pre_persist(
-            key=key, bound=bound, window=window,
-            attempt_id=attempt_id, job_id=job_id,
-        )
-
-        if coverage_code == "UNVERIFIED_COVERAGE_EMPTY" and self._stop_on_empty:
-            stopped = self._store.mark_unverified_coverage_stop(
-                key, reason="UNVERIFIED_COVERAGE_EMPTY",
-            )
-            return WindowCollectionResult(
-                key=key, window=window, coverage_code=coverage_code,
-                coverage_verified=False, history_end_proven=False,
-                inserted=0, unchanged=0, counts_are_exact_first_insert=False,
-                processing_complete=False, unverified_coverage=True,
-                outcome="COVERAGE_STOP", progress=stopped,
-            )
-
+        # One continuous progress hold_lock: pre-persist revalidation → DB
+        # commit / conflict → progress advance. Mid-path unlock forbidden.
         return self._persist_and_advance(
             key=key,
             bound=bound,
@@ -893,22 +924,100 @@ class Md08LongHistoryCollector:
             "COVERAGE_STOP",
         ]
 
-        if coverage_code == "UNVERIFIED_COVERAGE_EMPTY":
-            outcome_lit = "EMPTY_ADVANCED_UNVERIFIED"
+        self._ctrl.require_lock_owner()
+        with self._store.hold_lock():
+            self._assert_pre_persist_state_locked(
+                key=key, bound=bound, window=window,
+                attempt_id=attempt_id, job_id=job_id,
+            )
+
+            if coverage_code == "UNVERIFIED_COVERAGE_EMPTY" and self._stop_on_empty:
+                stopped = self._store.mark_unverified_coverage_stop(
+                    key, reason="UNVERIFIED_COVERAGE_EMPTY",
+                )
+                return WindowCollectionResult(
+                    key=key, window=window, coverage_code=coverage_code,
+                    coverage_verified=False, history_end_proven=False,
+                    inserted=0, unchanged=0, counts_are_exact_first_insert=False,
+                    processing_complete=False, unverified_coverage=True,
+                    outcome="COVERAGE_STOP", progress=stopped,
+                )
+
+            if coverage_code == "UNVERIFIED_COVERAGE_EMPTY":
+                outcome_lit = "EMPTY_ADVANCED_UNVERIFIED"
+                try:
+                    if self._hooks.before_commit is not None:
+                        self._hooks.before_commit()
+                    # Explicit empty-window contract — never silent no-op default.
+                    self._empty_commit()
+                    if self._hooks.after_commit_before_progress is not None:
+                        self._hooks.after_commit_before_progress()
+                except CollectorError:
+                    raise
+                except Exception as exc:
+                    raise CollectorError("MD08_C2_DB_COMMIT_FAILED") from exc
+
+                # Still under the same hold_lock — cancel race cannot interleave.
+                self._assert_pre_persist_state_locked(
+                    key=key, bound=bound, window=window,
+                    attempt_id=attempt_id, job_id=job_id,
+                )
+                proof = DbCommitProof(
+                    job_id=job_id,
+                    instrument_key=key,
+                    window_start=window.start,
+                    window_end=window.end,
+                    attempt_id=attempt_id,
+                )
+                assert proof.is_verified_database_commit is False
+                try:
+                    advanced = self._store.advance_after_db_commit(
+                        key, proof, inserted=0, unchanged=0, unverified_coverage=True,
+                    )
+                except ProgressStoreError as exc:
+                    raise CollectorError("MD08_C2_PROGRESS_SAVE_FAILED") from exc
+                if self._hooks.after_progress is not None:
+                    self._hooks.after_progress()
+                if advanced.history_end_proven or advanced.coverage_verified:
+                    raise CollectorError("MD08_C2_COVERAGE_CLAIM_FORBIDDEN")
+                return WindowCollectionResult(
+                    key=key, window=window, coverage_code=coverage_code,
+                    coverage_verified=False, history_end_proven=False,
+                    inserted=0, unchanged=0, counts_are_exact_first_insert=False,
+                    processing_complete=advanced.processing_complete,
+                    unverified_coverage=True, outcome=outcome_lit, progress=advanced,
+                )
+
             try:
                 if self._hooks.before_commit is not None:
                     self._hooks.before_commit()
-                # Explicit empty-window contract — never silent no-op default.
-                self._empty_commit()
+                write = self._persist_batch(bound, batch, now=fetched_at)
                 if self._hooks.after_commit_before_progress is not None:
                     self._hooks.after_commit_before_progress()
+            except PriceBarStorageError as exc:
+                if str(exc) != "PRICE_BAR_CONFLICT_NEEDS_REVIEW":
+                    raise CollectorError("MD08_C2_DB_WRITE_REJECTED") from exc
+                ref = ConflictFailureRef(
+                    job_id=job_id,
+                    instrument_key=key,
+                    window_start=window.start,
+                    window_end=window.end,
+                    attempt_id=attempt_id,
+                )
+                failed = self._store.mark_conflict_failure(key, ref)
+                return WindowCollectionResult(
+                    key=key, window=window, coverage_code=coverage_code,
+                    coverage_verified=False, history_end_proven=False,
+                    inserted=0, unchanged=0, counts_are_exact_first_insert=False,
+                    processing_complete=False, unverified_coverage=True,
+                    outcome="CONFLICT_ROLLED_BACK", progress=failed,
+                )
             except CollectorError:
                 raise
             except Exception as exc:
                 raise CollectorError("MD08_C2_DB_COMMIT_FAILED") from exc
 
-            # Re-check under hold_lock at commit→progress boundary (cancel race).
-            self._revalidate_pre_persist(
+            self._assert_pre_persist_state_locked(
                 key=key, bound=bound, window=window,
                 attempt_id=attempt_id, job_id=job_id,
             )
@@ -919,97 +1028,38 @@ class Md08LongHistoryCollector:
                 window_end=window.end,
                 attempt_id=attempt_id,
             )
-            assert proof.is_verified_database_commit is False
             try:
                 advanced = self._store.advance_after_db_commit(
-                    key, proof, inserted=0, unchanged=0, unverified_coverage=True,
+                    key, proof,
+                    inserted=write.inserted,
+                    unchanged=write.unchanged,
+                    unverified_coverage=unverified,
                 )
             except ProgressStoreError as exc:
                 raise CollectorError("MD08_C2_PROGRESS_SAVE_FAILED") from exc
             if self._hooks.after_progress is not None:
                 self._hooks.after_progress()
-            if advanced.history_end_proven or advanced.coverage_verified:
+
+            if coverage_code == "UNVERIFIED_COVERAGE_SHORT":
+                outcome_lit = "SHORT_ADVANCED_UNVERIFIED"
+            elif coverage_code == "UNVERIFIED_COVERAGE_KR_ROW_CAP_AMBIGUOUS":
+                outcome_lit = "AMBIGUOUS_ADVANCED_UNVERIFIED"
+            else:
+                outcome_lit = "STORED_AND_ADVANCED"
+
+            if advanced.processing_complete and (
+                advanced.coverage_verified or advanced.history_end_proven
+            ):
                 raise CollectorError("MD08_C2_COVERAGE_CLAIM_FORBIDDEN")
+
             return WindowCollectionResult(
                 key=key, window=window, coverage_code=coverage_code,
                 coverage_verified=False, history_end_proven=False,
-                inserted=0, unchanged=0, counts_are_exact_first_insert=False,
+                inserted=write.inserted, unchanged=write.unchanged,
+                counts_are_exact_first_insert=False,
                 processing_complete=advanced.processing_complete,
                 unverified_coverage=True, outcome=outcome_lit, progress=advanced,
             )
-
-        try:
-            if self._hooks.before_commit is not None:
-                self._hooks.before_commit()
-            write = self._persist_batch(bound, batch, now=fetched_at)
-            if self._hooks.after_commit_before_progress is not None:
-                self._hooks.after_commit_before_progress()
-        except PriceBarStorageError as exc:
-            if str(exc) != "PRICE_BAR_CONFLICT_NEEDS_REVIEW":
-                raise CollectorError("MD08_C2_DB_WRITE_REJECTED") from exc
-            ref = ConflictFailureRef(
-                job_id=job_id,
-                instrument_key=key,
-                window_start=window.start,
-                window_end=window.end,
-                attempt_id=attempt_id,
-            )
-            failed = self._store.mark_conflict_failure(key, ref)
-            return WindowCollectionResult(
-                key=key, window=window, coverage_code=coverage_code,
-                coverage_verified=False, history_end_proven=False,
-                inserted=0, unchanged=0, counts_are_exact_first_insert=False,
-                processing_complete=False, unverified_coverage=True,
-                outcome="CONFLICT_ROLLED_BACK", progress=failed,
-            )
-        except CollectorError:
-            raise
-        except Exception as exc:
-            raise CollectorError("MD08_C2_DB_COMMIT_FAILED") from exc
-
-        self._revalidate_pre_persist(
-            key=key, bound=bound, window=window,
-            attempt_id=attempt_id, job_id=job_id,
-        )
-        proof = DbCommitProof(
-            job_id=job_id,
-            instrument_key=key,
-            window_start=window.start,
-            window_end=window.end,
-            attempt_id=attempt_id,
-        )
-        try:
-            advanced = self._store.advance_after_db_commit(
-                key, proof,
-                inserted=write.inserted,
-                unchanged=write.unchanged,
-                unverified_coverage=unverified,
-            )
-        except ProgressStoreError as exc:
-            raise CollectorError("MD08_C2_PROGRESS_SAVE_FAILED") from exc
-        if self._hooks.after_progress is not None:
-            self._hooks.after_progress()
-
-        if coverage_code == "UNVERIFIED_COVERAGE_SHORT":
-            outcome_lit = "SHORT_ADVANCED_UNVERIFIED"
-        elif coverage_code == "UNVERIFIED_COVERAGE_KR_ROW_CAP_AMBIGUOUS":
-            outcome_lit = "AMBIGUOUS_ADVANCED_UNVERIFIED"
-        else:
-            outcome_lit = "STORED_AND_ADVANCED"
-
-        if advanced.processing_complete and (
-            advanced.coverage_verified or advanced.history_end_proven
-        ):
-            raise CollectorError("MD08_C2_COVERAGE_CLAIM_FORBIDDEN")
-
-        return WindowCollectionResult(
-            key=key, window=window, coverage_code=coverage_code,
-            coverage_verified=False, history_end_proven=False,
-            inserted=write.inserted, unchanged=write.unchanged,
-            counts_are_exact_first_insert=False,
-            processing_complete=advanced.processing_complete,
-            unverified_coverage=True, outcome=outcome_lit, progress=advanced,
-        )
 
 
 __all__ = (
@@ -1019,9 +1069,11 @@ __all__ = (
     "DEFAULT_CONNECT_TIMEOUT_SECONDS",
     "DEFAULT_OVERALL_TIMEOUT_SECONDS",
     "DEFAULT_RESPONSE_TIMEOUT_SECONDS",
+    "ENFORCED_TIMEOUT_KIND",
     "ENV_ALLOW_NEW_TOKEN",
     "ENV_ENABLED",
     "LIVE_HTTPS_AUTHORIZED_BY_CONSTANTS_ALONE",
+    "PHASE_TIMEOUTS_ENFORCED",
     "WORKER_TERMINATION_GRACE_SECONDS",
     "BoundPilotInstrument",
     "CancellableLoopbackHttpTransport",
