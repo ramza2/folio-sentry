@@ -31,7 +31,7 @@ from app.md08_execution_safety import bind_raw_daily_request
 from app.md08_long_history_planner import CalendarWindow
 from app.md08_progress_store import instrument_key
 
-POLICY_VERSION = "MD08C3_HTTPS_ADAPTER_V2"
+POLICY_VERSION = "MD08C3_HTTPS_ADAPTER_V3"
 KIS_HOSTNAME = "openapi.koreainvestment.com"
 KIS_PORT = 9443
 # Long-history allowlist: token + KR/US daily only (no current-price paths).
@@ -50,6 +50,10 @@ DEFAULT_OVERALL_TIMEOUT_SECONDS = 15.0
 PHASE_BUDGETS_APPLIED: Literal[True] = True
 PHASE_KERNEL_HARD_CUT_VERIFIED: Literal[False] = False
 PHASE_TIMEOUTS_ENFORCED: Literal[True] = True  # budgets + overall deadline checks
+# This PR is offline runtime only. Real MD08→KIS HTTPS cannot be unlocked by
+# env / permit / outbound_enabled alone. Flip only in a separate activation PR
+# after MiniPC preflight. Does not affect MD05/MD06 KisHttpsTransport callers.
+MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED: Literal[False] = False
 
 
 class HttpsAdapterError(RuntimeError):
@@ -180,6 +184,11 @@ class Md08KisHttpsAdapter:
         params: Mapping[str, str] | None = None,
         body: Mapping[str, str] | None = None,
     ) -> Mapping[str, object]:
+        # Injected connection_factory paths are synthetic/loopback tests only.
+        # The real HTTPSConnection factory (None) is hard-blocked until a
+        # separate activation PR flips MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED.
+        if self._factory is None and MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED is not True:
+            raise HttpsAdapterError("MD08_C3_LIVE_HTTPS_ACTIVATION_REQUIRED")
         if not self._outbound_enabled:
             raise HttpsAdapterError("MD08_C3_LIVE_HTTPS_DISABLED")
         if (method, path) not in MD08_ALLOWED_CALLS:
@@ -337,6 +346,7 @@ __all__ = (
     "KIS_HOSTNAME",
     "KIS_PORT",
     "MD08_ALLOWED_CALLS",
+    "MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED",
     "PHASE_BUDGETS_APPLIED",
     "PHASE_KERNEL_HARD_CUT_VERIFIED",
     "PHASE_TIMEOUTS_ENFORCED",

@@ -212,12 +212,19 @@ def _env_yes(name: str) -> bool:
 
 
 def ops_live_https_authorized() -> bool:
-    """Live HTTPS / MiniPC activation from **runtime** conditions.
+    """Live MD08 HTTPS authorization (still blocked until activation PR).
 
-    Requires C2+C3 timeout implementations, MD08 enabled, explicit ops-live
-    approval env, and a non-empty owner approval id. Constants / boolean
-    literals alone never PASS. This PR ships default-off — no ops activation.
+    MD08C3 offline runtime: ``MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED`` is False,
+    so env / permit / outbound_enabled alone cannot authorize real MD08→KIS
+    HTTPS. A separate activation PR (after MiniPC preflight) must flip that
+    constant; then C2+C3 timeouts, MD08 enabled, ops-live env, and owner
+    approval id are still required. Does not gate MD05/MD06 transports.
     """
+    # Local import avoids import cycles at module load.
+    from app.md08_https_adapter import MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED
+
+    if MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED is not True:
+        return False
     if LIVE_HTTPS_AUTHORIZED_BY_CONSTANTS_ALONE:
         return False
     if not C2_FINITE_TRANSPORT_TIMEOUT_IMPLEMENTED:
@@ -314,8 +321,12 @@ def require_synthetic_transport(transport: object) -> None:
 
 
 def require_transport_for_mode(transport: object, *, live: bool) -> None:
-    """Ops live path requires authorized real C3 adapter; tests use synthetic."""
+    """Ops live path requires activation + authorized real C3 adapter; tests use synthetic."""
     if live:
+        from app.md08_https_adapter import MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED
+
+        if MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED is not True:
+            raise CollectorError("MD08_C3_LIVE_HTTPS_ACTIVATION_REQUIRED")
         if not ops_live_https_authorized():
             raise CollectorError("MD08_C3_LIVE_HTTPS_NOT_AUTHORIZED")
         if isinstance(transport, FiniteInFlightTransport):

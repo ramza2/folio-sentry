@@ -192,6 +192,8 @@ def test_c3_hard_timeout_flag_and_live_default_off(monkeypatch):
 
 
 def test_ops_live_requires_all_runtime_envs(monkeypatch):
+    from app.md08_https_adapter import MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED
+
     monkeypatch.setenv(ENV_ENABLED, "yes")
     monkeypatch.delenv(ENV_OPS_LIVE_HTTPS, raising=False)
     monkeypatch.delenv(ENV_OWNER_APPROVAL_ID, raising=False)
@@ -199,7 +201,9 @@ def test_ops_live_requires_all_runtime_envs(monkeypatch):
     monkeypatch.setenv(ENV_OPS_LIVE_HTTPS, "yes")
     assert ops_live_https_authorized() is False  # missing approval id
     monkeypatch.setenv(ENV_OWNER_APPROVAL_ID, APPROVAL.approval_id)
-    assert ops_live_https_authorized() is True
+    # Offline runtime: activation constant False ⇒ env alone never authorizes.
+    assert MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED is False
+    assert ops_live_https_authorized() is False
     assert LIVE_HTTPS_AUTHORIZED_BY_CONSTANTS_ALONE is False
 
 
@@ -520,7 +524,12 @@ class _FakeReply:
 
 
 def test_https_adapter_blocked_without_outbound():
-    adapter = Md08KisHttpsAdapter(outbound_enabled=False)
+    # Real factory path: activation hard-block precedes outbound_enabled check.
+    real = Md08KisHttpsAdapter(outbound_enabled=False)
+    with pytest.raises(HttpsAdapterError, match="MD08_C3_LIVE_HTTPS_ACTIVATION_REQUIRED"):
+        real("GET", KR_DAILY_PATH, {}, params={"FID_COND_MRKT_DIV_CODE": "J"})
+    # Injected factory (loopback/synthetic harness): outbound_enabled still gates.
+    adapter = Md08KisHttpsAdapter(outbound_enabled=False, connection_factory=_FakeConn)
     with pytest.raises(HttpsAdapterError, match="MD08_C3_LIVE_HTTPS_DISABLED"):
         adapter("GET", KR_DAILY_PATH, {}, params={"FID_COND_MRKT_DIV_CODE": "J"})
     assert adapter.call_count == 0
@@ -658,7 +667,7 @@ def test_bare_kis_https_still_blocked_without_adapter_marker(monkeypatch):
     monkeypatch.setenv(ENV_ENABLED, "yes")
     monkeypatch.setenv(ENV_OPS_LIVE_HTTPS, "yes")
     monkeypatch.setenv(ENV_OWNER_APPROVAL_ID, APPROVAL.approval_id)
-    assert ops_live_https_authorized() is True
+    assert ops_live_https_authorized() is False  # activation constant blocks
     with pytest.raises(CollectorError, match="MD08_C2_LIVE_HTTPS_BLOCKED_UNTIL_C3"):
         require_synthetic_transport(KisHttpsTransport(timeout=5.0))
 
@@ -676,15 +685,24 @@ def test_marker_only_impostor_adapter_rejected(monkeypatch):
         def __call__(self, *a, **k):
             return {}
 
-    with pytest.raises(CollectorError, match="MD08_C3_LIVE_ADAPTER_IMPOSTOR"):
+    # Live mode hard-blocked by activation constant before impostor checks.
+    with pytest.raises(CollectorError, match="MD08_C3_LIVE_HTTPS_ACTIVATION_REQUIRED"):
         require_transport_for_mode(Impostor(), live=True)
 
 
-def test_live_adapter_requires_ops_auth(monkeypatch):
-    monkeypatch.delenv(ENV_OPS_LIVE_HTTPS, raising=False)
+def test_live_adapter_requires_activation_even_with_env(monkeypatch):
+    monkeypatch.setenv(ENV_ENABLED, "yes")
+    monkeypatch.setenv(ENV_OPS_LIVE_HTTPS, "yes")
+    monkeypatch.setenv(ENV_OWNER_APPROVAL_ID, APPROVAL.approval_id)
     adapter = Md08KisHttpsAdapter(outbound_enabled=True)
-    with pytest.raises(CollectorError, match="MD08_C3_LIVE_HTTPS_NOT_AUTHORIZED"):
+    with pytest.raises(CollectorError, match="MD08_C3_LIVE_HTTPS_ACTIVATION_REQUIRED"):
         require_transport_for_mode(adapter, live=True)
+    # Real factory path cannot be unlocked by outbound_enabled alone.
+    real = Md08KisHttpsAdapter(outbound_enabled=True, connection_factory=None)
+    with pytest.raises(HttpsAdapterError, match="MD08_C3_LIVE_HTTPS_ACTIVATION_REQUIRED"):
+        real("POST", TOKEN_PATH, {}, body={
+            "grant_type": "client_credentials", "appkey": "x", "appsecret": "y",
+        })
 
 
 def test_pilot_raw_binding():
@@ -1040,18 +1058,16 @@ def test_host_wrapper_isolates_collect_and_start():
 def test_live_adapter_direct_call_blocked_without_ops(monkeypatch):
     monkeypatch.delenv(ENV_OPS_LIVE_HTTPS, raising=False)
     adapter = Md08KisHttpsAdapter(outbound_enabled=True)
-    with pytest.raises(CollectorError, match="MD08_C3_LIVE_HTTPS_NOT_AUTHORIZED"):
+    with pytest.raises(CollectorError, match="MD08_C3_LIVE_HTTPS_ACTIVATION_REQUIRED"):
         require_transport_for_mode(adapter, live=True)
-    adapter2 = Md08KisHttpsAdapter(outbound_enabled=False)
+    # Injected factory + outbound_enabled=False still disabled (loopback harness).
+    adapter2 = Md08KisHttpsAdapter(
+        outbound_enabled=False, connection_factory=_FakeConn,
+    )
     with pytest.raises(HttpsAdapterError, match="MD08_C3_LIVE_HTTPS_DISABLED"):
         adapter2("POST", TOKEN_PATH, {}, body={
             "grant_type": "client_credentials", "appkey": "x", "appsecret": "y",
         })
-    # Direct collector live path also blocked without ops auth + real adapter gate.
-    with pytest.raises(CollectorError, match="MD08_C3_LIVE_HTTPS_NOT_AUTHORIZED"):
-        require_transport_for_mode(
-            Md08KisHttpsAdapter(outbound_enabled=True), live=True,
-        )
 
 
 def test_md06_host_observation_file_roundtrip(tmp_path: Path):

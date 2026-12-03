@@ -204,6 +204,8 @@ class Md08cCollectorContract:
     c3_collector_cli_default_off: Literal[True] = True
     c3_ops_live_requires_separate_owner_approval: Literal[True] = True
     c3_alone_constants_do_not_authorize_live: Literal[True] = True
+    # MD08C3 offline runtime: real MD08 HTTPS blocked until separate activation PR.
+    c3_live_https_runtime_activated: Literal[False] = False
     pilot_db_identity_fixed_365d_only: Literal[True] = True
     progress_advance_only_after_db_commit_proof: Literal[True] = True
     conflict_uses_conflict_failure_ref_after_rollback: Literal[True] = True

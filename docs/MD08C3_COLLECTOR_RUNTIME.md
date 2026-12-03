@@ -1,9 +1,10 @@
 # MD08C3 — Collector CLI, HTTPS adapter & process safety (default OFF)
 
-Status: **collector CLI + real HTTPS adapter + process hard timeout** (final
-execution-boundary remediation V3). Default OFF. No MiniPC ops install/timer
-registration, no live KIS/token by merge, no DB migration, no deploy, no main
-merge, no trade signals/alerts.
+Status: **offline collector runtime** (final closeout). Default OFF.
+`MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED=False` — real MD08→KIS HTTPS cannot be
+unlocked by env/permit/`outbound_enabled` alone. Synthetic/loopback tests OK.
+No MiniPC ops install/timer registration, no live KIS/token by merge, no DB
+migration, no deploy, no main merge, no trade signals/alerts.
 
 Base: `main@e87d8b7d2c0713ff6bf0c03e3a2eace0fb9ee08e` (MD08C2 PR **#57** merge).
 
@@ -17,14 +18,13 @@ Related: `docs/MD08A_LONG_HISTORY_ACQUISITION.md`,
 
 | Verified in MD08C3 (Cloud / synthetic / real local process) | Unverified — **MiniPC read-only preflight required** |
 |------------------------------------------------------------|------------------------------------------------------|
-| Supervisor auth via **inherited sealed pipe FD** (env token length alone rejected); bare permit / arbitrary env / direct live adapter bypass negative tests | Live MiniPC KIS / new token |
-| Process isolation: real subprocess TERM→KILL; descendant reap; stdout cap; parent SIGTERM; parent SIGKILL→PDEATHSIG child death; PDEATHSIG setup fail-closed; worker flock reclaim; durable intent + explicit recover | **Full cgroup containment** (`C3_CGROUP_CONTAINMENT_VERIFIED_IN_CLOUD=False`) |
-| Hard timeout ≤90s (< MD06 120s headroom); host wrapper outer `timeout(1)` + inner isolation | Host systemd unit install/activate |
-| MD06 observation file delivery contract in existing private shared-state dir (`md06-host-observation.json`); freshness/perms/both markets; default ops provider reads it; timer≠service | Live systemd timer/service observation on MiniPC; host↔container mount path confirmation |
-| HTTPS: absolute phase *budgets* + overall deadline via socket timeout + monotonic checks; Content-Type; real loopback delayed/trickle; path/TR/pilot RAW binding. **`PHASE_KERNEL_HARD_CUT_VERIFIED=False`** — do not claim kernel mid-read hard-cut PASS | Real outbound KIS TLS RTT |
-| `plan` preview vs `plan-create`; `--isolated` approval-env conflict guard | Production wrapper enablement |
-| **Real subprocess** CLI→`--isolated`→FD seal→worker→C1/C2→sqlite progress (synthetic transport only; KIS outbound 0) | Ops activation / first live window |
-| C1/C2/B1/B2/MD05/MD06D/SIG contracts preserved; isolated PG resolve; workflow step | — |
+| Supervisor **sealed pipe FD** required (env token alone rejected); `fd_adopted` is **not** full OS authentication | Live MiniPC KIS / new token; activation PR |
+| Process isolation tests (TERM→KILL, descendant, stdout, parent signals, PDEATHSIG setup fail-closed, flock reclaim) | **cgroup containment** + production parent-death containment (activation required) |
+| Hard timeout ≤90s; host wrapper timeout group alignment | Host systemd unit install/activate |
+| MD06 observation **file contract** (schema/freshness/perms/both markets) + default provider wiring | Live systemd observation generation; mount/credential path confirmation |
+| HTTPS offline: phase budgets + overall; Content-Type; loopback delayed/trickle; RAW/pilot binding; **real factory hard-blocked** (`MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED=False`) | Real outbound KIS; kernel mid-read hard-cut (`PHASE_KERNEL_HARD_CUT_VERIFIED=False`) |
+| `plan` preview vs `plan-create`; subprocess synthetic collect (KIS outbound 0) | Runtime activation gate / first live window |
+| MD05/MD06 KIS callers untouched; C1/C2/B/SIG regressions preserved | — |
 
 **Cloud verification ≠ MiniPC ops wiring.** Merge does not authorize live collection.
 
@@ -113,15 +113,18 @@ python -m app.md08_collector_cli plan|plan-create|status|start|pause|resume|reco
 
 ---
 
-## MiniPC read-only preflight checklist (not done by this PR)
+## Activation follow-up (separate PR after MiniPC preflight)
+
+Required before flipping `MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED`:
 
 1. cgroup / process containment for docker-exec + nested worker sessions
-2. systemd timer/service ActiveState + next-fire observation → write
-   `md06-host-observation.json` into the mounted kis-shared dir
-3. Mount/path confirmation for observation file + KIS secret RO binds
-4. Permission 0700/0600 ownership for state/progress/secrets
+2. Prove supervisor↔worker execution relationship beyond `fd_adopted` assertion
+3. systemd timer/service/next-fire → write `md06-host-observation.json`
+4. Mount/path confirmation for observation file + KIS secret RO binds
+5. Runtime activation gate review (env + constant + owner approval)
 
-## Out of scope / forbidden
+## Out of scope / forbidden in this PR
 
 Live KIS/token, MiniPC ops/DB changes, migration, service/timer activate,
-new dependencies, main merge, deploy, trade signals/alerts.
+new dependencies, main merge, deploy, trade signals/alerts,
+`MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED=True`.
