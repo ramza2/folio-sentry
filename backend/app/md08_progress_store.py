@@ -16,6 +16,7 @@ intent forbids normal resume() bypass.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 import fcntl
@@ -45,7 +46,9 @@ from app.md08_long_history_planner import (
     validate_pilot_approval,
 )
 
-STORE_POLICY_VERSION = "MD08B1_PROGRESS_V2"
+# C1 additive http_intent_* fields; prior V2 blobs without them fail closed.
+STORE_POLICY_VERSION = "MD08C1_PROGRESS_V1"
+PRIOR_REJECTED_SCHEMAS = frozenset({"MD08B1_PROGRESS_V2", "MD08B1_PROGRESS_V1"})
 MAX_HTTP_WINDOW_REPLAYS = MAX_SAME_WINDOW_RESUME = 3
 PEER_STOP_REASON = "MD08_PEER_INSTRUMENT_STOPPED"
 # Pause reasons that are normal wait gates (no HTTP attempt burned).
@@ -59,6 +62,7 @@ WAIT_PAUSE_REASONS = frozenset({
     "MD08_MD06_LOCK_HELD",
     "MD08_MD06_TIMER_ACTIVE",
     "MD08_MD06_SCHEDULE_UNCLEAR",
+    "MD08_MD06_HEADROOM_INSUFFICIENT",
     "MD08_PAUSED",
     "MD08_EXEC_LOCK_TIMEOUT",
     "MD08_EXEC_LOCK_BUSY",
@@ -569,7 +573,10 @@ def _progress_from_mapping(data: Mapping[str, Any], *, job_id: str) -> ProgressR
 def _state_from_dict(data: Mapping[str, Any]) -> StoreState:
     if set(data) != {"schema", "job", "instruments"}:
         raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
-    if data["schema"] != STORE_POLICY_VERSION:
+    schema = data["schema"]
+    if schema in PRIOR_REJECTED_SCHEMAS:
+        raise ProgressStoreError("MD08_PROGRESS_SCHEMA_UPGRADE_REQUIRED")
+    if schema != STORE_POLICY_VERSION:
         raise ProgressStoreError("MD08_PROGRESS_POLICY_MISMATCH")
     job_raw = data["job"]
     instruments_raw = data["instruments"]
@@ -925,10 +932,32 @@ class Md08ProgressStore:
         return fd
 
     def _with_lock(self, fn):
+        if getattr(self, "_held_lock_fd", None) is not None:
+            return fn()
         fd = self._lock_fd()
         try:
             return fn()
         finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+    @contextmanager
+    def hold_lock(self):
+        """Hold progress flock across nested ops (md06 → md08 → kis order).
+
+        Prevents taking md08 lock while already under KIS flock (deadlock).
+        Caller must already hold MD06 collector lock before this.
+        """
+        if getattr(self, "_held_lock_fd", None) is not None:
+            raise ProgressStoreError("MD08_PROGRESS_LOCK_REENTRY")
+        fd = self._lock_fd()
+        self._held_lock_fd = fd
+        try:
+            yield
+        finally:
+            self._held_lock_fd = None
             try:
                 fcntl.flock(fd, fcntl.LOCK_UN)
             finally:
@@ -1152,14 +1181,16 @@ class Md08ProgressStore:
         return self._with_lock(body)
 
     def resume_http_window_replay(self, key: str | None = None) -> JobRecord:
-        """PAUSED → RUNNING after a real HTTP attempt that must be replayed.
+        """PAUSED → RUNNING after a real/unclear HTTP attempt that must replay.
 
-        Burns toward MAX_HTTP_WINDOW_REPLAYS (3). Wait/budget resumes must use
-        resume() instead.
+        Burns toward MAX_HTTP_WINDOW_REPLAYS (3) **only** for instruments that
+        still have durable HTTP intent. Peers without intent wait-resume with
+        no replay charge. Active peer intents are never silently wiped.
 
-        key=None (B1 default): burn every non-terminal paused instrument.
-        key=str (MD08C1): burn only that instrument; peers wait-resume without
-        burning replay quota.
+        key=None: burn every paused instrument that has active intent (no
+        legacy burn-all bypass when intent is absent).
+        key=str: that instrument must have active intent; peers follow the
+        same intent-only burn rule.
         """
         if key is not None:
             if ":" not in key:
@@ -1175,6 +1206,19 @@ class Md08ProgressStore:
                 raise ProgressStoreError("MD08_PROGRESS_INVALID_TRANSITION")
             if key is not None and key not in state.instruments:
                 raise ProgressStoreError("MD08_PROGRESS_INSTRUMENT_KEY_INVALID")
+            if key is not None:
+                target = state.instruments[key]
+                if target.state not in _TERMINAL and not target.processing_complete:
+                    if target.http_intent_phase not in _HTTP_INTENT_ACTIVE:
+                        raise ProgressStoreError("MD08_PROGRESS_HTTP_INTENT_REQUIRED")
+            active_intent_keys = {
+                item_key for item_key, progress in state.instruments.items()
+                if progress.state not in _TERMINAL
+                and not progress.processing_complete
+                and progress.http_intent_phase in _HTTP_INTENT_ACTIVE
+            }
+            if key is None and not active_intent_keys:
+                raise ProgressStoreError("MD08_PROGRESS_HTTP_INTENT_REQUIRED")
             now = _utc_now_iso(self._clock)
             instruments = {}
             for item_key, progress in state.instruments.items():
@@ -1183,12 +1227,11 @@ class Md08ProgressStore:
                     continue
                 if progress.state != "PAUSED":
                     raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
-                if key is None or item_key == key:
+                if progress.http_intent_phase in _HTTP_INTENT_ACTIVE:
                     instruments[item_key] = _burn_http_window_replay(
                         progress, now=now, reason=None,
                     )
                 else:
-                    # Peer instruments: wait resume, no replay charge.
                     instruments[item_key] = _wait_resume_progress(progress, now=now)
             new_job = _replace_job(
                 job, state="RUNNING", updated_at=now, pause_reason=None,
@@ -1203,12 +1246,9 @@ class Md08ProgressStore:
     ) -> JobRecord:
         """Explicit recovery when durable state is RUNNING after a crash.
 
-        Burns one HTTP window replay / rotates attempt id. Not a silent
-        transition_job bypass. Wait/budget pauses must use pause+resume.
-
-        key=None (B1): burn every non-terminal RUNNING instrument.
-        key=str (MD08C1): burn only that instrument; peers rotate attempt
-        without burning when they have no HTTP intent.
+        Burns replay only for instruments with durable HTTP intent (unclear
+        whether HTTP completed). Instruments without intent are not charged.
+        Peer active intents are never silently cleared.
         """
         reason = _require_reason(reason, allow_none=False)  # type: ignore[assignment]
         if key is not None and ":" not in key:
@@ -1221,6 +1261,19 @@ class Md08ProgressStore:
                 raise ProgressStoreError("MD08_PROGRESS_INVALID_TRANSITION")
             if key is not None and key not in state.instruments:
                 raise ProgressStoreError("MD08_PROGRESS_INSTRUMENT_KEY_INVALID")
+            if key is not None:
+                target = state.instruments[key]
+                if target.state not in _TERMINAL and not target.processing_complete:
+                    if target.http_intent_phase not in _HTTP_INTENT_ACTIVE:
+                        raise ProgressStoreError("MD08_PROGRESS_HTTP_INTENT_REQUIRED")
+            active_intent_keys = {
+                item_key for item_key, progress in state.instruments.items()
+                if progress.state not in _TERMINAL
+                and not progress.processing_complete
+                and progress.http_intent_phase in _HTTP_INTENT_ACTIVE
+            }
+            if key is None and not active_intent_keys:
+                raise ProgressStoreError("MD08_PROGRESS_HTTP_INTENT_REQUIRED")
             now = _utc_now_iso(self._clock)
             instruments = {}
             for item_key, progress in state.instruments.items():
@@ -1229,15 +1282,12 @@ class Md08ProgressStore:
                     continue
                 if progress.state != "RUNNING":
                     raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
-                if key is None or item_key == key:
+                if progress.http_intent_phase in _HTTP_INTENT_ACTIVE:
                     instruments[item_key] = _burn_http_window_replay(
                         progress, now=now, reason=reason,
                     )
-                elif progress.http_intent_phase in _HTTP_INTENT_ACTIVE:
-                    # Peer with its own durable intent stays replay-charged only
-                    # when explicitly recovered; do not silently burn here.
-                    instruments[item_key] = progress
                 else:
+                    # No intent: rotate attempt id only; do not invent a burn.
                     instruments[item_key] = _replace_progress(
                         progress,
                         current_attempt_id=_new_attempt_id(),
@@ -1572,7 +1622,11 @@ class Md08ProgressStore:
         return self._with_lock(body)
 
     def clear_http_intent(self, key: str) -> ProgressRecord:
-        """Clear durable intent after a known no-HTTP wait/preflight failure."""
+        """Forbidden for INTENT_RECORDED/REQUEST_ATTEMPTED (unclear/real HTTP).
+
+        Use abort_intent_before_http() only when the same attempt is proven to
+        have had no debit/HTTP yet (in-lock gate rejection before reserve).
+        """
         if ":" not in key:
             raise ProgressStoreError("MD08_PROGRESS_INSTRUMENT_KEY_INVALID")
 
@@ -1585,8 +1639,35 @@ class Md08ProgressStore:
             progress = state.instruments[key]
             if progress.state in _TERMINAL:
                 raise ProgressStoreError("MD08_PROGRESS_TERMINAL_MUTATION_BLOCKED")
-            if progress.http_intent_phase == "REQUEST_ATTEMPTED":
-                raise ProgressStoreError("MD08_PROGRESS_HTTP_ATTEMPTED_CLEAR_FORBIDDEN")
+            if progress.http_intent_phase in _HTTP_INTENT_ACTIVE:
+                raise ProgressStoreError("MD08_PROGRESS_HTTP_INTENT_CLEAR_FORBIDDEN")
+            return progress
+        return self._with_lock(body)
+
+    def abort_intent_before_http(self, key: str, *, attempt_id: str) -> ProgressRecord:
+        """Clear INTENT_RECORDED only when same attempt had no HTTP/debit yet."""
+        if ":" not in key:
+            raise ProgressStoreError("MD08_PROGRESS_INSTRUMENT_KEY_INVALID")
+        attempt_id = _require_uuid(attempt_id)
+
+        def body():
+            state = self._load()
+            job = state.job
+            _require_nonterminal_job(job)
+            if job.state != "RUNNING":
+                raise ProgressStoreError("MD08_PROGRESS_INVALID_TRANSITION")
+            if key not in state.instruments:
+                raise ProgressStoreError("MD08_PROGRESS_INSTRUMENT_KEY_INVALID")
+            progress = state.instruments[key]
+            if progress.state != "RUNNING":
+                raise ProgressStoreError("MD08_PROGRESS_INVALID_TRANSITION")
+            if progress.http_intent_phase != "INTENT_RECORDED":
+                raise ProgressStoreError("MD08_PROGRESS_HTTP_INTENT_REQUIRED")
+            if (
+                progress.http_intent_attempt_id != attempt_id
+                or progress.current_attempt_id != attempt_id
+            ):
+                raise ProgressStoreError("MD08_PROGRESS_HTTP_INTENT_MISMATCH")
             now = _utc_now_iso(self._clock)
             updated = _replace_progress(progress, updated_at=now, **_clear_http_intent_fields())
             instruments = dict(state.instruments)

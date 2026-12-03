@@ -368,7 +368,9 @@ def test_advance_only_after_commit_and_crash_same_window(tmp_path: Path):
     waited = store.load_progress(key)
     assert waited.next_window_index == 0
     assert waited.same_window_resume_count == 0
-    # Real HTTP interrupt replay burns toward max 3.
+    # Real HTTP interrupt replay burns toward max 3 (requires durable intent).
+    store.record_http_intent(key)
+    store.mark_http_request_attempted(key)
     store.pause(reason="MD08_HTTP_ATTEMPT_INTERRUPTED")
     store.resume_http_window_replay()
     mid = store.load_progress(key)
@@ -402,9 +404,13 @@ def test_resume_limit_and_conflict_fail(tmp_path: Path):
     peer = instrument_key("KR", "005930")
     store.start()
     for _ in range(MAX_SAME_WINDOW_RESUME):
+        store.record_http_intent(key)
+        store.mark_http_request_attempted(key)
         store.pause(reason="MD08_HTTP_ATTEMPT_INTERRUPTED")
         store.resume_http_window_replay()
     with pytest.raises(ProgressStoreError, match="MD08_PROGRESS_RESUME_LIMIT"):
+        store.record_http_intent(key)
+        store.mark_http_request_attempted(key)
         store.pause(reason="MD08_HTTP_ATTEMPT_INTERRUPTED")
         store.resume_http_window_replay()
 
@@ -660,8 +666,9 @@ def test_fault_injection_init_transition_pre_post_commit(tmp_path: Path):
     store.start()
     key = instrument_key("KR", "005930")
     window = store.current_window(key)
-    # Pre-commit crash: recover_interrupted_running rotates attempt, no cursor advance.
+    # Pre-commit crash: recover requires durable intent; burns replay, no cursor advance.
     before = store.load_progress(key)
+    store.record_http_intent(key)
     store.recover_interrupted_running(reason="MD08_CRASH_RECOVERY")
     mid = store.load_progress(key)
     assert mid.next_window_index == before.next_window_index == 0
@@ -671,6 +678,7 @@ def test_fault_injection_init_transition_pre_post_commit(tmp_path: Path):
     store.advance_after_db_commit(key, _proof(store, key, window), inserted=2)
     after = store.load_progress(key)
     assert after.next_window_index == 1
+    store.record_http_intent(key)
     store.recover_interrupted_running(reason="MD08_CRASH_RECOVERY")
     again = store.load_progress(key)
     assert again.next_window_index == 1

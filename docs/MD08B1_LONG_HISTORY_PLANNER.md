@@ -85,8 +85,10 @@ proof ≠ history end.
 
 ## Progress store contracts (safety follow-up)
 
-- **One** durable file: `md08-state.json` (schema `MD08B1_PROGRESS_V2`) holding
-  job + all instruments — eliminates multi-file crash inconsistency.
+- **One** durable file: `md08-state.json` (originally schema `MD08B1_PROGRESS_V2`;
+  MD08C1 bumps to `MD08C1_PROGRESS_V1` with required `http_intent_*` fields —
+  prior V2 blobs fail closed) holding job + all instruments — eliminates
+  multi-file crash inconsistency.
 - Private directory **0700**, state/lock **0600**, exclusive flock.
 - Atomic write: temp → `fsync` → `rename` → parent-dir `fsync`.
 - **Strict JSON validation:** no type coercion; exact bool/int/str; enums; UUID;

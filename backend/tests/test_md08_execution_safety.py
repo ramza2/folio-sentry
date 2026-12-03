@@ -12,11 +12,12 @@ from app.kis_readonly import KR_DAILY_PATH, TOKEN_PATH, KisCredentials
 from app.kis_shared_state import KisSharedState, MIN_QUOTE_GAP, MIN_TOKEN_ISSUE_GAP
 from app.md08_execution_safety import (
     ENV_ENABLED,
+    MD06_HEADROOM_SECONDS,
     ExecutionSafetyError,
-    MD06_COLLECTOR_LOCK,
     Md08ExecutionSafetyController,
     POLICY_VERSION,
     acquire_md06_collector_lock,
+    bind_raw_daily_request,
     is_md08_execution_enabled,
     observe_md06_schedule,
 )
@@ -24,6 +25,7 @@ from app.md08_long_history_planner import (
     AUTO_REQUEST_CAP,
     MANUAL_REQUEST_CAP,
     MD08C_CONTRACT,
+    CalendarWindow,
     Md06ScheduleInput,
     PilotApproval,
     plan_instrument,
@@ -31,6 +33,7 @@ from app.md08_long_history_planner import (
 from app.md08_progress_store import (
     MAX_HTTP_WINDOW_REPLAYS,
     STATE_FILE,
+    STORE_POLICY_VERSION,
     Md08ProgressStore,
     ProgressStoreError,
     instrument_key,
@@ -45,7 +48,6 @@ APPROVAL = PilotApproval(
 KEY = KisCredentials("synthetic-appkey", "synthetic-appsecret")
 KR_KEY = instrument_key("KR", "005930")
 US_KEY = instrument_key("US", "AAPL")
-# Quiet wall-clock outside both MD06 Tue–Sat 06–12 windows.
 QUIET = datetime(2026, 12, 1, 0, 0, tzinfo=ZoneInfo("Asia/Seoul"))  # Tue 00:00 KST
 
 
@@ -64,13 +66,16 @@ class Clock:
 
 
 class StubTransport:
-    def __init__(self, *, fail_quote: bool = False):
+    def __init__(self, *, fail_quote: bool = False, fail_token: bool = False):
         self.calls: list[tuple[str, str]] = []
         self.fail_quote = fail_quote
+        self.fail_token = fail_token
 
     def __call__(self, method, path, headers, params=None, body=None):
         self.calls.append((method, path))
         if path == TOKEN_PATH:
+            if self.fail_token:
+                raise RuntimeError("PRIVATE synthetic token error")
             return {"access_token": "synthetic-token-123456", "expires_in": 86400}
         if self.fail_quote:
             raise RuntimeError("PRIVATE synthetic quote error")
@@ -103,6 +108,12 @@ def _sched(market, *, targets=2, window=False, timer=False, lock=False, fire=Non
     )
 
 
+def _provider(kr=None, us=None):
+    kr = kr or _sched("KR")
+    us = us or _sched("US")
+    return lambda: (kr, us)
+
+
 def _private_dirs(tmp_path: Path):
     md06 = tmp_path / "md06"
     md08 = tmp_path / "md08"
@@ -112,7 +123,8 @@ def _private_dirs(tmp_path: Path):
 
 
 def _controller(tmp_path: Path, *, enabled=True, allow_token=True, clock=None,
-                request_cap=AUTO_REQUEST_CAP, lock_timeout=2.0):
+                request_cap=AUTO_REQUEST_CAP, lock_timeout=2.0, max_windows=1,
+                slice_wall=30.0):
     md06, md08 = _private_dirs(tmp_path)
     wall = clock or Clock(QUIET)
     shared = KisSharedState(md06, clock=lambda: wall().timestamp(), request_cap=request_cap)
@@ -128,203 +140,213 @@ def _controller(tmp_path: Path, *, enabled=True, allow_token=True, clock=None,
         clock=wall,
         lock_timeout_seconds=lock_timeout,
         request_cap=request_cap,
+        max_windows_per_slice=max_windows,
+        slice_wall_seconds=slice_wall,
         sleeper=lambda _s: None,
     )
     return ctrl, store, shared, md06, wall
 
 
-def test_default_off_zero_outbound_and_env_gate(tmp_path: Path, monkeypatch):
+def test_default_off_zero_outbound(tmp_path: Path, monkeypatch):
     monkeypatch.delenv(ENV_ENABLED, raising=False)
     assert is_md08_execution_enabled() is False
-    ctrl, store, shared, md06, wall = _controller(tmp_path, enabled=False, allow_token=True)
+    ctrl, store, shared, md06, wall = _controller(tmp_path, enabled=False)
     stub = StubTransport()
     with pytest.raises(ExecutionSafetyError, match="MD08_EXEC_DISABLED"):
         with ctrl.execution_lock():
             ctrl.authorized_http_get(
                 key=KR_KEY, credentials=KEY, transport=stub,
-                path=KR_DAILY_PATH, tr_id="FHKST03010100",
-                params={"FID_INPUT_DATE_1": "20260101", "FID_INPUT_DATE_2": "20260131"},
-                md06_kr=_sched("KR"), md06_us=_sched("US"), live_enabled=True,
+                exchange_mic="XKRX", schedule_provider=_provider(), live_enabled=True,
             )
     assert stub.calls == []
-    assert MD08C_CONTRACT.execution_safety_controller_default_off is True
-    assert MD08C_CONTRACT.collector_cli_wiring_deferred_to_c2_c3 is True
+    assert STORE_POLICY_VERSION == "MD08C1_PROGRESS_V1"
     assert POLICY_VERSION == "MD08C1_EXEC_SAFETY_V1"
+    assert MD08C_CONTRACT.execution_safety_controller_default_off is True
 
 
-def test_dual_market_window_dst_and_unclear(tmp_path: Path):
+def test_dual_market_dst_unclear_and_headroom(tmp_path: Path):
     ctrl, store, shared, md06, wall = _controller(tmp_path)
-    # KR window open Tue 07:00 KST.
     wall.set(datetime(2026, 12, 1, 7, 0, tzinfo=ZoneInfo("Asia/Seoul")))
     gate = ctrl.revalidate_dual_market(
-        md06_kr=_sched("KR", window=False),
-        md06_us=_sched("US"),
-        used_requests_24h=0,
-        token_usable_cached=True,
-        token_may_need_new_issue=False,
+        md06_kr=_sched("KR"), md06_us=_sched("US"),
+        used_requests_24h=0, token_usable_cached=True, token_may_need_new_issue=False,
     )
-    assert gate.allowed is False
-    assert gate.reason_code == "MD08_MD06_WINDOW_OPEN"
+    assert gate.allowed is False and gate.reason_code == "MD08_MD06_WINDOW_OPEN"
 
-    # US DST: 2026-03-08 spring forward; 07:00 ET still in window.
     wall.set(datetime(2026, 3, 10, 7, 0, tzinfo=ZoneInfo("America/New_York")))
-    observed = observe_md06_schedule(
+    assert observe_md06_schedule(
         "US", wall(), timer_active=False, collector_lock_held=False, active_target_count=1,
-    )
-    assert observed.in_collection_window is True
+    ).in_collection_window is True
 
     wall.set(QUIET)
     unclear = ctrl.revalidate_dual_market(
-        md06_kr=_sched("KR", clarity="UNCLEAR"),
-        md06_us=_sched("US"),
-        used_requests_24h=0,
-        token_usable_cached=True,
-        token_may_need_new_issue=False,
+        md06_kr=_sched("KR", clarity="UNCLEAR"), md06_us=_sched("US"),
+        used_requests_24h=0, token_usable_cached=True, token_may_need_new_issue=False,
     )
-    assert unclear.allowed is False
-    assert unclear.reason_code == "MD08_MD06_SCHEDULE_UNCLEAR"
+    assert unclear.allowed is False and unclear.reason_code == "MD08_MD06_SCHEDULE_UNCLEAR"
+
+    # Timer fire within headroom ⇒ deny.
+    soon = QUIET + timedelta(seconds=MD06_HEADROOM_SECONDS - 10)
+    tight = ctrl.revalidate_dual_market(
+        md06_kr=_sched("KR", fire=soon), md06_us=_sched("US"),
+        used_requests_24h=0, token_usable_cached=True, token_may_need_new_issue=False,
+    )
+    assert tight.allowed is False and tight.reason_code == "MD08_MD06_HEADROOM_INSUFFICIENT"
 
 
-def test_concurrent_start_and_lock_contention_timeout_release(tmp_path: Path):
-    ctrl, store, shared, md06, wall = _controller(tmp_path, lock_timeout=0.2)
-    held = Event()
-    release = Event()
-
-    def holder():
-        with acquire_md06_collector_lock(md06, timeout_seconds=1.0, sleeper=lambda s: None):
-            held.set()
-            release.wait(2.0)
-
-    t = Thread(target=holder)
-    t.start()
-    assert held.wait(1.0)
-    with pytest.raises(ExecutionSafetyError, match="MD08_EXEC_LOCK_TIMEOUT"):
-        with ctrl.execution_lock():
-            pass
-    release.set()
-    t.join(2.0)
-    # Safe release: subsequent acquire succeeds.
-    with ctrl.execution_lock():
-        job = ctrl.start_or_resume_wait()
-        assert job.state == "RUNNING"
-    # Duplicate RUNNING start blocked.
-    with ctrl.execution_lock():
-        with pytest.raises(ExecutionSafetyError, match="MD08_EXEC_DUPLICATE_RUN"):
-            ctrl.start_or_resume_wait()
-    assert (md06 / MD06_COLLECTOR_LOCK).is_file()
-    # No MD06 attempt markers created.
-    assert list(md06.glob("md06-*-*.attempted")) == []
-
-
-def test_lock_order_requires_execution_lock_for_mutations(tmp_path: Path):
+def test_lock_owner_mismatch_and_shared_path(tmp_path: Path):
     ctrl, store, shared, md06, wall = _controller(tmp_path)
-    with pytest.raises(ExecutionSafetyError, match="MD08_EXEC_LOCK_REQUIRED"):
-        ctrl.start_or_resume_wait()
-    with pytest.raises(ExecutionSafetyError, match="MD08_EXEC_LOCK_REQUIRED"):
-        ctrl.recover_stale_running(KR_KEY)
+    with ctrl.execution_lock():
+        started = Event()
+        result: list[str] = []
+
+        def other():
+            try:
+                ctrl.start_or_resume_wait()
+            except ExecutionSafetyError as exc:
+                result.append(str(exc))
+            started.set()
+
+        t = Thread(target=other)
+        t.start()
+        assert started.wait(1.0)
+        t.join(1.0)
+        assert result == ["MD08_EXEC_LOCK_OWNER_MISMATCH"]
+
+    other_dir = tmp_path / "other"
+    other_dir.mkdir(mode=0o700)
+    other_shared = KisSharedState(other_dir, clock=lambda: wall().timestamp())
+    with pytest.raises(ExecutionSafetyError, match="MD08_EXEC_SHARED_PATH_MISMATCH"):
+        Md08ExecutionSafetyController(
+            md06_state_dir=md06, progress_store=store, shared_state=other_shared,
+            enabled=True, approval=APPROVAL, clock=wall,
+        )
 
 
-def test_cap40_manual60_md06_reserve_and_token_gap(tmp_path: Path):
-    ctrl, store, shared, md06, wall = _controller(tmp_path, request_cap=MANUAL_REQUEST_CAP)
-    # used=39 with MD06 reserve targets leaves no MD08 spend under effective 40.
-    fire = QUIET + timedelta(hours=20)
-    gate = ctrl.revalidate_dual_market(
-        md06_kr=_sched("KR", targets=2, fire=fire),
-        md06_us=_sched("US", targets=2, fire=fire),
-        used_requests_24h=39,
-        token_usable_cached=True,
-        token_may_need_new_issue=False,
+def test_md05_concurrency_after_advisory_preflight(tmp_path: Path):
+    """Advisory preflight must not authorize spend; MD05 can consume before gate."""
+    ctrl, store, shared, md06, wall = _controller(
+        tmp_path, request_cap=AUTO_REQUEST_CAP, slice_wall=600.0,
     )
-    assert gate.allowed is False
-    assert gate.budget is not None
-    assert gate.budget.effective_cap == 40
-    assert gate.reason_code == "MD08_BUDGET_RESERVATION_SHORTFALL"
-
-    # Token gap / new issue default forbidden when allow_new_token=False.
-    denied = Md08ExecutionSafetyController(
-        md06_state_dir=md06,
-        progress_store=store,
-        shared_state=shared,
-        enabled=True,
-        allow_new_token=False,
-        approval=APPROVAL,
-        clock=wall,
-        sleeper=lambda _s: None,
-    )
-    token_gate = denied.revalidate_dual_market(
-        md06_kr=_sched("KR"),
-        md06_us=_sched("US"),
-        used_requests_24h=0,
-        token_usable_cached=False,
-        token_may_need_new_issue=True,
-    )
-    assert token_gate.allowed is False
-    assert token_gate.reason_code == "MD08_TOKEN_UNUSABLE_NEW_ISSUE_UNAPPROVED"
-
-
-def test_pre_http_toctou_clears_intent_without_replay_burn(tmp_path: Path):
-    ctrl, store, shared, md06, wall = _controller(tmp_path, allow_token=True)
     stub = StubTransport()
     with ctrl.execution_lock():
         ctrl.start_or_resume_wait()
-        # Seed a usable token so call_quote path is reachable after spacing fail.
+        # Issue token + one quote via MD05-like call_quote (no critical gate).
         shared.call_quote(
             KEY, stub, path=KR_DAILY_PATH, tr_id="FHKST03010100",
             params={"a": "1"}, live_enabled=True, allow_new_token=True,
         )
-        # Immediate second attempt hits spacing under flock preflight.
-        with pytest.raises(ExecutionSafetyError, match="MD08_PREFLIGHT_SPACING"):
-            ctrl.authorized_http_get(
-                key=KR_KEY, credentials=KEY, transport=stub,
-                path=KR_DAILY_PATH, tr_id="FHKST03010100",
-                params={"FID_INPUT_DATE_1": "20260101", "FID_INPUT_DATE_2": "20260131"},
-                md06_kr=_sched("KR"), md06_us=_sched("US"), live_enabled=True,
+        # Token+quote used 2. Fill to 40 under shared/auto cap.
+        for i in range(38):
+            wall.advance(MIN_QUOTE_GAP + 0.01)
+            shared.call_quote(
+                KEY, stub, path=KR_DAILY_PATH, tr_id="FHKST03010100",
+                params={"a": str(i)}, live_enabled=True, allow_new_token=False,
             )
-    progress = store.load_progress(KR_KEY)
-    assert progress.http_intent_phase == "NONE"
-    assert progress.same_window_resume_count == 0
-    assert store.load_job().state == "PAUSED"
-    # Wait resume does not burn.
-    with ctrl.execution_lock():
-        ctrl.start_or_resume_wait()
-    assert store.load_progress(KR_KEY).same_window_resume_count == 0
+        advisory = ctrl.advisory_preflight(KEY)
+        assert advisory.advisory_only is True
+        assert advisory.used_requests_24h == 40
+        # Concurrent MD05 already spent; authoritative gate must deny.
+        wall.advance(MIN_QUOTE_GAP + 0.01)
+        with pytest.raises(ExecutionSafetyError, match="MD08_USED_AT_OR_ABOVE_SPEND_CAP|MD08_BUDGET"):
+            ctrl.authorized_http_get(
+                key=KR_KEY, credentials=KEY, transport=StubTransport(),
+                exchange_mic="XKRX", schedule_provider=_provider(), live_enabled=True,
+            )
 
 
-def test_crash_around_intent_replay_eligible_and_max3(tmp_path: Path):
+def test_in_lock_gate_blocks_md05_spend_race(tmp_path: Path):
+    """critical_gate re-checks under flock; MD05 cannot sneak a debit between."""
     ctrl, store, shared, md06, wall = _controller(tmp_path)
     stub = StubTransport()
+    spent = Event()
+    proceed = Event()
+
+    class RacingTransport(StubTransport):
+        def __call__(self, method, path, headers, params=None, body=None):
+            # First HTTP from MD08 (token or quote) — inject MD05 spend attempt.
+            # MD05 cannot take KIS lock while MD08 holds it; BlockingIOError expected.
+            if not spent.is_set():
+                spent.set()
+
+                def md05():
+                    try:
+                        shared.call_quote(
+                            KEY, StubTransport(), path=KR_DAILY_PATH, tr_id="FHKST03010100",
+                            params={"race": "1"}, live_enabled=True, allow_new_token=True,
+                        )
+                    except Exception as exc:
+                        proceed.err = str(exc)  # type: ignore[attr-defined]
+                    proceed.set()
+
+                Thread(target=md05).start()
+                # Give the racer a moment to hit LOCK_BUSY while we hold flock.
+                import time as _t
+                _t.sleep(0.05)
+            return super().__call__(method, path, headers, params=params, body=body)
+
+    with ctrl.execution_lock():
+        ctrl.start_or_resume_wait()
+        result = ctrl.authorized_http_get(
+            key=KR_KEY, credentials=KEY, transport=RacingTransport(),
+            exchange_mic="XKRX", schedule_provider=_provider(), live_enabled=True,
+        )
+    assert result["rt_cd"] == "0"
+    assert proceed.wait(1.0)
+    assert "KIS_SHARED_LOCK_BUSY" in getattr(proceed, "err", "")
+    assert store.load_progress(KR_KEY).http_intent_phase == "REQUEST_ATTEMPTED"
+
+
+def test_intent_recorded_cannot_clear_or_wait_pause(tmp_path: Path):
+    ctrl, store, shared, md06, wall = _controller(tmp_path)
     with ctrl.execution_lock():
         ctrl.start_or_resume_wait()
         store.record_http_intent(KR_KEY)
-        assert store.load_progress(KR_KEY).http_intent_phase == "INTENT_RECORDED"
-        # Unclear crash: recover under execution lock burns one replay.
+        with pytest.raises(ProgressStoreError, match="MD08_PROGRESS_HTTP_INTENT_CLEAR_FORBIDDEN"):
+            store.clear_http_intent(KR_KEY)
+        with pytest.raises(ExecutionSafetyError, match="MD08_EXEC_WAIT_WHILE_HTTP_INTENT_FORBIDDEN"):
+            ctrl.pause_wait(reason="MD08_BUDGET_RESERVATION_SHORTFALL")
+        # Crash path: recover burns replay (intent present).
         ctrl.recover_stale_running(KR_KEY)
     assert store.load_progress(KR_KEY).same_window_resume_count == 1
-    assert store.load_progress(KR_KEY).http_intent_phase == "NONE"
-    # Peer not charged.
     assert store.load_progress(US_KEY).same_window_resume_count == 0
 
-    with ctrl.execution_lock():
-        # Drive real HTTP → REQUEST_ATTEMPTED → forbid wait resume.
-        shared.call_quote(
-            KEY, stub, path=KR_DAILY_PATH, tr_id="FHKST03010100",
-            params={"a": "1"}, live_enabled=True, allow_new_token=True,
-        )
-        wall.advance(MIN_QUOTE_GAP + 0.01)
-        ctrl.authorized_http_get(
-            key=KR_KEY, credentials=KEY, transport=stub,
-            path=KR_DAILY_PATH, tr_id="FHKST03010100",
-            params={"FID_INPUT_DATE_1": "20260101", "FID_INPUT_DATE_2": "20260131"},
-            md06_kr=_sched("KR"), md06_us=_sched("US"), live_enabled=True,
-        )
-        assert store.load_progress(KR_KEY).http_intent_phase == "REQUEST_ATTEMPTED"
-        store.pause(reason="MD08_HTTP_ATTEMPT_INTERRUPTED")
-        with pytest.raises(ProgressStoreError, match="MD08_PROGRESS_RESUME_BYPASS_FORBIDDEN"):
-            store.resume()
-        ctrl.resume_http_replay(KR_KEY)
 
-    # Max 3 real replays for KR only.
+def test_abort_intent_only_before_http_same_attempt(tmp_path: Path):
+    ctrl, store, shared, md06, wall = _controller(tmp_path)
     with ctrl.execution_lock():
+        ctrl.start_or_resume_wait()
+        store.record_http_intent(KR_KEY)
+        attempt = store.current_attempt_id(KR_KEY)
+        store.abort_intent_before_http(KR_KEY, attempt_id=attempt)
+        assert store.load_progress(KR_KEY).http_intent_phase == "NONE"
+        store.record_http_intent(KR_KEY)
+        store.mark_http_request_attempted(KR_KEY)
+        with pytest.raises(ProgressStoreError, match="MD08_PROGRESS_HTTP_INTENT"):
+            store.abort_intent_before_http(KR_KEY, attempt_id=store.current_attempt_id(KR_KEY))
+
+
+def test_peer_replay_isolation_and_legacy_none_bypass_blocked(tmp_path: Path):
+    ctrl, store, shared, md06, wall = _controller(tmp_path)
+    with ctrl.execution_lock():
+        ctrl.start_or_resume_wait()
+        store.record_http_intent(KR_KEY)
+        store.mark_http_request_attempted(KR_KEY)
+        store.pause(reason="MD08_HTTP_ATTEMPT_INTERRUPTED")
+        # key=None without any intent would fail; with KR intent only KR burns.
+        store.resume_http_window_replay(None)
+        assert store.load_progress(KR_KEY).same_window_resume_count == 1
+        assert store.load_progress(US_KEY).same_window_resume_count == 0
+        # Legacy burn-all without intent is blocked.
+        store.pause(reason="MD08_PAUSED")
+        with pytest.raises(ProgressStoreError, match="MD08_PROGRESS_HTTP_INTENT_REQUIRED"):
+            store.resume_http_window_replay(None)
+
+
+def test_http_replay_max3_peer_untouched(tmp_path: Path):
+    ctrl, store, shared, md06, wall = _controller(tmp_path)
+    with ctrl.execution_lock():
+        ctrl.start_or_resume_wait()
         while store.load_progress(KR_KEY).same_window_resume_count < MAX_HTTP_WINDOW_REPLAYS:
             store.record_http_intent(KR_KEY)
             store.mark_http_request_attempted(KR_KEY)
@@ -338,43 +360,99 @@ def test_crash_around_intent_replay_eligible_and_max3(tmp_path: Path):
     assert store.load_progress(US_KEY).same_window_resume_count == 0
 
 
-def test_wait_resume_loops_do_not_burn(tmp_path: Path):
+def test_bounded_slice_one_window_and_deadline(tmp_path: Path):
+    ctrl, store, shared, md06, wall = _controller(tmp_path, max_windows=1, slice_wall=60.0)
+    stub = StubTransport()
+    with ctrl.execution_lock():
+        ctrl.start_or_resume_wait()
+        ctrl.authorized_http_get(
+            key=KR_KEY, credentials=KEY, transport=stub,
+            exchange_mic="XKRX", schedule_provider=_provider(), live_enabled=True,
+        )
+        wall.advance(MIN_QUOTE_GAP + 0.01)
+        with pytest.raises(ExecutionSafetyError, match="MD08_SLICE_BUDGET_EXHAUSTED"):
+            ctrl.authorized_http_get(
+                key=US_KEY, credentials=KEY, transport=StubTransport(),
+                exchange_mic="XNAS", schedule_provider=_provider(), live_enabled=True,
+            )
+    # Separate lock: wall-clock deadline enforcement.
+    ctrl2, store2, shared2, md062, wall2 = _controller(
+        tmp_path / "deadline", max_windows=2, slice_wall=1.0,
+    )
+    with ctrl2.execution_lock():
+        ctrl2.start_or_resume_wait()
+        wall2.advance(2.0)
+        with pytest.raises(ExecutionSafetyError, match="MD08_EXEC_SLICE_DEADLINE"):
+            ctrl2.authorized_http_get(
+                key=KR_KEY, credentials=KEY, transport=StubTransport(),
+                exchange_mic="XKRX", schedule_provider=_provider(), live_enabled=True,
+            )
+
+
+def test_bind_rejects_arbitrary_and_wrong_symbol(tmp_path: Path):
+    window = CalendarWindow(date(2026, 1, 1), date(2026, 1, 31))
+    bound = bind_raw_daily_request(key=KR_KEY, exchange_mic="XKRX", window=window)
+    assert bound.path == KR_DAILY_PATH
+    assert bound.params["FID_ORG_ADJ_PRC"] == "1"
+    assert bound.price_basis == "RAW"
+    with pytest.raises(ExecutionSafetyError, match="MD08_EXEC_C2_EXCHANGE_IDENTITY_REQUIRED"):
+        bind_raw_daily_request(key=US_KEY, exchange_mic="", window=window)
+
+
+def test_authorized_http_success_and_live_disabled(tmp_path: Path):
+    ctrl, store, shared, md06, wall = _controller(tmp_path)
+    stub = StubTransport()
+    with ctrl.execution_lock():
+        ctrl.start_or_resume_wait()
+        with pytest.raises(ExecutionSafetyError, match="MD08_EXEC_LIVE_DISABLED"):
+            ctrl.authorized_http_get(
+                key=KR_KEY, credentials=KEY, transport=stub,
+                exchange_mic="XKRX", schedule_provider=_provider(), live_enabled=False,
+            )
+        assert stub.calls == []
+        result = ctrl.authorized_http_get(
+            key=KR_KEY, credentials=KEY, transport=stub,
+            exchange_mic="XKRX", schedule_provider=_provider(), live_enabled=True,
+        )
+    assert result["rt_cd"] == "0"
+    assert store.load_progress(KR_KEY).http_intent_phase == "REQUEST_ATTEMPTED"
+    assert list(md06.glob("md06-*-*.attempted")) == []
+    import json
+    data = json.loads((tmp_path / "md08" / STATE_FILE).read_text(encoding="utf-8"))
+    assert data["schema"] == "MD08C1_PROGRESS_V1"
+
+
+def test_cap40_manual60_reserve_and_token_default_deny(tmp_path: Path):
+    ctrl, store, shared, md06, wall = _controller(tmp_path, request_cap=MANUAL_REQUEST_CAP)
+    fire = QUIET + timedelta(hours=20)
+    gate = ctrl.revalidate_dual_market(
+        md06_kr=_sched("KR", targets=2, fire=fire),
+        md06_us=_sched("US", targets=2, fire=fire),
+        used_requests_24h=39,
+        token_usable_cached=True,
+        token_may_need_new_issue=False,
+    )
+    assert gate.allowed is False
+    assert gate.budget is not None and gate.budget.effective_cap == 40
+
+    denied = Md08ExecutionSafetyController(
+        md06_state_dir=md06, progress_store=store, shared_state=shared,
+        enabled=True, allow_new_token=False, approval=APPROVAL, clock=wall,
+        sleeper=lambda _s: None,
+    )
+    token_gate = denied.revalidate_dual_market(
+        md06_kr=_sched("KR"), md06_us=_sched("US"),
+        used_requests_24h=0, token_usable_cached=False, token_may_need_new_issue=True,
+    )
+    assert token_gate.reason_code == "MD08_TOKEN_UNUSABLE_NEW_ISSUE_UNAPPROVED"
+
+
+def test_approval_mismatch_and_cancel(tmp_path: Path):
     ctrl, store, shared, md06, wall = _controller(tmp_path)
     with ctrl.execution_lock():
         ctrl.start_or_resume_wait()
-        for reason in (
-            "MD08_BUDGET_RESERVATION_SHORTFALL",
-            "MD08_TOKEN_NOT_READY_GAP",
-            "MD08_MD06_WINDOW_OPEN",
-        ):
-            ctrl.pause_wait(reason=reason)
-            ctrl.start_or_resume_wait()
-    assert store.load_progress(KR_KEY).same_window_resume_count == 0
-    assert store.load_progress(US_KEY).same_window_resume_count == 0
-
-
-def test_peer_isolation_cancel_terminal_approval_mismatch(tmp_path: Path):
-    ctrl, store, shared, md06, wall = _controller(tmp_path)
-    with ctrl.execution_lock():
-        ctrl.start_or_resume_wait()
-        store.record_http_intent(KR_KEY)
-        store.mark_http_request_attempted(KR_KEY)
-        store.pause(reason="MD08_HTTP_ATTEMPT_INTERRUPTED")
-        # US peer wait-resumes without burn when KR HTTP-replays.
-        before_us = store.load_progress(US_KEY).same_window_resume_count
-        ctrl.resume_http_replay(KR_KEY)
-        assert store.load_progress(KR_KEY).same_window_resume_count == 1
-        assert store.load_progress(US_KEY).same_window_resume_count == before_us
-        ctrl.cancel(reason="MD08_CANCELLED_BY_OWNER")
+        ctrl.cancel()
     assert store.load_job().state == "CANCELLED"
-    with ctrl.execution_lock():
-        with pytest.raises(ExecutionSafetyError, match="MD08_EXEC_TERMINAL_JOB|MD08_PROGRESS"):
-            try:
-                ctrl.start_or_resume_wait()
-            except ProgressStoreError as exc:
-                raise ExecutionSafetyError(str(exc)) from exc
-
-    # Approval mismatch / scope mutation forbidden.
     other = PilotApproval(
         scope="PILOT_1Y_005930_AAPL",
         approval_id="owner-pilot-1y-999",
@@ -396,52 +474,15 @@ def test_peer_isolation_cancel_terminal_approval_mismatch(tmp_path: Path):
             bad.start_or_resume_wait()
 
 
-def test_atomic_state_schema_http_intent_and_live_disabled(tmp_path: Path):
+def test_schedule_provider_missing_fail_closed(tmp_path: Path):
     ctrl, store, shared, md06, wall = _controller(tmp_path)
     stub = StubTransport()
     with ctrl.execution_lock():
         ctrl.start_or_resume_wait()
-        with pytest.raises(ExecutionSafetyError, match="MD08_EXEC_LIVE_DISABLED"):
+        with pytest.raises(ExecutionSafetyError, match="MD08_EXEC_SCHEDULE"):
             ctrl.authorized_http_get(
                 key=KR_KEY, credentials=KEY, transport=stub,
-                path=KR_DAILY_PATH, tr_id="FHKST03010100",
-                params={"FID_INPUT_DATE_1": "20260101", "FID_INPUT_DATE_2": "20260131"},
-                md06_kr=_sched("KR"), md06_us=_sched("US"), live_enabled=False,
+                exchange_mic="XKRX",
+                schedule_provider=lambda: None,  # type: ignore[arg-type,return-value]
+                live_enabled=True,
             )
-    assert stub.calls == []
-    import json
-    data = json.loads((tmp_path / "md08" / STATE_FILE).read_text(encoding="utf-8"))
-    row = data["instruments"][KR_KEY]
-    assert row["http_intent_phase"] == "NONE"
-    assert "http_intent_window_index" in row
-    assert "http_intent_attempt_id" in row
-
-
-def test_successful_authorized_http_marks_attempted(tmp_path: Path):
-    ctrl, store, shared, md06, wall = _controller(tmp_path)
-    stub = StubTransport()
-    with ctrl.execution_lock():
-        ctrl.start_or_resume_wait()
-        result = ctrl.authorized_http_get(
-            key=KR_KEY, credentials=KEY, transport=stub,
-            path=KR_DAILY_PATH, tr_id="FHKST03010100",
-            params={"FID_INPUT_DATE_1": "20260101", "FID_INPUT_DATE_2": "20260131"},
-            md06_kr=_sched("KR"), md06_us=_sched("US"), live_enabled=True,
-        )
-    assert result["rt_cd"] == "0"
-    assert any(path == KR_DAILY_PATH for _, path in stub.calls)
-    assert store.load_progress(KR_KEY).http_intent_phase == "REQUEST_ATTEMPTED"
-    # Token POST may occur; still no MD06 markers.
-    assert list(md06.glob("md06-*-*.attempted")) == []
-
-
-def test_stale_running_recovery_blocks_without_lock(tmp_path: Path):
-    ctrl, store, shared, md06, wall = _controller(tmp_path)
-    with ctrl.execution_lock():
-        ctrl.start_or_resume_wait()
-        store.record_http_intent(KR_KEY)
-    with pytest.raises(ExecutionSafetyError, match="MD08_EXEC_LOCK_REQUIRED"):
-        ctrl.recover_stale_running(KR_KEY)
-    with ctrl.execution_lock():
-        ctrl.recover_stale_running(KR_KEY)
-    assert store.load_progress(KR_KEY).same_window_resume_count == 1

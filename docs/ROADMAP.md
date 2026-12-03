@@ -555,7 +555,8 @@ Figma Make 시안 승인 이후에만 `AGENTS.md`와 `docs/API_CONTRACT.md`를 �
 - [x] **MD08B1** PR #55 merged `main@388480f` (reported hosted CI success on that lineage).
 
 ## MD08C1 long-history execution safety (2026-12-03)
-- [x] Default-OFF execution safety controller: real MD06 collector flock (no markers) + KisSharedState; lock order/timeout/release; dual-market TZ/DST/window/timer revalidation; MD06 headroom; under-flock pre-HTTP; durable HTTP intent; wait vs HTTP replay max 3 + peer isolation; stale RUNNING recovery under exec lock; approval/cancel gates — `backend/app/md08_execution_safety.py`, `docs/MD08C1_EXECUTION_SAFETY.md`.
-- [x] Synthetic tests (clock/ledger/schedule/transport + temp lock/state) + B1/B2 regressions. **Verified = execution-safety control; ops wiring unverified.**
+- [x] Default-OFF execution safety controller: real MD06 collector flock (no markers) + KisSharedState; lock order/timeout/release; dual-market TZ/DST/window/timer revalidation; MD06 headroom; durable HTTP intent; wait vs HTTP replay max 3 + peer isolation; stale RUNNING recovery under exec lock; approval/cancel gates — `backend/app/md08_execution_safety.py`, `docs/MD08C1_EXECUTION_SAFETY.md`.
+- [x] Safety review: advisory preflight vs in-flock `HttpCriticalGate` (token+quote); INTENT clear rules; intent-only replay burns; bounded slice/deadline/timeout; bound RAW daily request; schema `MD08C1_PROGRESS_V1`; MD05 concurrency tests.
+- [x] Synthetic tests (clock/ledger/schedule/transport + temp lock/state) + B1/B2/MD06/SIG03A–C regressions. **Verified = execution-safety control; ops wiring unverified.**
 - [ ] MD08C2/C3 default-off gated collector CLI/API wiring on top of C1 (still no live collect by merge alone).
 - [ ] MiniPC 1Y pilot collect; 3Y/5Y / more instruments; SIG03 input-bound extension — each separate explicit approval. No cap relaxation or trade/alert enablement by default.
