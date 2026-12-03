@@ -2,9 +2,9 @@
 
 Read-only: ``plan`` (preview), ``status``.
 Mutating: ``plan-create``, ``start``, ``pause``, ``resume``, ``recover``,
-``cancel``, ``collect-window`` (supervisor-isolated only).
+``cancel``, ``collect-window`` (supervisor-isolated + inherited FD only).
 
-Live collect requires ``--isolated`` supervisor → worker with permit.
+Live collect requires ``--isolated`` supervisor → worker with sealed permit FD.
 ``--isolated`` never overwrites a pre-set mismatched ``FOLIOSENTRY_MD08_OWNER_APPROVAL_ID``.
 """
 from __future__ import annotations
@@ -18,12 +18,13 @@ from typing import Callable
 
 from sqlalchemy.orm import Session
 
-from app.kis_readonly import KisCredentials
+from app.kis_readonly import TOKEN_PATH, KisCredentials
 from app.md08_collector_runtime import (
     ENV_OPS_LIVE_HTTPS,
     ENV_OWNER_APPROVAL_ID,
-    ENV_SUPERVISOR_PERMIT,
+    ENV_SUPERVISOR_FD,
     ENV_SYNTHETIC_INTEGRATION,
+    ENV_SYNTHETIC_SQLITE,
     PILOT_SCOPE,
     RuntimeErrorCode,
     build_ops_bundle,
@@ -31,13 +32,13 @@ from app.md08_collector_runtime import (
     collect_one_window_ops,
     create_pilot_job,
     merge_isolated_env,
-    mint_supervisor_permit,
     preview_pilot_plan,
     require_private_progress_dir,
     require_supervisor_permit,
     resolve_hard_timeout_seconds,
     run_isolated_worker,
     safe_status_line,
+    seal_supervisor_channel,
     verify_runtime_gates,
     worker_argv_for_command,
 )
@@ -54,6 +55,26 @@ READ_ONLY = frozenset({"plan", "status"})
 MUTATING = frozenset({
     "plan-create", "start", "pause", "resume", "recover", "cancel", "collect-window",
 })
+
+
+class _SyntheticEmptyTransport:
+    """In-process/subprocess synthetic transport — zero network outbound."""
+
+    md08c2_synthetic_transport = True
+    md08c2_cancellable = True
+    calls: list[tuple[str, str]]
+
+    def __init__(self) -> None:
+        self.calls = []
+
+    def cancel_in_flight(self) -> None:
+        return None
+
+    def __call__(self, method, path, headers, params=None, body=None):
+        self.calls.append((method, path))
+        if path == TOKEN_PATH:
+            return {"access_token": "synthetic-token-123456", "expires_in": 86400}
+        return {"rt_cd": "0", "output2": []}
 
 
 def _default_md06_dir() -> Path:
@@ -76,7 +97,20 @@ def _print_code(code: str, exit_code: int = 1) -> int:
 
 
 def _session_factory_from_env() -> Callable[[], Session]:
+    from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
+
+    synth = os.environ.get(ENV_SYNTHETIC_SQLITE, "").strip()
+    if synth:
+        if os.environ.get(ENV_SYNTHETIC_INTEGRATION, "").strip().lower() != "yes":
+            raise RuntimeErrorCode("MD08_C3_SYNTHETIC_SQLITE_WITHOUT_INTEGRATION")
+        if ops_live_https_authorized():
+            raise RuntimeErrorCode("MD08_C3_SYNTHETIC_LIVE_MIX_FORBIDDEN")
+        path = Path(synth)
+        if not path.is_absolute():
+            raise RuntimeErrorCode("MD08_C3_SYNTHETIC_SQLITE_PATH_INVALID")
+        engine = create_engine(f"sqlite:///{path}")
+        return sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
     from app.database import get_engine
 
@@ -111,23 +145,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--hard-timeout-seconds",
         type=float,
         default=0.0,
-        help=f"Override hard timeout (clamped; cannot exceed MD06 headroom cap)",
+        help="Override hard timeout (clamped; cannot exceed MD06 headroom cap)",
     )
     parser.add_argument(
         "--appkey-file",
         default="",
-        help="Absolute 0600 KIS appkey path (collect-window worker only)",
+        help="Absolute 0600 KIS appkey path (live collect-window worker only)",
     )
     parser.add_argument(
         "--appsecret-file",
         default="",
-        help="Absolute 0600 KIS appsecret path (collect-window worker only)",
+        help="Absolute 0600 KIS appsecret path (live collect-window worker only)",
     )
     return parser
 
 
 def _resolve_approval_id(args_approval: str) -> str:
-    """CLI --approval-id wins for identity checks; env must match if both set."""
     cli_id = (args_approval or "").strip()
     env_id = os.environ.get(ENV_OWNER_APPROVAL_ID, "").strip()
     if not cli_id and not env_id:
@@ -172,7 +205,6 @@ def main(argv: list[str] | None = None) -> int:
 
     if command in MUTATING and command != "plan-create":
         if os.environ.get(ENV_ENABLED, "no").strip().lower() != "yes":
-            # plan-create also mutating but allowed to set up job while disabled? No — require enabled for all mutate except we allow plan-create with confirm for setup. Review: mutating needs approval check. Keep enabled for live cmds; plan-create needs enabled too for consistency with gates.
             if command != "plan-create":
                 return _print_code("MD08_C3_DISABLED")
 
@@ -183,15 +215,19 @@ def main(argv: list[str] | None = None) -> int:
                 args.hard_timeout_seconds if args.hard_timeout_seconds > 0 else None
             )
         except (RuntimeErrorCode, ProcessIsolationError, ValueError) as exc:
-            return _print_code(str(exc) if str(exc).startswith("MD08_") else "MD08_C3_HARD_TIMEOUT_INVALID")
+            return _print_code(
+                str(exc) if str(exc).startswith("MD08_") else "MD08_C3_HARD_TIMEOUT_INVALID"
+            )
 
         synthetic = (
             command == "collect-window"
             and os.environ.get(ENV_SYNTHETIC_INTEGRATION, "").strip().lower() == "yes"
         )
         try:
-            permit = mint_supervisor_permit(approval=approval, allow_synthetic=synthetic)
-            env = merge_isolated_env(os.environ, approval=approval, permit=permit)
+            channel = seal_supervisor_channel(
+                approval=approval, allow_synthetic=synthetic,
+            )
+            env = merge_isolated_env(os.environ, approval=approval, channel=channel)
         except RuntimeErrorCode as exc:
             return _print_code(str(exc))
 
@@ -213,11 +249,11 @@ def main(argv: list[str] | None = None) -> int:
                 worker_argv_for_command(*child_args),
                 hard_timeout_seconds=timeout,
                 env=env,
+                pass_fds=(channel.read_fd,),
             )
         except (RuntimeErrorCode, ProcessIsolationError) as exc:
             return _print_code(str(exc))
         if result.stdout:
-            # Only echo MD08C3_* lines.
             for line in result.stdout.splitlines():
                 if line.startswith("MD08C3_"):
                     print(line)
@@ -226,11 +262,10 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         return result.exit_code
 
-    # collect-window without --isolated is forbidden (supervisor required).
+    # collect-window without --isolated requires inherited supervisor FD.
     if command == "collect-window" and not args.isolated:
-        # Worker child arrives here with supervisor permit in env (no --isolated flag).
-        if not os.environ.get(ENV_SUPERVISOR_PERMIT, "").strip():
-            return _print_code("MD08_C3_SUPERVISOR_REQUIRED")
+        if not os.environ.get(ENV_SUPERVISOR_FD, "").strip():
+            return _print_code("MD08_C3_SUPERVISOR_FD_REQUIRED")
 
     try:
         if command == "plan":
@@ -333,13 +368,25 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"MD08C3_STATUS={job.state} RECOVER={key}")
                 return 0
 
-            # collect-window worker (must have supervisor permit).
+            # collect-window worker — FD-adopted permit required.
             permit = require_supervisor_permit(None, approval=approval)
             job = bundle.progress.load_job()
             if job.approval_id != approval.approval_id:
                 return _print_code("MD08_C3_JOB_APPROVAL_MISMATCH")
             if permit.allow_synthetic:
-                return _print_code("MD08_C3_SYNTHETIC_WORKER_USE_TEST_HARNESS")
+                if ops_live_https_authorized():
+                    return _print_code("MD08_C3_SYNTHETIC_LIVE_MIX_FORBIDDEN")
+                transport = _SyntheticEmptyTransport()
+                credentials = KisCredentials("synthetic-appkey", "synthetic-appsecret")
+                result = collect_one_window_ops(
+                    bundle, key, credentials=credentials,
+                    supervisor_permit=permit, transport=transport,
+                )
+                print(
+                    f"MD08C3_STATUS={result.outcome} KEY={key} "
+                    f"I={result.inserted} U={result.unchanged} SYNTHETIC=yes"
+                )
+                return 0
             if not ops_live_https_authorized():
                 return _print_code("MD08_C3_OPS_LIVE_NOT_AUTHORIZED")
             if not args.appkey_file or not args.appsecret_file:

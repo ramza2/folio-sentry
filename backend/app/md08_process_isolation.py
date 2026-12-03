@@ -19,7 +19,7 @@ from typing import Callable, Literal, Mapping, Sequence
 
 from app.md08_execution_safety import MD06_HEADROOM_SECONDS
 
-POLICY_VERSION = "MD08C3_PROCESS_ISOLATION_V2"
+POLICY_VERSION = "MD08C3_PROCESS_ISOLATION_V3"
 # Must leave MD06 headroom; user override cannot expand past this ceiling.
 MAX_HARD_TIMEOUT_SECONDS = min(90.0, float(MD06_HEADROOM_SECONDS) - 30.0)
 DEFAULT_HARD_TIMEOUT_SECONDS = min(60.0, MAX_HARD_TIMEOUT_SECONDS)
@@ -29,7 +29,12 @@ DEFAULT_KILL_WAIT_SECONDS = 10.0
 MAX_KILL_WAIT_SECONDS = 15.0
 MAX_STDOUT_BYTES = 64 * 1024
 C3_PROCESS_HARD_TIMEOUT_IMPLEMENTED: Literal[True] = True
+# Full cgroup containment is NOT proven in Cloud CI — MiniPC preflight required.
+C3_CGROUP_CONTAINMENT_VERIFIED_IN_CLOUD: Literal[False] = False
+C3_MINIPC_CGROUP_PREFLIGHT_REQUIRED: Literal[True] = True
 _PR_SET_PDEATHSIG = 1
+# Child exits with this code from preexec if PR_SET_PDEATHSIG fails (fail closed).
+PDEATHSIG_SETUP_FAILED_EXIT = 79
 
 
 class ProcessIsolationError(RuntimeError):
@@ -149,13 +154,13 @@ def _process_group_has_members(pgid: int, *, exclude_pid: int | None = None) -> 
 
 
 def _install_pdeathsig() -> bool:
-    """Request SIGKILL when parent dies (Linux). Best-effort."""
+    """Request SIGKILL when parent dies (Linux). Fail closed on error."""
     try:
         import ctypes
         libc = ctypes.CDLL("libc.so.6", use_errno=True)
         if libc.prctl(_PR_SET_PDEATHSIG, int(signal.SIGKILL)) != 0:
             return False
-        # If parent already died between fork and prctl, exit.
+        # Parent-death race between fork and prctl: if already reparented, die.
         if os.getppid() == 1:
             os.kill(os.getpid(), signal.SIGKILL)
         return True
@@ -164,7 +169,9 @@ def _install_pdeathsig() -> bool:
 
 
 def _preexec_child() -> None:
-    _install_pdeathsig()
+    # Fail closed: do not exec worker without parent-death binding.
+    if not _install_pdeathsig():
+        os._exit(PDEATHSIG_SETUP_FAILED_EXIT)
 
 
 def _drain_stdout(
@@ -207,12 +214,14 @@ def run_with_hard_timeout(
     sleeper: Callable[[float], None] = time.sleep,
     new_session: bool = True,
     max_stdout_bytes: int = MAX_STDOUT_BYTES,
+    pass_fds: Sequence[int] = (),
+    require_pdeathsig: bool = True,
 ) -> ProcessRunResult:
     """Spawn child in its own session/process group; enforce hard timeout.
 
     On overrun or parent signal: SIGTERM process group → grace → SIGKILL →
     wait until group (incl. descendants) exits. Raises if group cannot be
-    confirmed dead (flock safety).
+    confirmed dead (flock safety). PDEATHSIG setup failure fail-closes.
     """
     timeout = clamp_hard_timeout_seconds(hard_timeout_seconds)
     grace = clamp_term_grace_seconds(term_grace_seconds)
@@ -221,6 +230,9 @@ def run_with_hard_timeout(
         raise ProcessIsolationError("MD08_C3_STDOUT_LIMIT_INVALID")
     if not argv or not all(isinstance(a, str) and a for a in argv):
         raise ProcessIsolationError("MD08_C3_ARGV_INVALID")
+    fds = tuple(int(f) for f in pass_fds)
+    if any(f < 0 for f in fds):
+        raise ProcessIsolationError("MD08_C3_PASS_FDS_INVALID")
 
     popen_kwargs: dict[str, object] = {
         "stdout": subprocess.PIPE,
@@ -228,12 +240,21 @@ def run_with_hard_timeout(
         "text": True,
         "env": dict(env) if env is not None else None,
         "cwd": cwd,
-        "preexec_fn": _preexec_child if new_session else None,
+        "close_fds": True,
+        "pass_fds": fds,
     }
     if new_session:
         popen_kwargs["start_new_session"] = True
+    if require_pdeathsig:
+        popen_kwargs["preexec_fn"] = _preexec_child
 
     proc = subprocess.Popen(list(argv), **popen_kwargs)  # type: ignore[arg-type]
+    # Parent must close its copies of passed FDs after spawn.
+    for fd in fds:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
     pid = proc.pid
     try:
         pgid = os.getpgid(pid) if new_session else pid
@@ -354,6 +375,9 @@ def run_with_hard_timeout(
                 if parent_signal is not None:
                     timed_out = True
                     return _escalate_and_reap()
+                if code == PDEATHSIG_SETUP_FAILED_EXIT and require_pdeathsig:
+                    drain.join(timeout=1.0)
+                    raise ProcessIsolationError("MD08_C3_PDEATHSIG_SETUP_FAILED")
                 # Child exited — still confirm no descendants remain in the group.
                 drain.join(timeout=2.0)
                 # Give the kernel a moment to reparent/reap.
@@ -373,7 +397,7 @@ def run_with_hard_timeout(
                     status_code=status,
                     parent_signal=None,
                     stdout_truncated=bool(stdout_box.get("truncated")),
-                    pdeathsig_requested=True,
+                    pdeathsig_requested=require_pdeathsig,
                 )
         return _escalate_and_reap()
     finally:
@@ -398,6 +422,8 @@ def python_module_argv(module: str, *args: str) -> list[str]:
 
 
 __all__ = (
+    "C3_CGROUP_CONTAINMENT_VERIFIED_IN_CLOUD",
+    "C3_MINIPC_CGROUP_PREFLIGHT_REQUIRED",
     "C3_PROCESS_HARD_TIMEOUT_IMPLEMENTED",
     "DEFAULT_HARD_TIMEOUT_SECONDS",
     "DEFAULT_KILL_WAIT_SECONDS",
@@ -406,6 +432,7 @@ __all__ = (
     "MAX_KILL_WAIT_SECONDS",
     "MAX_STDOUT_BYTES",
     "MAX_TERM_GRACE_SECONDS",
+    "PDEATHSIG_SETUP_FAILED_EXIT",
     "POLICY_VERSION",
     "ProcessIsolationError",
     "ProcessRunResult",

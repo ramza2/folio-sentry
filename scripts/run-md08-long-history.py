@@ -3,14 +3,21 @@
 
 Always routes mutating collect through ``--isolated`` so the in-container CLI
 supervises a worker process group. Outer ``timeout(1)`` and inner MD08 hard
-timeout both target process groups (timeout uses its own group; CLI isolation
-uses start_new_session). Caps align with MD06 headroom — no unbounded override.
+timeout both target process groups. Caps align with MD06 headroom.
 
+MD06 timer/service/next-fire observation is delivered via the existing private
+MD06 shared-state directory file ``md06-host-observation.json`` (host writes,
+container reads). This wrapper does not invent facts; it only forwards a
+pre-written private observation file when present. Live systemd collection and
+cgroup containment remain MiniPC read-only preflight items.
+
+Credential files use the existing absolute 0600 KIS secret paths.
 Live HTTPS remains gated by separate private env approval.
 """
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -25,14 +32,17 @@ COMMANDS = (
     "plan", "plan-create", "status", "start", "pause", "resume", "recover", "cancel",
     "collect-window",
 )
-# Inner MD08 hard timeout max is 90s (< MD06 headroom 120). Outer timeout covers
-# supervisor + TERM/KILL grace so docker-exec leftovers do not outlive the host.
 INNER_HARD_TIMEOUT_SEC = 90
 TERM_GRACE_SEC = 5
 KILL_WAIT_SEC = 15
 WRAPPER_EXEC_TIMEOUT_SEC = INNER_HARD_TIMEOUT_SEC + TERM_GRACE_SEC + KILL_WAIT_SEC + 30
 HOST_CLIENT_TIMEOUT_SEC = WRAPPER_EXEC_TIMEOUT_SEC + 30
 ISOLATED_COMMANDS = frozenset({"start", "collect-window"})
+OBS_SCHEMA = "MD08C3_MD06_OBS_FILE_V1"
+OBS_NAME = "md06-host-observation.json"
+# Existing KIS secret path contract (docs/KIS_FIRST_READONLY_PROBE.md).
+KIS_APPKEY_NAME = "kis_appkey"
+KIS_APPSECRET_NAME = "kis_appsecret"
 
 
 def private(info, kind, mode):
@@ -48,7 +58,6 @@ def read_config(directory: Path) -> dict:
         info = os.fstat(stream.fileno())
         if not private(info, stat.S_ISREG, 0o600) or info.st_nlink != 1 or info.st_size > 4096:
             raise ValueError("UNSAFE_CONFIG")
-        import json
         data = json.load(stream)
     keys = {"enabled", "allow_new_token", "ops_live_https", "backend_image", "approval_id"}
     if not isinstance(data, dict) or set(data) != keys:
@@ -60,6 +69,32 @@ def read_config(directory: Path) -> dict:
     if not isinstance(data["approval_id"], str) or not data["approval_id"]:
         raise ValueError("INVALID_APPROVAL")
     return data
+
+
+def validate_observation_file(path: Path) -> Path:
+    """Reuse MD06 shared-state privacy contract; require both markets + schema."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not private(info, stat.S_ISREG, 0o600) or info.st_nlink != 1 or info.st_size > 16_384:
+            raise ValueError("UNSAFE_OBS_FILE")
+        data = json.load(stream)
+    if not isinstance(data, dict) or data.get("schema") != OBS_SCHEMA:
+        raise ValueError("INVALID_OBS_SCHEMA")
+    if "KR" not in data or "US" not in data or "written_at" not in data:
+        raise ValueError("INVALID_OBS_MARKETS")
+    return path
+
+
+def validate_secret_file(path: Path) -> Path:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if not private(info, stat.S_ISREG, 0o600) or (info.st_mode & 0o077):
+            raise ValueError("UNSAFE_SECRET_FILE")
+    finally:
+        os.close(fd)
+    return path
 
 
 def docker(args, timeout=None):
@@ -91,7 +126,6 @@ def main(argv=None) -> int:
     if not config["enabled"]:
         print("MD08C3_STATUS=DISABLED")
         return 2
-    # Do not overwrite a pre-set mismatched approval env on the host.
     existing = os.environ.get("FOLIOSENTRY_MD08_OWNER_APPROVAL_ID", "").strip()
     if existing and existing != config["approval_id"]:
         print("MD08C3_ERROR=MD08_C3_ISOLATED_APPROVAL_ENV_CONFLICT")
@@ -114,6 +148,23 @@ def main(argv=None) -> int:
         print("MD08C3_ERROR=BACKEND_IDENTITY_MISMATCH")
         return 1
 
+    # Observation delivery: existing MD06 shared-state dir on host (already mounted).
+    kis_shared = directory / "kis-shared"
+    obs_host = kis_shared / OBS_NAME
+    env_extra: list[str] = []
+    if obs_host.exists():
+        try:
+            validate_observation_file(obs_host)
+        except (OSError, ValueError) as exc:
+            print(f"MD08C3_ERROR={exc}")
+            return 1
+        # Container path convention matches FOLIOSENTRY_MD06_STATE_DIR default.
+        env_extra.extend([
+            "-e",
+            "FOLIOSENTRY_MD08_MD06_OBSERVATION_FILE="
+            f"/var/foliosentry/kis-shared/{OBS_NAME}",
+        ])
+
     cli = [
         "python", "-m", "app.md08_collector_cli", args.command,
         "--approval-id", config["approval_id"],
@@ -129,6 +180,21 @@ def main(argv=None) -> int:
         cli.extend(["--instrument", args.instrument])
     if args.target_end:
         cli.extend(["--target-end", args.target_end])
+    if args.command == "collect-window" and config["ops_live_https"]:
+        # Existing secret path policy — never invent alternate credential stores.
+        appkey = directory / KIS_APPKEY_NAME
+        appsecret = directory / KIS_APPSECRET_NAME
+        try:
+            validate_secret_file(appkey)
+            validate_secret_file(appsecret)
+        except (OSError, ValueError) as exc:
+            print(f"MD08C3_ERROR={exc}")
+            return 1
+        # Paths inside the container must match existing RO binds (MiniPC preflight).
+        cli.extend([
+            "--appkey-file", f"/run/foliosentry/secrets/{KIS_APPKEY_NAME}",
+            "--appsecret-file", f"/run/foliosentry/secrets/{KIS_APPSECRET_NAME}",
+        ])
 
     cmd = [
         "exec", "--user", expected_user,
@@ -139,9 +205,8 @@ def main(argv=None) -> int:
         + ("yes" if config["ops_live_https"] else "no"),
         "-e", f"FOLIOSENTRY_MD08_OWNER_APPROVAL_ID={config['approval_id']}",
         "-e", f"FOLIOSENTRY_MD08_PROCESS_HARD_TIMEOUT_SECONDS={INNER_HARD_TIMEOUT_SEC}",
+        *env_extra,
         cid,
-        # timeout(1) sends signals to its process group; CLI --isolated uses a
-        # nested new session for the worker — both must exit before we return.
         "timeout", f"--kill-after={KILL_WAIT_SEC}s", f"{WRAPPER_EXEC_TIMEOUT_SEC}s",
         *cli,
     ]

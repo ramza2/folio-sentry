@@ -38,11 +38,15 @@ from app.md08_long_history_planner import (
 )
 from app.portfolio_models import Instrument, TrackedInstrument
 
-POLICY_VERSION = "MD08C3_MD06_OBSERVE_V2"
+POLICY_VERSION = "MD08C3_MD06_OBSERVE_V3"
 DEFAULT_STATUS_MAX_AGE = timedelta(hours=36)
 # Real-time timer/service observation must be fresh (seconds), not 36h.
 DEFAULT_OBSERVATION_MAX_AGE = timedelta(seconds=60)
 SCHEDULE_KEYS = frozenset({"enabled", "allow_new_token", "backend_image"})
+# Host→container delivery reuses the existing private MD06 state directory.
+HOST_OBSERVATION_FILENAME = "md06-host-observation.json"
+HOST_OBSERVATION_SCHEMA = "MD08C3_MD06_OBS_FILE_V1"
+ENV_MD06_OBSERVATION_FILE = "FOLIOSENTRY_MD08_MD06_OBSERVATION_FILE"
 
 
 class Md06ObservationError(RuntimeError):
@@ -257,6 +261,182 @@ def count_active_tracked_targets(
         session.close()
 
 
+def _facts_to_dict(facts: SystemdTimerFacts) -> dict[str, object]:
+    return {
+        "market": facts.market,
+        "timer_active": facts.timer_active,
+        "service_active": facts.service_active,
+        "next_fire_at": (
+            facts.next_fire_at.isoformat() if facts.next_fire_at is not None else None
+        ),
+        "unit_file_state": facts.unit_file_state,
+        "observed_at": facts.observed_at.isoformat(),
+        "clarity": facts.clarity,
+    }
+
+
+def _facts_from_dict(data: object, *, market: Literal["KR", "US"]) -> SystemdTimerFacts:
+    if not isinstance(data, dict):
+        raise Md06ObservationError("MD08_C3_OBS_FILE_INVALID")
+    if data.get("market") != market:
+        raise Md06ObservationError("MD08_C3_OBS_FILE_MARKET_MISMATCH")
+    clarity = data.get("clarity")
+    if clarity not in ("KNOWN", "UNCLEAR"):
+        raise Md06ObservationError("MD08_C3_OBS_FILE_INVALID")
+    unit = data.get("unit_file_state")
+    if not isinstance(unit, str):
+        raise Md06ObservationError("MD08_C3_OBS_FILE_INVALID")
+    for key in ("timer_active", "service_active"):
+        if type(data.get(key)) is not bool:
+            raise Md06ObservationError("MD08_C3_OBS_FILE_INVALID")
+    observed_raw = data.get("observed_at")
+    if not isinstance(observed_raw, str):
+        raise Md06ObservationError("MD08_C3_OBS_FILE_INVALID")
+    try:
+        observed = datetime.fromisoformat(observed_raw)
+    except ValueError as exc:
+        raise Md06ObservationError("MD08_C3_OBS_FILE_INVALID") from exc
+    if observed.tzinfo is None or observed.utcoffset() is None:
+        raise Md06ObservationError("MD08_C3_OBS_FILE_INVALID")
+    next_raw = data.get("next_fire_at")
+    next_fire: datetime | None
+    if next_raw is None:
+        next_fire = None
+    elif isinstance(next_raw, str):
+        try:
+            next_fire = datetime.fromisoformat(next_raw)
+        except ValueError as exc:
+            raise Md06ObservationError("MD08_C3_OBS_FILE_INVALID") from exc
+        if next_fire.tzinfo is None or next_fire.utcoffset() is None:
+            raise Md06ObservationError("MD08_C3_OBS_FILE_INVALID")
+    else:
+        raise Md06ObservationError("MD08_C3_OBS_FILE_INVALID")
+    return SystemdTimerFacts(
+        market=market,
+        timer_active=bool(data["timer_active"]),
+        service_active=bool(data["service_active"]),
+        next_fire_at=next_fire,
+        unit_file_state=unit,
+        observed_at=observed,
+        clarity=clarity,  # type: ignore[arg-type]
+    )
+
+
+def write_md06_host_observation_file(
+    path: Path,
+    *,
+    kr: SystemdTimerFacts,
+    us: SystemdTimerFacts,
+    written_at: datetime,
+) -> Path:
+    """Atomically write dual-market observation into a private 0600 file."""
+    if not isinstance(path, Path) or not path.is_absolute():
+        raise Md06ObservationError("MD08_C3_OBS_PATH_INVALID")
+    written = _require_aware(written_at)
+    if kr.market != "KR" or us.market != "US":
+        raise Md06ObservationError("MD08_C3_OBS_FILE_MARKET_MISMATCH")
+    parent = path.parent
+    validate_shared_state_directory(parent)
+    payload = {
+        "schema": HOST_OBSERVATION_SCHEMA,
+        "written_at": written.isoformat(),
+        "KR": _facts_to_dict(kr),
+        "US": _facts_to_dict(us),
+    }
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    if len(raw) > 16_384:
+        raise Md06ObservationError("MD08_C3_OBS_FILE_TOO_LARGE")
+    tmp = parent / f".{path.name}.tmp.{os.getpid()}"
+    fd = os.open(
+        tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+    )
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+        os.chmod(path, 0o600)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def read_md06_host_observation_file(
+    path: Path,
+    *,
+    now: datetime,
+    max_age: timedelta = DEFAULT_OBSERVATION_MAX_AGE,
+) -> tuple[SystemdTimerFacts, SystemdTimerFacts]:
+    """Read host-delivered observation; freshness/perms/both markets required."""
+    if not isinstance(path, Path) or not path.is_absolute():
+        raise Md06ObservationError("MD08_C3_OBS_PATH_INVALID")
+    now_a = _require_aware(now)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        raise Md06ObservationError("MD08_C3_OBS_FILE_MISSING") from exc
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not _private(info, stat.S_ISREG, 0o600) or info.st_nlink != 1:
+            raise Md06ObservationError("MD08_C3_OBS_FILE_PERMS_INVALID")
+        if info.st_size > 16_384:
+            raise Md06ObservationError("MD08_C3_OBS_FILE_TOO_LARGE")
+        try:
+            data = json.load(stream)
+        except (ValueError, UnicodeError) as exc:
+            raise Md06ObservationError("MD08_C3_OBS_FILE_INVALID") from exc
+    if not isinstance(data, dict) or data.get("schema") != HOST_OBSERVATION_SCHEMA:
+        raise Md06ObservationError("MD08_C3_OBS_FILE_INVALID")
+    written_raw = data.get("written_at")
+    if not isinstance(written_raw, str):
+        raise Md06ObservationError("MD08_C3_OBS_FILE_INVALID")
+    try:
+        written = datetime.fromisoformat(written_raw)
+    except ValueError as exc:
+        raise Md06ObservationError("MD08_C3_OBS_FILE_INVALID") from exc
+    if written.tzinfo is None or written.utcoffset() is None:
+        raise Md06ObservationError("MD08_C3_OBS_FILE_INVALID")
+    age = now_a - written
+    if age < timedelta(0) or age > max_age:
+        raise Md06ObservationError("MD08_C3_OBS_FILE_STALE")
+    if "KR" not in data or "US" not in data:
+        raise Md06ObservationError("MD08_C3_OBS_FILE_MARKETS_INCOMPLETE")
+    kr = _facts_from_dict(data["KR"], market="KR")
+    us = _facts_from_dict(data["US"], market="US")
+    # Per-market observed_at must also be fresh.
+    for facts in (kr, us):
+        f_age = now_a - _require_aware(facts.observed_at)
+        if f_age < timedelta(0) or f_age > max_age:
+            raise Md06ObservationError("MD08_C3_OBS_FILE_STALE")
+    return kr, us
+
+
+def resolve_host_observation_path(state_directory: Path) -> Path:
+    """Default path inside the existing private MD06 state directory."""
+    override = os.environ.get(ENV_MD06_OBSERVATION_FILE, "").strip()
+    if override:
+        path = Path(override)
+        if not path.is_absolute():
+            raise Md06ObservationError("MD08_C3_OBS_PATH_INVALID")
+        return path
+    return validate_shared_state_directory(state_directory) / HOST_OBSERVATION_FILENAME
+
+
+def load_timer_facts_from_host_delivery(
+    state_directory: Path,
+    *,
+    now: datetime,
+    max_age: timedelta = DEFAULT_OBSERVATION_MAX_AGE,
+) -> tuple[SystemdTimerFacts, SystemdTimerFacts]:
+    path = resolve_host_observation_path(state_directory)
+    return read_md06_host_observation_file(path, now=now, max_age=max_age)
+
+
 class Md06RealtimeScheduleProvider:
     """Build dual-market ScheduleProvider inputs from real host observations."""
 
@@ -273,13 +453,23 @@ class Md06RealtimeScheduleProvider:
         observation_max_age: timedelta = DEFAULT_OBSERVATION_MAX_AGE,
     ):
         self._dir = validate_shared_state_directory(state_directory)
-        self._timer_facts = timer_facts
         self._targets = active_target_counts or (lambda: (0, 0))
         self._self_holds = self_holds_lock or (lambda: False)
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._require_config = bool(require_schedule_config)
         self._status_max_age = status_max_age
         self._observation_max_age = observation_max_age
+        # Default ops provider: host-delivered observation file in MD06 state dir.
+        if timer_facts is None:
+            def _from_host() -> tuple[SystemdTimerFacts, SystemdTimerFacts]:
+                return load_timer_facts_from_host_delivery(
+                    self._dir,
+                    now=self._now(),
+                    max_age=self._observation_max_age,
+                )
+            self._timer_facts = _from_host
+        else:
+            self._timer_facts = timer_facts
 
     def _unclear(self, market: Literal["KR", "US"], now: datetime) -> Md06ScheduleInput:
         return observe_md06_schedule(
@@ -420,17 +610,24 @@ def synthetic_quiet_facts(
 __all__ = (
     "DEFAULT_OBSERVATION_MAX_AGE",
     "DEFAULT_STATUS_MAX_AGE",
+    "ENV_MD06_OBSERVATION_FILE",
+    "HOST_OBSERVATION_FILENAME",
+    "HOST_OBSERVATION_SCHEMA",
     "POLICY_VERSION",
     "Md06ObservationError",
     "Md06RealtimeScheduleProvider",
     "Md06StatusSnapshot",
     "SystemdTimerFacts",
     "count_active_tracked_targets",
+    "load_timer_facts_from_host_delivery",
     "next_scheduled_fire",
     "probe_md06_collector_lock_held_by_other",
+    "read_md06_host_observation_file",
     "read_md06_last_status",
     "read_md06_schedule_config",
+    "resolve_host_observation_path",
     "synthetic_quiet_facts",
     "validate_next_fire",
     "validate_shared_state_directory",
+    "write_md06_host_observation_file",
 )

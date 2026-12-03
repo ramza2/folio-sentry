@@ -31,7 +31,7 @@ from app.md08_execution_safety import bind_raw_daily_request
 from app.md08_long_history_planner import CalendarWindow
 from app.md08_progress_store import instrument_key
 
-POLICY_VERSION = "MD08C3_HTTPS_ADAPTER_V1"
+POLICY_VERSION = "MD08C3_HTTPS_ADAPTER_V2"
 KIS_HOSTNAME = "openapi.koreainvestment.com"
 KIS_PORT = 9443
 # Long-history allowlist: token + KR/US daily only (no current-price paths).
@@ -44,7 +44,12 @@ DEFAULT_CONNECT_TIMEOUT_SECONDS = 5.0
 DEFAULT_RESPONSE_TIMEOUT_SECONDS = 10.0
 DEFAULT_BODY_TIMEOUT_SECONDS = 10.0
 DEFAULT_OVERALL_TIMEOUT_SECONDS = 15.0
-PHASE_TIMEOUTS_ENFORCED: Literal[True] = True
+# Absolute phase *budgets* are applied via socket settimeout + monotonic
+# remaining checks. This is NOT a proven kernel-level mid-read hard cut
+# independent of the socket stack — do not claim phase hard-timeout PASS.
+PHASE_BUDGETS_APPLIED: Literal[True] = True
+PHASE_KERNEL_HARD_CUT_VERIFIED: Literal[False] = False
+PHASE_TIMEOUTS_ENFORCED: Literal[True] = True  # budgets + overall deadline checks
 
 
 class HttpsAdapterError(RuntimeError):
@@ -332,6 +337,8 @@ __all__ = (
     "KIS_HOSTNAME",
     "KIS_PORT",
     "MD08_ALLOWED_CALLS",
+    "PHASE_BUDGETS_APPLIED",
+    "PHASE_KERNEL_HARD_CUT_VERIFIED",
     "PHASE_TIMEOUTS_ENFORCED",
     "POLICY_VERSION",
     "HttpsAdapterError",

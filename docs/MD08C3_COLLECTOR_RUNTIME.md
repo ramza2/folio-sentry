@@ -1,12 +1,11 @@
 # MD08C3 — Collector CLI, HTTPS adapter & process safety (default OFF)
 
-Status: **collector CLI + real HTTPS adapter + process hard timeout** (safety
-review remediation V2). Default OFF. No MiniPC ops install/timer registration,
-no live KIS/token by merge, no DB migration, no deploy, no main merge, no trade
-signals/alerts.
+Status: **collector CLI + real HTTPS adapter + process hard timeout** (final
+execution-boundary remediation V3). Default OFF. No MiniPC ops install/timer
+registration, no live KIS/token by merge, no DB migration, no deploy, no main
+merge, no trade signals/alerts.
 
-Base: `main@e87d8b7d2c0713ff6bf0c03e3a2eace0fb9ee08e` (MD08C2 PR **#57** merge;
-reported hosted CI success on that lineage is separate from this Draft).
+Base: `main@e87d8b7d2c0713ff6bf0c03e3a2eace0fb9ee08e` (MD08C2 PR **#57** merge).
 
 Related: `docs/MD08A_LONG_HISTORY_ACQUISITION.md`,
 `docs/MD08B1_LONG_HISTORY_PLANNER.md`, `docs/MD08B2_SIG03_READ_SNAPSHOT.md`,
@@ -16,82 +15,87 @@ Related: `docs/MD08A_LONG_HISTORY_ACQUISITION.md`,
 
 ## What this PR verifies vs what remains unverified
 
-| Verified in MD08C3 (Cloud / synthetic / real local process) | Unverified / deferred |
-|------------------------------------------------------------|------------------------|
-| Live collect **only** via supervisor → `--isolated` worker with minted permit; direct `collect_one_window_ops` without permit rejected; marker/env impostor adapters rejected | Live MiniPC KIS / new token |
-| Process isolation: real subprocess TERM→KILL; descendant-after-child-exit reap; stdout cap; parent SIGTERM; worker flock reclaim; durable intent + explicit recover | Host systemd unit install/activate; OS-enforced cgroup containment beyond `start_new_session` + `PR_SET_PDEATHSIG` |
-| Hard timeout ≤90s (< MD06 120s headroom); grace capped; user/env cannot raise unbounded; host wrapper outer `timeout(1)` + inner isolation both process-group aware | MiniPC host↔container systemd fact delivery (read-only probe separate) |
-| MD06 observation V2: timer **enabled** ≠ service **running**; DB active target counts; missing/stale/unknown/disabled/bad next-fire → UNCLEAR; observation freshness (≤60s) ≠ last-status 36h | Live systemd timer observation on MiniPC |
-| HTTPS adapter: absolute connect/headers/body + overall deadlines; Content-Type required; delayed/trickle timeout via injected factory; cancel closes connection; fixed host/path/TR/RAW/pilot | Real outbound KIS TLS RTT |
-| `plan` = read-only preview; `plan-create` = mutating durable job (confirm + enabled); `--isolated` never overwrites mismatched approval env | Production wrapper enablement |
-| Synthetic supervised path: permit → C1/C2 → empty sqlite commit → advance (no live HTTPS) | Ops activation / first live window |
-| C1/C2/B1/B2/MD05/MD06D/SIG contracts preserved; isolated PG resolve script; workflow step present | Hosted CI result for *this* push (recorded after run) |
+| Verified in MD08C3 (Cloud / synthetic / real local process) | Unverified — **MiniPC read-only preflight required** |
+|------------------------------------------------------------|------------------------------------------------------|
+| Supervisor auth via **inherited sealed pipe FD** (env token length alone rejected); bare permit / arbitrary env / direct live adapter bypass negative tests | Live MiniPC KIS / new token |
+| Process isolation: real subprocess TERM→KILL; descendant reap; stdout cap; parent SIGTERM; parent SIGKILL→PDEATHSIG child death; PDEATHSIG setup fail-closed; worker flock reclaim; durable intent + explicit recover | **Full cgroup containment** (`C3_CGROUP_CONTAINMENT_VERIFIED_IN_CLOUD=False`) |
+| Hard timeout ≤90s (< MD06 120s headroom); host wrapper outer `timeout(1)` + inner isolation | Host systemd unit install/activate |
+| MD06 observation file delivery contract in existing private shared-state dir (`md06-host-observation.json`); freshness/perms/both markets; default ops provider reads it; timer≠service | Live systemd timer/service observation on MiniPC; host↔container mount path confirmation |
+| HTTPS: absolute phase *budgets* + overall deadline via socket timeout + monotonic checks; Content-Type; real loopback delayed/trickle; path/TR/pilot RAW binding. **`PHASE_KERNEL_HARD_CUT_VERIFIED=False`** — do not claim kernel mid-read hard-cut PASS | Real outbound KIS TLS RTT |
+| `plan` preview vs `plan-create`; `--isolated` approval-env conflict guard | Production wrapper enablement |
+| **Real subprocess** CLI→`--isolated`→FD seal→worker→C1/C2→sqlite progress (synthetic transport only; KIS outbound 0) | Ops activation / first live window |
+| C1/C2/B1/B2/MD05/MD06D/SIG contracts preserved; isolated PG resolve; workflow step | — |
 
 **Cloud verification ≠ MiniPC ops wiring.** Merge does not authorize live collection.
 
 ---
 
-## C2 / C3 live-activation gates
+## Supervisor authentication (V3)
 
-| Gate | Owner | Status |
-|------|-------|--------|
-| Finite in-flight transport timeout + cancel/wait-until-exit | MD08C2 | **Implemented** |
-| Process **hard timeout** (TERM→KILL, group exit, MD06 headroom clamp) | **MD08C3** | **Implemented** |
-| Supervisor-only live/synthetic collect | **MD08C3** | **Implemented** |
-| Live `Md08KisHttpsAdapter` / MiniPC enablement | C3 code + **separate ops approval** | **Default blocked** |
-| Runtime env: `FOLIOSENTRY_MD08_LONG_HISTORY_ENABLED=yes` AND `FOLIOSENTRY_MD08_OPS_LIVE_HTTPS_APPROVED=yes` AND non-empty `FOLIOSENTRY_MD08_OWNER_APPROVAL_ID` | Owner | **Not set by this PR** |
-
-`C3_PROCESS_HARD_TIMEOUT_IMPLEMENTED=True`,
-`live_activation_timeouts_ready()→True` when C2+C3 flags hold,
-`LIVE_HTTPS_AUTHORIZED_BY_CONSTANTS_ALONE=False`,
-`ops_live_https_authorized()→False` unless verified envs are present.
-`MAX_HARD_TIMEOUT_SECONDS=90` (< `MD06_HEADROOM_SECONDS=120`).
+1. Supervisor mints a permit and **seals** it into an anonymous pipe.
+2. Child inherits the read FD via `pass_fds`; `FOLIOSENTRY_MD08_C3_SUPERVISOR_FD` names that FD.
+3. Worker **adopts** the permit by reading the pipe (`fd_adopted=True`).
+4. Env token (`FOLIOSENTRY_MD08_C3_SUPERVISOR_PERMIT`) is diagnostic only — **never** sufficient alone.
+5. Hand-built `SupervisorPermit(..., fd_adopted=False)` is rejected.
 
 ---
 
-## Modules
+## Process / PDEATHSIG
 
-| File | Role |
-|------|------|
-| `backend/app/md08_https_adapter.py` | Real KIS HTTPS adapter (phase + overall deadlines) |
-| `backend/app/md08_process_isolation.py` | Process hard timeout TERM→KILL + group/descendant reap |
-| `backend/app/md08_md06_observation.py` | MD06 schedule/timer/service/window observer V2 |
-| `backend/app/md08_instrument_resolve.py` | DB pilot identity via session_factory |
-| `backend/app/md08_collector_runtime.py` | Ops bundle + supervisor permit + plan preview/create |
-| `backend/app/md08_collector_cli.py` | Owner CLI entry |
-| `compose.md08.yml` | Default-off overlay (hard timeout default 90) |
-| `scripts/run-md08-long-history.py` | Host wrapper (not installed; always `--isolated` for collect/start) |
-| `backend/tests/test_md08_collector_runtime.py` | Real process + synthetic supervised tests |
-| `docs/MD08C3_COLLECTOR_RUNTIME.md` | This document |
+- Child `preexec` installs `PR_SET_PDEATHSIG=SIGKILL`; failure → exit `79` →
+  `MD08_C3_PDEATHSIG_SETUP_FAILED` (fail closed).
+- Parent-death race after fork: if `getppid()==1`, child SIGKILLs self.
+- Cloud does **not** prove complete cgroup containment →
+  `C3_MINIPC_CGROUP_PREFLIGHT_REQUIRED=True`.
+
+---
+
+## MD06 host→container observation delivery
+
+- File: `<md06-state-dir>/md06-host-observation.json` (schema
+  `MD08C3_MD06_OBS_FILE_V1`, 0600, both KR+US, freshness ≤60s).
+- Reuses the existing private MD06 shared-state directory (no new ops mounts
+  by this PR).
+- Default `Md06RealtimeScheduleProvider` loads this file when no test
+  `timer_facts` override is injected; missing/stale/bad → UNCLEAR.
+- Host wrapper validates and forwards the file when present; it does **not**
+  invent timer facts. Live `systemctl` collection = MiniPC preflight.
+- KIS credentials: existing absolute 0600 paths
+  (`~/.config/folio-sentry/kis_appkey` / `kis_appsecret`) +
+  `KisCredentials.from_private_files` policy.
+
+---
+
+## HTTPS honesty
+
+| Claim | Status |
+|-------|--------|
+| Phase budgets applied (connect/response/body) via `settimeout` + overall remaining | **True** (`PHASE_BUDGETS_APPLIED`) |
+| Kernel-level mid-read hard cut independent of socket stack | **False** (`PHASE_KERNEL_HARD_CUT_VERIFIED`) |
+| Overall deadline + cancel closes connection | Verified (incl. real loopback delayed/trickle) |
+
+---
+
+## C2 / C3 live-activation gates
+
+| Gate | Status |
+|------|--------|
+| Finite in-flight transport timeout + cancel/wait-until-exit (C2) | Implemented |
+| Process hard timeout + PDEATHSIG fail-closed (C3) | Implemented |
+| Supervisor FD auth (C3) | Implemented |
+| Live HTTPS / MiniPC enablement | Default blocked; separate owner approval |
 
 Flags (all default `no` / empty):
 - `FOLIOSENTRY_MD08_LONG_HISTORY_ENABLED`
 - `FOLIOSENTRY_MD08_NEW_TOKEN_ISSUE_ALLOWED`
 - `FOLIOSENTRY_MD08_OPS_LIVE_HTTPS_APPROVED`
 - `FOLIOSENTRY_MD08_OWNER_APPROVAL_ID`
-- `FOLIOSENTRY_MD08_PROCESS_HARD_TIMEOUT_SECONDS` (default/clamp ≤90)
-- `FOLIOSENTRY_MD08_C3_SUPERVISOR_PERMIT` (worker-injected only)
-- `FOLIOSENTRY_MD08_C3_SYNTHETIC_INTEGRATION` (test harness only; never with ops live)
+- `FOLIOSENTRY_MD08_PROCESS_HARD_TIMEOUT_SECONDS` (≤90)
+- `FOLIOSENTRY_MD08_C3_SUPERVISOR_FD` (worker-inherited only)
+- `FOLIOSENTRY_MD08_MD06_OBSERVATION_FILE` (optional override)
+- `FOLIOSENTRY_MD08_C3_SYNTHETIC_INTEGRATION` / `..._SQLITE_PATH` (test only)
 
 No new runtime dependencies. No FastAPI routes. No Alembic migration.
-
----
-
-## Process hard timeout contract
-
-1. Parent spawns child in a new session/process group (`start_new_session`) and
-   requests Linux `PR_SET_PDEATHSIG=SIGKILL`.
-2. On overrun or parent SIGTERM/SIGINT: SIGTERM → grace (≤5s) → SIGKILL → wait
-   until PID and process-group members (incl. descendants; zombies ignored) exit.
-3. Stdout drained with a hard byte cap (pipe fill must not hang the parent).
-4. If the group cannot be confirmed dead →
-   `MD08_C3_CANCEL_UNRESPONSIVE_WORKER_ALIVE` (fail closed; do not release
-   shared flocks).
-5. Requested hard timeout **cannot exceed** `MAX_HARD_TIMEOUT_SECONDS` (90);
-   infinity / ≤0 rejected. Host wrapper uses the same inner cap plus outer
-   `timeout(1)` headroom — not an unbounded override.
-6. Durable HTTP intent survives process exit; only explicit `recover` /
-   `resume` may continue. No auto-retry on hard error.
 
 ---
 
@@ -103,25 +107,21 @@ python -m app.md08_collector_cli plan|plan-create|status|start|pause|resume|reco
   [--isolated] [--hard-timeout-seconds N]
 ```
 
-- `plan`: **read-only** window preview (`DURABLE=no`); no progress write.
-- `plan-create`: mutating durable job (`--confirm-owner-command` + enabled).
-- Mutating commands require `--confirm-owner-command`.
-- `collect-window` **requires** supervisor path (`--isolated` parent or
-  worker env permit). Direct call without permit → `MD08_C3_SUPERVISOR_REQUIRED`.
-- `--isolated` never overwrites a pre-set mismatched
-  `FOLIOSENTRY_MD08_OWNER_APPROVAL_ID`.
-- Live HTTPS still blocked without separate ops live approval.
+- `plan`: read-only preview. `plan-create`: durable job.
+- `collect-window` requires `--isolated` (parent seals FD) or worker with inherited FD.
+- Live path still needs ops live approval + private credential files.
 
 ---
 
-## Out of scope / forbidden in this PR
+## MiniPC read-only preflight checklist (not done by this PR)
 
-Live KIS/token, MiniPC ops/DB changes, migration, service/timer install or
-activate, new dependencies, main merge, deploy, trade signals/alerts,
-coverage→COMPLETE, 3Y/5Y expansion.
+1. cgroup / process containment for docker-exec + nested worker sessions
+2. systemd timer/service ActiveState + next-fire observation → write
+   `md06-host-observation.json` into the mounted kis-shared dir
+3. Mount/path confirmation for observation file + KIS secret RO binds
+4. Permission 0700/0600 ownership for state/progress/secrets
 
-## Next
+## Out of scope / forbidden
 
-Separate owner approval for MiniPC wiring (compose overlay + private env +
-optional host wrapper), then a bounded 1Y pilot under MD06 headroom — still
-independent of trade/alert policy.
+Live KIS/token, MiniPC ops/DB changes, migration, service/timer activate,
+new dependencies, main merge, deploy, trade signals/alerts.

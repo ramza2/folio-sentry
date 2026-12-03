@@ -31,8 +31,10 @@ from app.md08_collector_runtime import (
     ENV_OWNER_APPROVAL_ID,
     ENV_SUPERVISOR_PERMIT,
     ENV_SYNTHETIC_INTEGRATION,
+    ENV_SYNTHETIC_SQLITE,
     PILOT_SCOPE,
     RuntimeErrorCode,
+    SupervisorPermit,
     build_ops_bundle,
     build_pilot_approval,
     collect_one_window_ops,
@@ -455,17 +457,22 @@ def test_isolated_worker_echo():
 
 
 def test_merge_isolated_env_rejects_mismatched_approval():
-    from app.md08_collector_runtime import SupervisorPermit
-    permit = SupervisorPermit(token="a" * 32, approval_id=APPROVAL.approval_id)
+    from app.md08_collector_runtime import seal_supervisor_channel
+    from app.md08_supervisor_channel import ENV_SUPERVISOR_FD
+    channel = seal_supervisor_channel(approval=APPROVAL, allow_synthetic=False)
     with pytest.raises(RuntimeErrorCode, match="MD08_C3_ISOLATED_APPROVAL_ENV_CONFLICT"):
         merge_isolated_env(
             {ENV_OWNER_APPROVAL_ID: "other-approval"},
             approval=APPROVAL,
-            permit=permit,
+            channel=channel,
         )
-    env = merge_isolated_env({}, approval=APPROVAL, permit=permit)
+    # Re-seal because previous attempt may have closed nothing but keep fresh.
+    channel = seal_supervisor_channel(approval=APPROVAL, allow_synthetic=False)
+    env = merge_isolated_env({}, approval=APPROVAL, channel=channel)
     assert env[ENV_OWNER_APPROVAL_ID] == APPROVAL.approval_id
-    assert env[ENV_SUPERVISOR_PERMIT] == permit.token
+    assert env[ENV_SUPERVISOR_FD] == str(channel.read_fd)
+    assert env[ENV_SUPERVISOR_PERMIT] == channel.permit.token
+    os.close(channel.read_fd)
 
 
 # --- HTTPS adapter (mock / absolute deadlines) ---
@@ -926,11 +933,12 @@ class _StubTransport:
         return {"rt_cd": "0", "output2": []}
 
 
-def test_collect_ops_requires_supervisor_permit(tmp_path: Path, monkeypatch):
+def test_collect_ops_requires_supervisor_fd(tmp_path: Path, monkeypatch):
     md06, md08 = _private_dirs(tmp_path)
     _write_schedule(md06)
     monkeypatch.setenv(ENV_ENABLED, "yes")
     monkeypatch.delenv(ENV_SUPERVISOR_PERMIT, raising=False)
+    monkeypatch.delenv("FOLIOSENTRY_MD08_C3_SUPERVISOR_FD", raising=False)
     monkeypatch.delenv(ENV_OPS_LIVE_HTTPS, raising=False)
     session_factory = _seed_pilot_db(tmp_path)
     bundle = build_ops_bundle(
@@ -942,8 +950,18 @@ def test_collect_ops_requires_supervisor_permit(tmp_path: Path, monkeypatch):
         schedule_provider=lambda: _quiet_schedule(),
     )
     create_pilot_job(bundle.progress, approval=APPROVAL, target_end=date(2026, 12, 1))
-    with pytest.raises(RuntimeErrorCode, match="MD08_C3_SUPERVISOR_REQUIRED"):
+    with pytest.raises(RuntimeErrorCode, match="MD08_C3_SUPERVISOR_FD_REQUIRED"):
         collect_one_window_ops(bundle, KR_KEY, credentials=CREDS, supervisor_permit=None)
+    # Env token alone (even long) is not authentication.
+    monkeypatch.setenv(ENV_SUPERVISOR_PERMIT, "a" * 64)
+    with pytest.raises(RuntimeErrorCode, match="MD08_C3_SUPERVISOR_FD_REQUIRED"):
+        collect_one_window_ops(bundle, KR_KEY, credentials=CREDS, supervisor_permit=None)
+    # Hand-built permit without FD adoption is rejected.
+    bare = SupervisorPermit(
+        token="b" * 32, approval_id=APPROVAL.approval_id, fd_adopted=False,
+    )
+    with pytest.raises(RuntimeErrorCode, match="MD08_C3_SUPERVISOR_PERMIT_NOT_ADOPTED"):
+        collect_one_window_ops(bundle, KR_KEY, credentials=CREDS, supervisor_permit=bare)
 
 
 def test_cli_collect_window_without_isolated_rejected(tmp_path: Path, monkeypatch):
@@ -951,6 +969,7 @@ def test_cli_collect_window_without_isolated_rejected(tmp_path: Path, monkeypatc
     _write_schedule(md06)
     monkeypatch.setenv(ENV_ENABLED, "yes")
     monkeypatch.delenv(ENV_SUPERVISOR_PERMIT, raising=False)
+    monkeypatch.delenv("FOLIOSENTRY_MD08_C3_SUPERVISOR_FD", raising=False)
     code = cli_main([
         "collect-window",
         "--approval-id", APPROVAL.approval_id,
@@ -962,7 +981,11 @@ def test_cli_collect_window_without_isolated_rejected(tmp_path: Path, monkeypatc
 
 
 def test_synthetic_supervised_collect_empty_window(tmp_path: Path, monkeypatch):
-    """Supervisor permit → C1/C2 collect → empty DB commit (sqlite) → advance."""
+    """FD-adopted permit → C1/C2 collect → empty DB commit (sqlite) → advance."""
+    from app.md08_collector_runtime import (
+        adopt_sealed_permit_in_process,
+        seal_supervisor_channel,
+    )
     md06, md08 = _private_dirs(tmp_path)
     _write_schedule(md06)
     monkeypatch.setenv(ENV_ENABLED, "yes")
@@ -983,7 +1006,8 @@ def test_synthetic_supervised_collect_empty_window(tmp_path: Path, monkeypatch):
     create_pilot_job(bundle.progress, approval=APPROVAL, target_end=date(2026, 12, 1))
     with bundle.controller.execution_lock():
         bundle.controller.start_or_resume_wait()
-    permit = mint_supervisor_permit(approval=APPROVAL, allow_synthetic=True)
+    channel = seal_supervisor_channel(approval=APPROVAL, allow_synthetic=True)
+    permit = adopt_sealed_permit_in_process(channel, approval=APPROVAL)
     transport = _StubTransport()
     result = collect_one_window_ops(
         bundle, KR_KEY, credentials=CREDS,
@@ -993,7 +1017,6 @@ def test_synthetic_supervised_collect_empty_window(tmp_path: Path, monkeypatch):
     assert result.inserted == 0
     assert result.coverage_verified is False
     assert any(path == TOKEN_PATH for _, path in transport.calls)
-    # Durable intent cleared / window advanced under progress store.
     progress = bundle.progress.load_progress(KR_KEY)
     assert progress.http_intent_phase == "NONE"
     assert progress.next_window_index >= 1
@@ -1011,3 +1034,321 @@ def test_host_wrapper_isolates_collect_and_start():
     assert mod.INNER_HARD_TIMEOUT_SEC <= MAX_HARD_TIMEOUT_SECONDS
     assert mod.INNER_HARD_TIMEOUT_SEC < MD06_HEADROOM_SECONDS
     assert mod.WRAPPER_EXEC_TIMEOUT_SEC > mod.INNER_HARD_TIMEOUT_SEC
+    assert mod.OBS_SCHEMA == "MD08C3_MD06_OBS_FILE_V1"
+
+
+def test_live_adapter_direct_call_blocked_without_ops(monkeypatch):
+    monkeypatch.delenv(ENV_OPS_LIVE_HTTPS, raising=False)
+    adapter = Md08KisHttpsAdapter(outbound_enabled=True)
+    with pytest.raises(CollectorError, match="MD08_C3_LIVE_HTTPS_NOT_AUTHORIZED"):
+        require_transport_for_mode(adapter, live=True)
+    adapter2 = Md08KisHttpsAdapter(outbound_enabled=False)
+    with pytest.raises(HttpsAdapterError, match="MD08_C3_LIVE_HTTPS_DISABLED"):
+        adapter2("POST", TOKEN_PATH, {}, body={
+            "grant_type": "client_credentials", "appkey": "x", "appsecret": "y",
+        })
+    # Direct collector live path also blocked without ops auth + real adapter gate.
+    with pytest.raises(CollectorError, match="MD08_C3_LIVE_HTTPS_NOT_AUTHORIZED"):
+        require_transport_for_mode(
+            Md08KisHttpsAdapter(outbound_enabled=True), live=True,
+        )
+
+
+def test_md06_host_observation_file_roundtrip(tmp_path: Path):
+    from app.md08_md06_observation import (
+        read_md06_host_observation_file,
+        write_md06_host_observation_file,
+    )
+    md06, _ = _private_dirs(tmp_path)
+    _write_schedule(md06)
+    facts = synthetic_quiet_facts(QUIET, kr_timer_enabled=True, us_timer_enabled=True)
+    path = md06 / "md06-host-observation.json"
+    write_md06_host_observation_file(path, kr=facts[0], us=facts[1], written_at=QUIET)
+    kr, us = read_md06_host_observation_file(path, now=QUIET)
+    assert kr.timer_active is True
+    assert us.timer_active is True
+    provider = Md06RealtimeScheduleProvider(
+        md06,
+        active_target_counts=lambda: (2, 2),
+        now=lambda: QUIET,
+    )
+    # Default provider reads host observation file.
+    out_kr, out_us = provider()
+    assert out_kr.schedule_clarity == "KNOWN"
+    assert out_us.schedule_clarity == "KNOWN"
+
+
+def test_md06_host_observation_stale_fail_closed(tmp_path: Path):
+    from app.md08_md06_observation import write_md06_host_observation_file
+    md06, _ = _private_dirs(tmp_path)
+    _write_schedule(md06)
+    stale = QUIET - timedelta(seconds=120)
+    facts = synthetic_quiet_facts(stale, kr_timer_enabled=True, us_timer_enabled=True)
+    path = md06 / "md06-host-observation.json"
+    write_md06_host_observation_file(path, kr=facts[0], us=facts[1], written_at=stale)
+    provider = Md06RealtimeScheduleProvider(
+        md06,
+        active_target_counts=lambda: (1, 1),
+        now=lambda: QUIET,
+    )
+    kr, us = provider()
+    assert kr.schedule_clarity == "UNCLEAR"
+    assert us.schedule_clarity == "UNCLEAR"
+
+
+def test_parent_sigkill_triggers_pdeathsig_child_exit(tmp_path: Path):
+    """Grandparent SIGKILLs parent; child with PDEATHSIG must not survive."""
+    marker = tmp_path / "child_alive.marker"
+    script = f"""
+import os, signal, sys, time
+# Parent process: spawn sleeper child with PDEATHSIG, then wait to be killed.
+r, w = os.pipe()
+pid = os.fork()
+if pid == 0:
+    import ctypes
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    assert libc.prctl(1, int(signal.SIGKILL)) == 0
+    os.close(r)
+    os.write(w, b"ready")
+    os.close(w)
+    time.sleep(60)
+    os._exit(0)
+os.close(w)
+assert os.read(r, 5) == b"ready"
+os.close(r)
+open({str(marker)!r}, "w").write(str(pid))
+time.sleep(30)
+"""
+    import subprocess as _sp
+    parent = _sp.Popen(
+        [sys.executable, "-c", script],
+        start_new_session=True,
+    )
+    deadline = time.time() + 5.0
+    while time.time() < deadline and not marker.exists():
+        time.sleep(0.05)
+    assert marker.exists()
+    child_pid = int(marker.read_text().strip())
+    os.kill(parent.pid, signal.SIGKILL)
+    parent.wait(timeout=5)
+    # Child must die via PDEATHSIG.
+    dead = False
+    for _ in range(50):
+        try:
+            os.kill(child_pid, 0)
+            time.sleep(0.05)
+        except ProcessLookupError:
+            dead = True
+            break
+    assert dead is True
+
+
+def test_https_phase_kernel_hard_cut_not_claimed():
+    from app.md08_https_adapter import (
+        PHASE_BUDGETS_APPLIED,
+        PHASE_KERNEL_HARD_CUT_VERIFIED,
+    )
+    assert PHASE_BUDGETS_APPLIED is True
+    assert PHASE_KERNEL_HARD_CUT_VERIFIED is False
+
+
+def test_https_loopback_delayed_and_trickle_real_server():
+    """Real loopback HTTP server — delayed headers / trickle body hit budgets."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            return None
+
+        def do_POST(self):
+            mode = self.headers.get("X-Mode", "ok")
+            if mode == "delay-headers":
+                time.sleep(1.0)
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            body = b'{"rt_cd":"0","output2":[]}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if mode == "trickle":
+                for i in range(len(body)):
+                    self.wfile.write(body[i : i + 1])
+                    self.wfile.flush()
+                    time.sleep(0.2)
+            else:
+                self.wfile.write(body)
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    class LoopbackConn:
+        def __init__(self, host, port_ignored, timeout=None, **kwargs):
+            import http.client
+            self._c = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+            self.sock = None
+            self._closed = False
+
+        def connect(self):
+            self._c.connect()
+            self.sock = self._c.sock
+
+        def request(self, method, path, body=None, headers=None):
+            self._c.request(method, path, body=body, headers=headers or {})
+
+        def getresponse(self):
+            return self._c.getresponse()
+
+        def close(self):
+            self._closed = True
+            self._c.close()
+
+    try:
+        delayed = Md08KisHttpsAdapter(
+            outbound_enabled=True,
+            connection_factory=LoopbackConn,
+            overall_timeout=0.4,
+            response_timeout=0.4,
+            body_timeout=5.0,
+            connect_timeout=5.0,
+        )
+        with pytest.raises(HttpsAdapterError, match="MD08_C3_TRANSPORT_TIMEOUT"):
+            delayed("POST", TOKEN_PATH, {"X-Mode": "delay-headers"}, body={
+                "grant_type": "client_credentials", "appkey": "x", "appsecret": "y",
+            })
+
+        trickle = Md08KisHttpsAdapter(
+            outbound_enabled=True,
+            connection_factory=LoopbackConn,
+            overall_timeout=0.5,
+            body_timeout=0.5,
+            response_timeout=5.0,
+            connect_timeout=5.0,
+        )
+        with pytest.raises(HttpsAdapterError, match="MD08_C3_TRANSPORT_TIMEOUT"):
+            trickle("POST", TOKEN_PATH, {"X-Mode": "trickle"}, body={
+                "grant_type": "client_credentials", "appkey": "x", "appsecret": "y",
+            })
+    finally:
+        server.shutdown()
+
+
+def test_subprocess_cli_supervisor_worker_synthetic_collect(tmp_path: Path, monkeypatch):
+    """Real CLI subprocess: collect-window --isolated → FD seal → worker → C1/C2."""
+    from app.md08_md06_observation import write_md06_host_observation_file
+    from app.auth_models import AuthBase
+
+    md06, md08 = _private_dirs(tmp_path)
+    _write_schedule(md06)
+    db_path = tmp_path / "synth.db"
+    engine = create_engine(f"sqlite:///{db_path}")
+    AuthBase.metadata.create_all(engine)
+    SessionLocal = sessionmaker(bind=engine)
+    session = SessionLocal()
+    try:
+        kr = Instrument(
+            id=uuid4(), market="KR", exchange_mic="XKRX", symbol="005930",
+            normalized_symbol="005930", name="Samsung", currency="KRW",
+            asset_type="STOCK", timezone="Asia/Seoul", active=True,
+        )
+        us = Instrument(
+            id=uuid4(), market="US", exchange_mic="XNAS", symbol="AAPL",
+            normalized_symbol="AAPL", name="Apple", currency="USD",
+            asset_type="STOCK", timezone="America/New_York", active=True,
+        )
+        session.add_all([kr, us])
+        session.add(TrackedInstrument(id=uuid4(), instrument_id=kr.id, kind="WATCH"))
+        session.add(TrackedInstrument(id=uuid4(), instrument_id=us.id, kind="WATCH"))
+        session.commit()
+    finally:
+        session.close()
+
+    now = datetime.now(ZoneInfo("Asia/Seoul"))
+    facts = synthetic_quiet_facts(now, kr_timer_enabled=True, us_timer_enabled=True)
+    write_md06_host_observation_file(
+        md06 / "md06-host-observation.json",
+        kr=facts[0], us=facts[1], written_at=now,
+    )
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+    env[ENV_ENABLED] = "yes"
+    env[ENV_ALLOW_NEW_TOKEN] = "yes"
+    env[ENV_SYNTHETIC_INTEGRATION] = "yes"
+    env[ENV_SYNTHETIC_SQLITE] = str(db_path)
+    env.pop(ENV_OPS_LIVE_HTTPS, None)
+    env[ENV_OWNER_APPROVAL_ID] = APPROVAL.approval_id
+
+    create = __import__("subprocess").run(
+        [
+            sys.executable, "-m", "app.md08_collector_cli", "plan-create",
+            "--approval-id", APPROVAL.approval_id,
+            "--confirm-owner-command",
+            "--target-end", "2026-12-01",
+            "--md06-dir", str(md06),
+            "--progress-dir", str(md08),
+        ],
+        cwd=str(Path(__file__).resolve().parents[1]),
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert create.returncode == 0, create.stdout + create.stderr
+    assert "DURABLE=yes" in create.stdout
+
+    start = __import__("subprocess").run(
+        [
+            sys.executable, "-m", "app.md08_collector_cli", "start",
+            "--approval-id", APPROVAL.approval_id,
+            "--confirm-owner-command",
+            "--isolated",
+            "--hard-timeout-seconds", "30",
+            "--md06-dir", str(md06),
+            "--progress-dir", str(md08),
+        ],
+        cwd=str(Path(__file__).resolve().parents[1]),
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert start.returncode == 0, start.stdout + start.stderr
+
+    collect = __import__("subprocess").run(
+        [
+            sys.executable, "-m", "app.md08_collector_cli", "collect-window",
+            "--approval-id", APPROVAL.approval_id,
+            "--confirm-owner-command",
+            "--isolated",
+            "--hard-timeout-seconds", "30",
+            "--instrument", KR_KEY,
+            "--md06-dir", str(md06),
+            "--progress-dir", str(md08),
+        ],
+        cwd=str(Path(__file__).resolve().parents[1]),
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert collect.returncode == 0, collect.stdout + collect.stderr
+    assert "EMPTY_ADVANCED_UNVERIFIED" in collect.stdout
+    assert "SYNTHETIC=yes" in collect.stdout
+    # No live KIS hostname attempts — synthetic only.
+    assert "openapi.koreainvestment.com" not in (collect.stdout + collect.stderr)
+
+
+def test_cgroup_containment_not_claimed_in_cloud():
+    from app.md08_process_isolation import (
+        C3_CGROUP_CONTAINMENT_VERIFIED_IN_CLOUD,
+        C3_MINIPC_CGROUP_PREFLIGHT_REQUIRED,
+    )
+    assert C3_CGROUP_CONTAINMENT_VERIFIED_IN_CLOUD is False
+    assert C3_MINIPC_CGROUP_PREFLIGHT_REQUIRED is True

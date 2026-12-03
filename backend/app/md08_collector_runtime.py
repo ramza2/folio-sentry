@@ -66,13 +66,22 @@ from app.md08_process_isolation import (
     run_with_hard_timeout,
 )
 from app.md08_progress_store import JobRecord, Md08ProgressStore, instrument_key
+from app.md08_supervisor_channel import (
+    ENV_SUPERVISOR_FD,
+    SealedSupervisorChannel,
+    SupervisorChannelError,
+    SupervisorPermit,
+    require_fd_adopted_permit,
+    seal_supervisor_permit,
+)
 
-POLICY_VERSION = "MD08C3_COLLECTOR_RUNTIME_V2"
+POLICY_VERSION = "MD08C3_COLLECTOR_RUNTIME_V3"
 ENV_OPS_LIVE_HTTPS = "FOLIOSENTRY_MD08_OPS_LIVE_HTTPS_APPROVED"
 ENV_OWNER_APPROVAL_ID = "FOLIOSENTRY_MD08_OWNER_APPROVAL_ID"
 ENV_HARD_TIMEOUT = "FOLIOSENTRY_MD08_PROCESS_HARD_TIMEOUT_SECONDS"
-ENV_SUPERVISOR_PERMIT = "FOLIOSENTRY_MD08_C3_SUPERVISOR_PERMIT"
+ENV_SUPERVISOR_PERMIT = "FOLIOSENTRY_MD08_C3_SUPERVISOR_PERMIT"  # diagnostic only
 ENV_SYNTHETIC_INTEGRATION = "FOLIOSENTRY_MD08_C3_SYNTHETIC_INTEGRATION"
+ENV_SYNTHETIC_SQLITE = "FOLIOSENTRY_MD08_C3_SYNTHETIC_SQLITE_PATH"
 PILOT_SCOPE: Literal["PILOT_1Y_005930_AAPL"] = "PILOT_1Y_005930_AAPL"
 ENABLED_VALUE = "yes"
 assert MAX_HARD_TIMEOUT_SECONDS < MD06_HEADROOM_SECONDS
@@ -108,15 +117,6 @@ class PlanPreview:
     instrument_keys: tuple[str, ...]
     window_counts: Mapping[str, int]
     durable_job_created: Literal[False] = False
-
-
-@dataclass(frozen=True, slots=True)
-class SupervisorPermit:
-    """Process-local permit minted only by the isolated supervisor path."""
-
-    token: str
-    approval_id: str
-    allow_synthetic: bool = False
 
 
 def _env_yes(name: str) -> bool:
@@ -240,18 +240,31 @@ def mint_supervisor_permit(
     approval: PilotApproval,
     allow_synthetic: bool = False,
 ) -> SupervisorPermit:
-    """Only the isolated supervisor path should mint permits."""
+    """Mint an unsealed permit value (must be sealed into an FD before use)."""
     validate_pilot_approval(approval)
     if allow_synthetic and not _env_yes(ENV_SYNTHETIC_INTEGRATION):
         raise RuntimeErrorCode("MD08_C3_SYNTHETIC_INTEGRATION_DISABLED")
     if allow_synthetic and ops_live_https_authorized():
-        # Never mix synthetic integration with live ops authorization.
         raise RuntimeErrorCode("MD08_C3_SYNTHETIC_LIVE_MIX_FORBIDDEN")
     return SupervisorPermit(
         token=secrets.token_hex(16),
         approval_id=approval.approval_id,
         allow_synthetic=bool(allow_synthetic),
+        fd_adopted=False,
     )
+
+
+def seal_supervisor_channel(
+    *,
+    approval: PilotApproval,
+    allow_synthetic: bool = False,
+) -> SealedSupervisorChannel:
+    """Supervisor-only: mint + seal permit into an inherited pipe FD."""
+    permit = mint_supervisor_permit(approval=approval, allow_synthetic=allow_synthetic)
+    try:
+        return seal_supervisor_permit(permit)
+    except SupervisorChannelError as exc:
+        raise RuntimeErrorCode(str(exc)) from exc
 
 
 def require_supervisor_permit(
@@ -259,21 +272,11 @@ def require_supervisor_permit(
     *,
     approval: PilotApproval,
 ) -> SupervisorPermit:
-    if permit is None:
-        # Also accept env-injected permit from isolated worker.
-        token = os.environ.get(ENV_SUPERVISOR_PERMIT, "").strip()
-        if not token:
-            raise RuntimeErrorCode("MD08_C3_SUPERVISOR_REQUIRED")
-        permit = SupervisorPermit(
-            token=token,
-            approval_id=os.environ.get(ENV_OWNER_APPROVAL_ID, "").strip() or approval.approval_id,
-            allow_synthetic=_env_yes(ENV_SYNTHETIC_INTEGRATION),
-        )
-    if permit.approval_id != approval.approval_id:
-        raise RuntimeErrorCode("MD08_C3_SUPERVISOR_APPROVAL_MISMATCH")
-    if not permit.token or len(permit.token) < 16:
-        raise RuntimeErrorCode("MD08_C3_SUPERVISOR_PERMIT_INVALID")
-    return permit
+    """FD-adopted permit only — env token length is never sufficient."""
+    try:
+        return require_fd_adopted_permit(permit, approval_id=approval.approval_id)
+    except SupervisorChannelError as exc:
+        raise RuntimeErrorCode(str(exc)) from exc
 
 
 @dataclass
@@ -451,17 +454,19 @@ def merge_isolated_env(
     base: Mapping[str, str],
     *,
     approval: PilotApproval,
-    permit: SupervisorPermit,
+    channel: SealedSupervisorChannel,
 ) -> dict[str, str]:
-    """Build child env without overwriting a pre-set mismatched approval id."""
+    """Build child env; FD number authenticates — token env is diagnostic only."""
     env = dict(base)
     existing = env.get(ENV_OWNER_APPROVAL_ID, "").strip()
     if existing and existing != approval.approval_id:
         raise RuntimeErrorCode("MD08_C3_ISOLATED_APPROVAL_ENV_CONFLICT")
     if not existing:
         env[ENV_OWNER_APPROVAL_ID] = approval.approval_id
-    env[ENV_SUPERVISOR_PERMIT] = permit.token
-    if permit.allow_synthetic:
+    # Diagnostic mirror only — workers must adopt via ENV_SUPERVISOR_FD.
+    env[ENV_SUPERVISOR_PERMIT] = channel.permit.token
+    env[ENV_SUPERVISOR_FD] = str(channel.read_fd)
+    if channel.permit.allow_synthetic:
         env[ENV_SYNTHETIC_INTEGRATION] = "yes"
     return env
 
@@ -471,6 +476,7 @@ def run_isolated_worker(
     *,
     hard_timeout_seconds: float | None = None,
     env: Mapping[str, str] | None = None,
+    pass_fds: Sequence[int] = (),
 ) -> ProcessRunResult:
     """Parent supervisor: hard-timeout isolate a collector worker subprocess."""
     timeout = resolve_hard_timeout_seconds(hard_timeout_seconds)
@@ -479,6 +485,8 @@ def run_isolated_worker(
             argv,
             hard_timeout_seconds=timeout,
             env=env,
+            pass_fds=pass_fds,
+            require_pdeathsig=True,
         )
     except ProcessIsolationError as exc:
         assert_flock_not_released_while_worker_alive(
@@ -493,6 +501,19 @@ def run_isolated_worker(
     if not result.process_group_exited:
         raise RuntimeErrorCode("MD08_C3_PROCESS_GROUP_STILL_ALIVE")
     return result
+
+
+def adopt_sealed_permit_in_process(
+    channel: SealedSupervisorChannel,
+    *,
+    approval: PilotApproval,
+) -> SupervisorPermit:
+    """Test/harness helper: adopt from a sealed channel in the same process."""
+    os.environ[ENV_SUPERVISOR_FD] = str(channel.read_fd)
+    try:
+        return require_supervisor_permit(None, approval=approval)
+    finally:
+        os.environ.pop(ENV_SUPERVISOR_FD, None)
 
 
 def worker_argv_for_command(command: str, *args: str) -> list[str]:
@@ -519,15 +540,19 @@ __all__ = (
     "ENV_HARD_TIMEOUT",
     "ENV_OPS_LIVE_HTTPS",
     "ENV_OWNER_APPROVAL_ID",
+    "ENV_SUPERVISOR_FD",
     "ENV_SUPERVISOR_PERMIT",
     "ENV_SYNTHETIC_INTEGRATION",
+    "ENV_SYNTHETIC_SQLITE",
     "PILOT_SCOPE",
     "POLICY_VERSION",
     "OpsCollectorBundle",
     "PlanPreview",
     "RuntimeErrorCode",
     "RuntimeStatus",
+    "SealedSupervisorChannel",
     "SupervisorPermit",
+    "adopt_sealed_permit_in_process",
     "build_ops_bundle",
     "build_pilot_approval",
     "collect_one_window_ops",
@@ -541,6 +566,7 @@ __all__ = (
     "resolve_hard_timeout_seconds",
     "run_isolated_worker",
     "safe_status_line",
+    "seal_supervisor_channel",
     "verify_runtime_gates",
     "worker_argv_for_command",
 )
