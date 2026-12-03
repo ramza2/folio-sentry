@@ -61,18 +61,21 @@ network.
 
 ### Dynamic budget reservation
 - Shared ledger caps remain **40 auto / 60 manual**.
-- **MD08 spend cap ≤40** (`MD08_SPEND_CAP`) even when observing the manual 60
-  ledger ceiling.
+- `effective_cap = min(shared_cap, 40)`;
+  `spendable = max(effective_cap − used − reserved, 0)`.
+- Shared cap **60 must never** let MD08 rolling total exceed **40**.
+  `used ≥ 40` → pause `MD08_USED_AT_OR_ABOVE_SPEND_CAP`.
 - Both markets’ MD06 schedule must be `schedule_clarity=KNOWN`; **UNCLEAR →
   fail closed** (`MD08_MD06_SCHEDULE_UNCLEAR`).
 - Token unusable **and** new issue unapproved → pause
   `MD08_TOKEN_UNUSABLE_NEW_ISSUE_UNAPPROVED` (default deny new token).
-- `spendable = min(max(cap − used − reserved, 0), 40)`.
 
 ### Allow-to-run (planner only)
-Market-local Tue–Sat 06:00–12:00 plus timer/lock/service flags. **Both markets’
-MD06 active window / lock / collect service have priority** over MD08. Bounded
-slice required. **`allowed=True` is not MD08C execution approval.**
+Market-local Tue–Sat 06:00–12:00 plus timer/lock/service flags. **Either
+market’s** MD06 active window / lock / collect service (or unclear schedule)
+⇒ `allowed=False`. Bounded slice required. **`allowed=True` is not MD08C
+execution approval**; real mutual exclusion remains a separate MD08C
+requirement.
 
 ### Coverage vs processing
 Empty/short/ambiguous replies → `UNVERIFIED_*`. Processing-complete ≠ coverage
@@ -89,19 +92,25 @@ proof ≠ history end.
 - **Strict JSON validation:** no type coercion; exact bool/int/str; enums; UUID;
   ISO dates; approval/policy; window/index/identity; safety flags; cross-state
   invariants; fail closed on corruption.
-- **Single resume path:** `start()` (PENDING→RUNNING), `resume()` (PAUSED→RUNNING),
-  `recover_interrupted_running()` (explicit crash recovery while RUNNING).
-  `transition_job("RUNNING")` is **forbidden** (`MD08_PROGRESS_RESUME_BYPASS_FORBIDDEN`).
-- Mutations check parent job + instrument state; terminal
-  FAILED/CANCELLED/COMPLETE/COVERAGE_STOP blocks further changes.
-- **`DbCommitProof`** binds `job_id` + instrument + current window + `attempt_id`.
-  Documented as a **caller assertion**, not a verified database commit
-  (`is_verified_database_commit=false`). Advance only while **both** job and
-  instrument are `RUNNING`.
-- Counts: reject negative/non-int; conflict cannot mix with inserted/unchanged;
-  conflict uses separate failure path (`mark_conflict_failure`).
-- Crash without advance → same-window idempotent replay under
-  `MAX_SAME_WINDOW_RESUME=3`.
+- **Load revalidation:** every state load re-checks exact pilot
+  `KR:005930`/`US:AAPL`, approval id, fixed 365d span, and canonical window
+  plan — same contract as `create_job`.
+- **Resume paths:** `start()` (PENDING→RUNNING); `resume()` after
+  wait/budget/token pause (**does not** burn HTTP replay limit);
+  `resume_http_window_replay()` / `recover_interrupted_running()` for real
+  HTTP attempt replay (**burns** toward `MAX_HTTP_WINDOW_REPLAYS=3`).
+  `transition_job("RUNNING")` is **forbidden**.
+- Terminal job (FAILED / CANCELLED / COVERAGE_STOP) **must not** leave peer
+  instruments RUNNING; peers are cancelled consistently while already
+  `PROCESSING_COMPLETE` instruments are preserved.
+- **`DbCommitProof`** binds `job_id` + instrument + current window + `attempt_id`
+  as a **caller assertion**, not a verified database commit. Advance only
+  while **both** job and instrument are `RUNNING`.
+- **`ConflictFailureRef`** is a **separate failure contract** for conflict
+  rollback (not a DB commit assertion). `advance_after_db_commit(..., conflict=)`
+  is rejected (`MD08_PROGRESS_USE_CONFLICT_FAILURE`).
+- Counts: reject negative/non-int; per-window `inserted+unchanged` ≤ inclusive
+  calendar days; cumulative/index/state invariants validated on load/save.
 - `PROCESSING_COMPLETE` still has `coverage_verified=false` /
   `history_end_proven=false`.
 

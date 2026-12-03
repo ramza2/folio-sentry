@@ -5,8 +5,10 @@ temp → fsync → rename → parent-dir fsync. Progress advances only when the
 caller supplies an explicit DbCommitProof assertion for the current window
 attempt. That proof is a *caller assertion*, not a verified database commit.
 
-Crash without advance ⇒ same-window idempotent replay via explicit
-recover_interrupted_running / resume under MAX_SAME_WINDOW_RESUME.
+Budget/token waits use resume() and do not burn the HTTP replay limit.
+Real HTTP attempt replay uses resume_http_window_replay() or
+recover_interrupted_running(), capped at MAX_HTTP_WINDOW_REPLAYS (3).
+Conflict rollback uses ConflictFailureRef — not DbCommitProof.
 """
 from __future__ import annotations
 
@@ -23,13 +25,16 @@ from typing import Any, Literal, Mapping, Sequence
 from uuid import UUID
 
 from app.md08_long_history_planner import (
+    DEPTH_CALENDAR_DAYS,
     CalendarWindow,
     InstrumentPlan,
     JobApprovalScope,
+    PILOT_INSTRUMENTS,
     PilotApproval,
     POLICY_VERSION as PLANNER_POLICY,
     TargetDepth,
     assert_fetch_daily_window,
+    inclusive_calendar_days,
     plan_contiguous_windows,
     plan_instrument,
     target_span_for_depth,
@@ -37,13 +42,27 @@ from app.md08_long_history_planner import (
 )
 
 STORE_POLICY_VERSION = "MD08B1_PROGRESS_V2"
+MAX_HTTP_WINDOW_REPLAYS = MAX_SAME_WINDOW_RESUME = 3
+PEER_STOP_REASON = "MD08_PEER_INSTRUMENT_STOPPED"
+# Pause reasons that are normal wait gates (no HTTP attempt burned).
+WAIT_PAUSE_REASONS = frozenset({
+    "MD08_BUDGET_RESERVATION_SHORTFALL",
+    "MD08_USED_AT_OR_ABOVE_SPEND_CAP",
+    "MD08_TOKEN_UNUSABLE_NEW_ISSUE_UNAPPROVED",
+    "MD08_TOKEN_NOT_READY_GAP",
+    "MD08_TOKEN_NOT_READY_DENIED",
+    "MD08_MD06_WINDOW_OPEN",
+    "MD08_MD06_LOCK_HELD",
+    "MD08_MD06_TIMER_ACTIVE",
+    "MD08_MD06_SCHEDULE_UNCLEAR",
+    "MD08_PAUSED",
+})
 STATE_FILE = "md08-state.json"
 STATE_LOCK_FILE = "md08-state.lock"
 # Backward-compatible names referenced by docs/tests.
 JOB_FILE = STATE_FILE
 JOB_LOCK_FILE = STATE_LOCK_FILE
 PROGRESS_PREFIX = "md08-progress-"  # legacy multi-file layout removed
-MAX_SAME_WINDOW_RESUME = 3
 MAX_JSON_BYTES = 65536
 _UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
@@ -85,6 +104,7 @@ class DbCommitProof:
 
     The store does not open a DB connection and cannot verify the commit.
     Fields bind the assertion to job identity, current window, and attempt.
+    Not used for conflict rollback — see ConflictFailureRef.
     """
 
     job_id: str
@@ -94,6 +114,24 @@ class DbCommitProof:
     attempt_id: str
     committed: Literal[True] = True
     is_verified_database_commit: Literal[False] = False
+
+
+@dataclass(frozen=True, slots=True)
+class ConflictFailureRef:
+    """Identity binding for conflict rollback — NOT a DB commit assertion.
+
+    Conflict means divergent OHLCV needs human review; the window is not
+    advanced and prior bars are kept. This is a separate failure contract
+    from advance_after_db_commit.
+    """
+
+    job_id: str
+    instrument_key: str
+    window_start: date
+    window_end: date
+    attempt_id: str
+    is_db_commit_assertion: Literal[False] = False
+    conflict_needs_review: Literal[True] = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -321,7 +359,10 @@ def _validate_windows(
         if key in seen:
             raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
         seen.add(key)
-        window = assert_fetch_daily_window(_parse_date(start_s), _parse_date(end_s))
+        try:
+            window = assert_fetch_daily_window(_parse_date(start_s), _parse_date(end_s))
+        except Exception as exc:
+            raise ProgressStoreError("MD08_PROGRESS_CORRUPT") from exc
         if window.start != expected:
             raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
         expected = window.end + timedelta(days=1)
@@ -497,6 +538,7 @@ def _state_from_dict(data: Mapping[str, Any]) -> StoreState:
         if progress.instrument_key != key:
             raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
         instruments[key] = progress
+    _revalidate_loaded_pilot_contract(job, instruments)
     _assert_cross_state_invariants(job, instruments)
     return StoreState(job=job, instruments=instruments)
 
@@ -507,20 +549,81 @@ def _assert_cross_state_invariants(
     if job.state == "PROCESSING_COMPLETE":
         if not all(p.processing_complete for p in instruments.values()):
             raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
-    if job.state == "FAILED":
-        if not any(p.state == "FAILED" for p in instruments.values()):
+    if job.state in ("FAILED", "CANCELLED", "COVERAGE_UNVERIFIED_STOP"):
+        # Terminal job must not leave any instrument RUNNING/PAUSED/PENDING.
+        if any(p.state not in _TERMINAL for p in instruments.values()):
             raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
-    if job.state == "CANCELLED":
-        if any(p.state not in _TERMINAL and p.state != "CANCELLED" for p in instruments.values()):
-            # Open instruments must also be cancelled.
-            if any(p.state not in _TERMINAL for p in instruments.values()):
-                raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+        if job.state == "FAILED" and not any(p.state == "FAILED" for p in instruments.values()):
+            raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
     if job.state == "RUNNING":
         if any(p.state == "PENDING" for p in instruments.values()):
             raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
     if job.state == "PENDING":
         if any(p.state != "PENDING" for p in instruments.values()):
             raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    for progress in instruments.values():
+        _assert_progress_count_invariants(progress)
+
+
+def _assert_progress_count_invariants(progress: ProgressRecord) -> None:
+    if progress.windows_done != progress.next_window_index:
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    if progress.next_window_index > len(progress.windows):
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    done_days = 0
+    for idx in range(progress.windows_done):
+        start_s, end_s = progress.windows[idx]
+        done_days += inclusive_calendar_days(_parse_date(start_s), _parse_date(end_s))
+    if progress.inserted_count + progress.unchanged_count > done_days:
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    if progress.same_window_resume_count > MAX_HTTP_WINDOW_REPLAYS:
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+
+
+def _revalidate_loaded_pilot_contract(
+    job: JobRecord, instruments: Mapping[str, ProgressRecord],
+) -> None:
+    """Same create_job contract: exact pilot symbols, approval id, 365d span, windows."""
+    expected_keys = tuple(sorted(f"{m}:{s}" for m, s in PILOT_INSTRUMENTS))
+    if tuple(sorted(job.instrument_keys)) != expected_keys:
+        raise ProgressStoreError("MD08_PROGRESS_APPROVAL_SCOPE_FIXED")
+    if job.approval_scope != "PILOT_1Y_005930_AAPL" or job.target_depth != "1Y":
+        raise ProgressStoreError("MD08_PROGRESS_APPROVAL_SCOPE_FIXED")
+    approval = PilotApproval(
+        scope="PILOT_1Y_005930_AAPL",
+        approval_id=job.approval_id,
+        approved_depth="1Y",
+        approved_instruments=tuple(sorted(PILOT_INSTRUMENTS)),
+    )
+    try:
+        validate_pilot_approval(approval)
+    except Exception as exc:
+        raise ProgressStoreError("MD08_PROGRESS_APPROVAL_SCOPE_FIXED") from exc
+    for key, progress in instruments.items():
+        market, symbol = key.split(":", 1)
+        target_end = _parse_date(progress.target_end)
+        try:
+            expected = plan_instrument(
+                market, symbol, target_end=target_end, depth="1Y", approval=approval,
+            )
+        except Exception as exc:
+            raise ProgressStoreError("MD08_PROGRESS_PLAN_APPROVAL_MISMATCH") from exc
+        span_days = inclusive_calendar_days(
+            _parse_date(progress.target_start), _parse_date(progress.target_end),
+        )
+        if span_days != DEPTH_CALENDAR_DAYS["1Y"]:
+            raise ProgressStoreError("MD08_PROGRESS_PLAN_APPROVAL_MISMATCH")
+        expected_windows = tuple(
+            (w.start.isoformat(), w.end.isoformat()) for w in expected.windows
+        )
+        if (
+            progress.market != expected.market
+            or progress.symbol != expected.symbol
+            or progress.target_start != expected.target_start.isoformat()
+            or progress.target_end != expected.target_end.isoformat()
+            or progress.windows != expected_windows
+        ):
+            raise ProgressStoreError("MD08_PROGRESS_PLAN_APPROVAL_MISMATCH")
 
 
 def _job_to_dict(job: JobRecord) -> dict[str, Any]:
@@ -674,16 +777,51 @@ def _require_nonterminal_job(job: JobRecord) -> None:
         raise ProgressStoreError("MD08_PROGRESS_TERMINAL_MUTATION_BLOCKED")
 
 
-def _require_counts(*, inserted: int, unchanged: int, conflict: int) -> None:
-    for name, value in (
-        ("inserted", inserted), ("unchanged", unchanged), ("conflict", conflict),
-    ):
+def _require_counts(*, inserted: int, unchanged: int) -> None:
+    for value in (inserted, unchanged):
         if type(value) is not int or isinstance(value, bool) or value < 0:
             raise ProgressStoreError("MD08_PROGRESS_COUNT_INVALID")
-    if conflict > 0 and (inserted > 0 or unchanged > 0):
-        raise ProgressStoreError("MD08_PROGRESS_CONFLICT_COUNTS_INVALID")
-    if conflict > 1:
-        raise ProgressStoreError("MD08_PROGRESS_COUNT_INVALID")
+
+
+def _stop_peer_instruments(
+    instruments: Mapping[str, ProgressRecord],
+    *,
+    keep_key: str,
+    now: str,
+    reason: str = PEER_STOP_REASON,
+) -> dict[str, ProgressRecord]:
+    """Terminal job stop: cancel non-complete peers; preserve COMPLETE/terminal."""
+    out: dict[str, ProgressRecord] = {}
+    for key, progress in instruments.items():
+        if key == keep_key:
+            out[key] = progress
+            continue
+        if progress.state in _TERMINAL or progress.processing_complete:
+            out[key] = progress
+            continue
+        out[key] = _replace_progress(
+            progress,
+            state="CANCELLED",
+            updated_at=now,
+            last_pause_reason=reason,
+            processing_complete=False,
+        )
+    return out
+
+
+def _burn_http_window_replay(
+    progress: ProgressRecord, *, now: str, reason: str | None,
+) -> ProgressRecord:
+    if progress.same_window_resume_count >= MAX_HTTP_WINDOW_REPLAYS:
+        raise ProgressStoreError("MD08_PROGRESS_RESUME_LIMIT")
+    return _replace_progress(
+        progress,
+        state="RUNNING",
+        same_window_resume_count=progress.same_window_resume_count + 1,
+        current_attempt_id=_new_attempt_id(),
+        last_pause_reason=reason,
+        updated_at=now,
+    )
 
 
 class Md08ProgressStore:
@@ -900,7 +1038,12 @@ class Md08ProgressStore:
         return self._with_lock(body)
 
     def resume(self) -> JobRecord:
-        """PAUSED → RUNNING only. Increments same-window resume count + new attempt id."""
+        """PAUSED → RUNNING after wait/budget/token pause.
+
+        Does **not** burn the HTTP window replay limit. Rotates attempt ids so
+        stale commit proofs cannot advance. Real HTTP replays must use
+        resume_http_window_replay() or recover_interrupted_running().
+        """
         def body():
             state = self._load()
             job = state.job
@@ -914,12 +1057,9 @@ class Md08ProgressStore:
                     continue
                 if progress.state != "PAUSED":
                     raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
-                if progress.same_window_resume_count >= MAX_SAME_WINDOW_RESUME:
-                    raise ProgressStoreError("MD08_PROGRESS_RESUME_LIMIT")
                 instruments[key] = _replace_progress(
                     progress,
                     state="RUNNING",
-                    same_window_resume_count=progress.same_window_resume_count + 1,
                     current_attempt_id=_new_attempt_id(),
                     last_pause_reason=None,
                     updated_at=now,
@@ -932,10 +1072,41 @@ class Md08ProgressStore:
             return new_job
         return self._with_lock(body)
 
+    def resume_http_window_replay(self) -> JobRecord:
+        """PAUSED → RUNNING after a real HTTP attempt that must be replayed.
+
+        Burns toward MAX_HTTP_WINDOW_REPLAYS (3). Wait/budget resumes must use
+        resume() instead.
+        """
+        def body():
+            state = self._load()
+            job = state.job
+            if job.state != "PAUSED":
+                raise ProgressStoreError("MD08_PROGRESS_INVALID_TRANSITION")
+            now = _utc_now_iso(self._clock)
+            instruments = {}
+            for key, progress in state.instruments.items():
+                if progress.state in _TERMINAL or progress.processing_complete:
+                    instruments[key] = progress
+                    continue
+                if progress.state != "PAUSED":
+                    raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+                instruments[key] = _burn_http_window_replay(
+                    progress, now=now, reason=None,
+                )
+            new_job = _replace_job(
+                job, state="RUNNING", updated_at=now, pause_reason=None,
+                processing_complete=False,
+            )
+            self._save(StoreState(job=new_job, instruments=instruments))
+            return new_job
+        return self._with_lock(body)
+
     def recover_interrupted_running(self, *, reason: str = "MD08_CRASH_RECOVERY") -> JobRecord:
         """Explicit recovery when durable state is RUNNING after a crash.
 
-        Increments resume count / rotates attempt id. Not a silent transition_job bypass.
+        Burns one HTTP window replay / rotates attempt id. Not a silent
+        transition_job bypass. Wait/budget pauses must use pause+resume.
         """
         reason = _require_reason(reason, allow_none=False)  # type: ignore[assignment]
 
@@ -952,15 +1123,8 @@ class Md08ProgressStore:
                     continue
                 if progress.state != "RUNNING":
                     raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
-                if progress.same_window_resume_count >= MAX_SAME_WINDOW_RESUME:
-                    raise ProgressStoreError("MD08_PROGRESS_RESUME_LIMIT")
-                instruments[key] = _replace_progress(
-                    progress,
-                    state="RUNNING",
-                    same_window_resume_count=progress.same_window_resume_count + 1,
-                    current_attempt_id=_new_attempt_id(),
-                    last_pause_reason=reason,
-                    updated_at=now,
+                instruments[key] = _burn_http_window_replay(
+                    progress, now=now, reason=reason,
                 )
             new_job = _replace_job(
                 job, state="RUNNING", updated_at=now, pause_reason=None,
@@ -1020,7 +1184,9 @@ class Md08ProgressStore:
                 processing_complete=False,
                 updated_at=now,
             )
-            instruments = dict(state.instruments)
+            instruments = _stop_peer_instruments(
+                state.instruments, keep_key=key, now=now,
+            )
             instruments[key] = updated
             new_job = _replace_job(
                 job, state="COVERAGE_UNVERIFIED_STOP", updated_at=now, pause_reason=reason,
@@ -1050,7 +1216,9 @@ class Md08ProgressStore:
                 processing_complete=False,
                 updated_at=now,
             )
-            instruments = dict(state.instruments)
+            instruments = _stop_peer_instruments(
+                state.instruments, keep_key=key, now=now,
+            )
             instruments[key] = updated
             new_job = _replace_job(
                 job, state="FAILED", updated_at=now, pause_reason=reason,
@@ -1060,9 +1228,64 @@ class Md08ProgressStore:
             return updated
         return self._with_lock(body)
 
-    def mark_conflict_failure(self, key: str, proof: DbCommitProof) -> ProgressRecord:
-        """Separate conflict failure path; does not advance the window cursor."""
-        return self.advance_after_db_commit(key, proof, conflict=1)
+    def mark_conflict_failure(self, key: str, ref: ConflictFailureRef) -> ProgressRecord:
+        """Conflict rollback failure — NOT a DB commit assertion path.
+
+        Does not advance the window cursor. Stops peer non-complete instruments
+        while preserving already COMPLETE peers.
+        """
+        if not isinstance(ref, ConflictFailureRef):
+            raise ProgressStoreError("MD08_PROGRESS_CONFLICT_REF_REQUIRED")
+        if ref.is_db_commit_assertion is not False or ref.conflict_needs_review is not True:
+            raise ProgressStoreError("MD08_PROGRESS_CONFLICT_REF_REQUIRED")
+        if isinstance(ref, DbCommitProof):  # pragma: no cover - mutually exclusive types
+            raise ProgressStoreError("MD08_PROGRESS_CONFLICT_REF_REQUIRED")
+
+        def body():
+            state = self._load()
+            job = state.job
+            _require_nonterminal_job(job)
+            if job.state != "RUNNING":
+                raise ProgressStoreError("MD08_PROGRESS_COMMIT_REQUIRES_RUNNING")
+            if key not in state.instruments:
+                raise ProgressStoreError("MD08_PROGRESS_INSTRUMENT_KEY_INVALID")
+            progress = state.instruments[key]
+            if progress.state in _TERMINAL:
+                raise ProgressStoreError("MD08_PROGRESS_TERMINAL_MUTATION_BLOCKED")
+            if progress.state != "RUNNING":
+                raise ProgressStoreError("MD08_PROGRESS_COMMIT_REQUIRES_RUNNING")
+            if ref.job_id != job.job_id or ref.instrument_key != key:
+                raise ProgressStoreError("MD08_PROGRESS_CONFLICT_REF_MISMATCH")
+            if ref.attempt_id != progress.current_attempt_id:
+                raise ProgressStoreError("MD08_PROGRESS_CONFLICT_REF_MISMATCH")
+            if progress.next_window_index >= len(progress.windows):
+                raise ProgressStoreError("MD08_PROGRESS_NO_CURRENT_WINDOW")
+            start_s, end_s = progress.windows[progress.next_window_index]
+            if ref.window_start != _parse_date(start_s) \
+                    or ref.window_end != _parse_date(end_s):
+                raise ProgressStoreError("MD08_PROGRESS_CONFLICT_REF_MISMATCH")
+
+            now = _utc_now_iso(self._clock)
+            updated = _replace_progress(
+                progress,
+                state="FAILED",
+                conflict_count=progress.conflict_count + 1,
+                last_pause_reason="MD08_PRICE_BAR_CONFLICT_NEEDS_REVIEW",
+                processing_complete=False,
+                updated_at=now,
+            )
+            instruments = _stop_peer_instruments(
+                state.instruments, keep_key=key, now=now,
+            )
+            instruments[key] = updated
+            new_job = _replace_job(
+                job, state="FAILED", updated_at=now,
+                pause_reason="MD08_PRICE_BAR_CONFLICT_NEEDS_REVIEW",
+                processing_complete=False,
+            )
+            self._save(StoreState(job=new_job, instruments=instruments))
+            return updated
+        return self._with_lock(body)
 
     def advance_after_db_commit(
         self,
@@ -1075,13 +1298,17 @@ class Md08ProgressStore:
         unverified_coverage: bool = False,
     ) -> ProgressRecord:
         """Advance only while job+instrument are RUNNING, after caller commit assertion."""
+        if conflict != 0:
+            raise ProgressStoreError("MD08_PROGRESS_USE_CONFLICT_FAILURE")
         if not isinstance(proof, DbCommitProof):
+            raise ProgressStoreError("MD08_PROGRESS_COMMIT_PROOF_REQUIRED")
+        if isinstance(proof, ConflictFailureRef):  # pragma: no cover
             raise ProgressStoreError("MD08_PROGRESS_COMMIT_PROOF_REQUIRED")
         if proof.committed is not True or proof.is_verified_database_commit is not False:
             raise ProgressStoreError("MD08_PROGRESS_COMMIT_PROOF_REQUIRED")
         if type(unverified_coverage) is not bool:
             raise ProgressStoreError("MD08_PROGRESS_COUNT_INVALID")
-        _require_counts(inserted=inserted, unchanged=unchanged, conflict=conflict)
+        _require_counts(inserted=inserted, unchanged=unchanged)
 
         def body():
             state = self._load()
@@ -1103,31 +1330,27 @@ class Md08ProgressStore:
             if progress.next_window_index >= len(progress.windows):
                 raise ProgressStoreError("MD08_PROGRESS_NO_CURRENT_WINDOW")
             start_s, end_s = progress.windows[progress.next_window_index]
-            if proof.window_start != _parse_date(start_s) \
-                    or proof.window_end != _parse_date(end_s):
+            window_start = _parse_date(start_s)
+            window_end = _parse_date(end_s)
+            if proof.window_start != window_start or proof.window_end != window_end:
                 raise ProgressStoreError("MD08_PROGRESS_COMMIT_PROOF_MISMATCH")
+            window_days = inclusive_calendar_days(window_start, window_end)
+            if inserted + unchanged > window_days:
+                raise ProgressStoreError("MD08_PROGRESS_WINDOW_COUNT_EXCEEDS_DAYS")
+            next_inserted = progress.inserted_count + inserted
+            next_unchanged = progress.unchanged_count + unchanged
+            # Inclusive days of windows that will be done after this advance.
+            done_days = window_days
+            for idx in range(progress.windows_done):
+                prior_s, prior_e = progress.windows[idx]
+                done_days += inclusive_calendar_days(
+                    _parse_date(prior_s), _parse_date(prior_e),
+                )
+            if next_inserted + next_unchanged > done_days:
+                raise ProgressStoreError("MD08_PROGRESS_CUMULATIVE_COUNT_EXCEEDS_DAYS")
 
             now = _utc_now_iso(self._clock)
             instruments = dict(state.instruments)
-            if conflict:
-                updated = _replace_progress(
-                    progress,
-                    state="FAILED",
-                    conflict_count=progress.conflict_count + conflict,
-                    unverified_coverage=progress.unverified_coverage or unverified_coverage,
-                    last_pause_reason="MD08_PRICE_BAR_CONFLICT_NEEDS_REVIEW",
-                    processing_complete=False,
-                    updated_at=now,
-                )
-                instruments[key] = updated
-                new_job = _replace_job(
-                    job, state="FAILED", updated_at=now,
-                    pause_reason="MD08_PRICE_BAR_CONFLICT_NEEDS_REVIEW",
-                    processing_complete=False,
-                )
-                self._save(StoreState(job=new_job, instruments=instruments))
-                return updated
-
             next_index = progress.next_window_index + 1
             done = progress.windows_done + 1
             complete = next_index >= len(progress.windows)
@@ -1138,8 +1361,8 @@ class Md08ProgressStore:
                 state="PROCESSING_COMPLETE" if complete else "RUNNING",
                 same_window_resume_count=0,
                 current_attempt_id=_new_attempt_id() if not complete else progress.current_attempt_id,
-                inserted_count=progress.inserted_count + inserted,
-                unchanged_count=progress.unchanged_count + unchanged,
+                inserted_count=next_inserted,
+                unchanged_count=next_unchanged,
                 unverified_coverage=progress.unverified_coverage or unverified_coverage,
                 last_pause_reason=None,
                 processing_complete=complete,
@@ -1160,12 +1383,15 @@ class Md08ProgressStore:
 
 
 __all__ = (
+    "ConflictFailureRef",
     "DbCommitProof",
     "JOB_FILE",
     "JOB_LOCK_FILE",
     "JobRecord",
+    "MAX_HTTP_WINDOW_REPLAYS",
     "MAX_SAME_WINDOW_RESUME",
     "Md08ProgressStore",
+    "PEER_STOP_REASON",
     "PROGRESS_PREFIX",
     "ProgressRecord",
     "ProgressStoreError",
@@ -1173,5 +1399,6 @@ __all__ = (
     "STATE_LOCK_FILE",
     "STORE_POLICY_VERSION",
     "StoreState",
+    "WAIT_PAUSE_REASONS",
     "instrument_key",
 )

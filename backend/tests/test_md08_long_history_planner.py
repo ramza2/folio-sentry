@@ -34,10 +34,13 @@ from app.md08_long_history_planner import (
     target_span_for_depth,
 )
 from app.md08_progress_store import (
+    MAX_HTTP_WINDOW_REPLAYS,
     MAX_SAME_WINDOW_RESUME,
+    PEER_STOP_REASON,
     STATE_FILE,
     STATE_LOCK_FILE,
     STORE_POLICY_VERSION,
+    ConflictFailureRef,
     DbCommitProof,
     Md08ProgressStore,
     ProgressStoreError,
@@ -68,6 +71,17 @@ def _sched(market, *, targets=2, window=False, timer=False, lock=False, fire=Non
 def _proof(store: Md08ProgressStore, key: str, window: CalendarWindow) -> DbCommitProof:
     job = store.load_job()
     return DbCommitProof(
+        job_id=job.job_id,
+        instrument_key=key,
+        window_start=window.start,
+        window_end=window.end,
+        attempt_id=store.current_attempt_id(key),
+    )
+
+
+def _conflict_ref(store: Md08ProgressStore, key: str, window: CalendarWindow) -> ConflictFailureRef:
+    job = store.load_job()
+    return ConflictFailureRef(
         job_id=job.job_id,
         instrument_key=key,
         window_start=window.start,
@@ -157,6 +171,7 @@ def test_budget_reservation_both_markets_and_token_headroom():
         token_new_issue_approved=True,
     )
     reserved = reserve_md08_budget(ledger)
+    assert reserved.effective_cap == 40
     assert reserved.reserved_md06_slots == 5
     assert reserved.reserved_token_slots == 2
     assert reserved.spendable_for_md08 == 40 - 5 - 5 - 2
@@ -176,7 +191,27 @@ def test_md08_spend_cap_le_40_under_manual_ledger_60():
     )
     reserved = reserve_md08_budget(ledger)
     assert reserved.request_cap == 60
-    assert reserved.spendable_for_md08 == MD08_SPEND_CAP == 40
+    assert reserved.effective_cap == MD08_SPEND_CAP == 40
+    # Usable token still reserves 1 quote slot under effective_cap 40.
+    assert reserved.reserved_token_slots == 1
+    assert reserved.spendable_for_md08 == 39
+    assert reserved.spendable_for_md08 + reserved.used_requests_24h <= 40
+
+
+def test_budget_used_at_40_pauses_even_under_shared_cap_60():
+    ledger = BudgetLedgerInput(
+        used_requests_24h=40,
+        request_cap=MANUAL_REQUEST_CAP,
+        md06_kr=_sched("KR", targets=0),
+        md06_us=_sched("US", targets=0),
+        token_may_need_new_issue=False,
+        token_usable_cached=True,
+        token_new_issue_approved=False,
+    )
+    reserved = reserve_md08_budget(ledger)
+    assert reserved.effective_cap == 40
+    assert reserved.spendable_for_md08 == 0
+    assert reserved.pause_reason == "MD08_USED_AT_OR_ABOVE_SPEND_CAP"
 
 
 def test_budget_token_unusable_without_new_issue_pauses():
@@ -217,6 +252,7 @@ def test_budget_exhaust_pauses_and_caps_unchanged():
         token_new_issue_approved=False,
     )
     reserved = reserve_md08_budget(ledger)
+    assert reserved.effective_cap == 40
     assert reserved.spendable_for_md08 == 0
     assert reserved.pause_reason == "MD08_BUDGET_RESERVATION_SHORTFALL"
 
@@ -224,16 +260,28 @@ def test_budget_exhaust_pauses_and_caps_unchanged():
 def test_allow_to_run_md06_first_and_budget():
     now = datetime(2026, 12, 1, 15, 0, tzinfo=ZoneInfo("Asia/Seoul"))
     budget = BudgetReservation(
-        request_cap=40, used_requests_24h=1, reserved_md06_slots=0,
+        request_cap=40, effective_cap=40, used_requests_24h=1, reserved_md06_slots=0,
         reserved_token_slots=1, reserved_total=1, spendable_for_md08=38, pause_reason=None,
     )
-    ok = allow_md08_for_market("KR", now, schedule=_sched("KR", targets=2), budget=budget)
+    kr = _sched("KR", targets=2)
+    us = _sched("US", targets=2)
+    ok = allow_md08_for_market(
+        "KR", now, schedule=kr, md06_kr=kr, md06_us=us, budget=budget,
+    )
     assert ok.allowed is True
     assert ok.planner_allow_is_not_execution_approval is True
     blocked = allow_md08_for_market(
-        "KR", now, schedule=_sched("KR", targets=2, lock=True), budget=budget,
+        "KR", now, schedule=_sched("KR", targets=2, lock=True),
+        md06_kr=_sched("KR", targets=2, lock=True), md06_us=us, budget=budget,
     )
+    assert blocked.allowed is False
     assert blocked.reason_code == "MD08_MD06_LOCK_HELD"
+    peer_busy = allow_md08_for_market(
+        "KR", now, schedule=kr, md06_kr=kr,
+        md06_us=_sched("US", targets=2, window=True), budget=budget,
+    )
+    assert peer_busy.allowed is False
+    assert peer_busy.reason_code == "MD08_MD06_WINDOW_OPEN"
 
 
 def test_empty_short_and_kr_100_never_prove_coverage():
@@ -314,8 +362,15 @@ def test_advance_only_after_commit_and_crash_same_window(tmp_path: Path):
         )
     before = store.load_progress(key)
     assert before.next_window_index == 0
-    store.pause(reason="MD08_CRASH_SIM")
+    # Wait resume must not burn HTTP replay limit.
+    store.pause(reason="MD08_BUDGET_RESERVATION_SHORTFALL")
     store.resume()
+    waited = store.load_progress(key)
+    assert waited.next_window_index == 0
+    assert waited.same_window_resume_count == 0
+    # Real HTTP interrupt replay burns toward max 3.
+    store.pause(reason="MD08_HTTP_ATTEMPT_INTERRUPTED")
+    store.resume_http_window_replay()
     mid = store.load_progress(key)
     assert mid.next_window_index == 0
     assert mid.same_window_resume_count == 1
@@ -327,25 +382,48 @@ def test_advance_only_after_commit_and_crash_same_window(tmp_path: Path):
     assert advanced.coverage_verified is False
 
 
+def test_wait_resume_does_not_burn_http_replay_limit(tmp_path: Path):
+    store = Md08ProgressStore(tmp_path)
+    store.create_job(approval=APPROVAL, plans=_plans())
+    key = instrument_key("KR", "005930")
+    store.start()
+    for _ in range(MAX_HTTP_WINDOW_REPLAYS + 2):
+        store.pause(reason="MD08_TOKEN_NOT_READY_GAP")
+        store.resume()
+    progress = store.load_progress(key)
+    assert progress.same_window_resume_count == 0
+    assert progress.state == "RUNNING"
+
+
 def test_resume_limit_and_conflict_fail(tmp_path: Path):
     store = Md08ProgressStore(tmp_path)
     store.create_job(approval=APPROVAL, plans=_plans())
     key = instrument_key("US", "AAPL")
+    peer = instrument_key("KR", "005930")
     store.start()
     for _ in range(MAX_SAME_WINDOW_RESUME):
-        store.pause(reason="MD08_TOKEN_NOT_READY_GAP")
-        store.resume()
+        store.pause(reason="MD08_HTTP_ATTEMPT_INTERRUPTED")
+        store.resume_http_window_replay()
     with pytest.raises(ProgressStoreError, match="MD08_PROGRESS_RESUME_LIMIT"):
-        store.pause(reason="MD08_TOKEN_NOT_READY_GAP")
-        store.resume()
+        store.pause(reason="MD08_HTTP_ATTEMPT_INTERRUPTED")
+        store.resume_http_window_replay()
 
     store2 = Md08ProgressStore(tmp_path / "b")
     store2.create_job(approval=APPROVAL, plans=_plans())
     store2.start()
     window = store2.current_window(key)
-    failed = store2.mark_conflict_failure(key, _proof(store2, key, window))
+    failed = store2.mark_conflict_failure(key, _conflict_ref(store2, key, window))
     assert failed.state == "FAILED"
+    assert failed.conflict_count == 1
     assert store2.load_job().state == "FAILED"
+    assert store2.load_progress(peer).state == "CANCELLED"
+    assert store2.load_progress(peer).last_pause_reason == PEER_STOP_REASON
+    with pytest.raises(ProgressStoreError, match="MD08_PROGRESS_USE_CONFLICT_FAILURE"):
+        store2_ok = Md08ProgressStore(tmp_path / "c")
+        store2_ok.create_job(approval=APPROVAL, plans=_plans())
+        store2_ok.start()
+        w = store2_ok.current_window(key)
+        store2_ok.advance_after_db_commit(key, _proof(store2_ok, key, w), conflict=1)
 
 
 def test_processing_complete_still_coverage_unverified(tmp_path: Path):
@@ -410,10 +488,33 @@ def test_unverified_coverage_stop_is_not_complete(tmp_path: Path):
     store.create_job(approval=APPROVAL, plans=_plans())
     store.start()
     key = instrument_key("KR", "005930")
+    peer = instrument_key("US", "AAPL")
     stopped = store.mark_unverified_coverage_stop(key, reason="UNVERIFIED_COVERAGE_EMPTY")
     assert stopped.state == "COVERAGE_UNVERIFIED_STOP"
     assert stopped.processing_complete is False
     assert store.load_job().state == "COVERAGE_UNVERIFIED_STOP"
+    assert store.load_progress(peer).state == "CANCELLED"
+
+
+def test_terminal_job_stops_peers_preserves_complete(tmp_path: Path):
+    store = Md08ProgressStore(tmp_path)
+    plans = _plans(end=date(2026, 1, 31))
+    store.create_job(approval=APPROVAL, plans=plans)
+    store.start()
+    kr = instrument_key("KR", "005930")
+    us = instrument_key("US", "AAPL")
+    while True:
+        window = store.current_window(kr)
+        if window is None:
+            break
+        store.advance_after_db_commit(kr, _proof(store, kr, window), inserted=1)
+    assert store.load_progress(kr).processing_complete is True
+    assert store.load_progress(us).state == "RUNNING"
+    store.fail_instrument(us, reason="MD08_TRANSPORT_HARD_ERROR")
+    assert store.load_job().state == "FAILED"
+    assert store.load_progress(us).state == "FAILED"
+    assert store.load_progress(kr).state == "PROCESSING_COMPLETE"
+    assert store.load_progress(kr).processing_complete is True
 
 
 def test_transition_job_cannot_bypass_resume(tmp_path: Path):
@@ -471,8 +572,57 @@ def test_negative_and_conflict_count_gates(tmp_path: Path):
     proof = _proof(store, key, window)
     with pytest.raises(ProgressStoreError, match="MD08_PROGRESS_COUNT_INVALID"):
         store.advance_after_db_commit(key, proof, inserted=-1)
-    with pytest.raises(ProgressStoreError, match="MD08_PROGRESS_CONFLICT_COUNTS_INVALID"):
+    with pytest.raises(ProgressStoreError, match="MD08_PROGRESS_USE_CONFLICT_FAILURE"):
         store.advance_after_db_commit(key, proof, inserted=1, conflict=1)
+    with pytest.raises(ProgressStoreError, match="MD08_PROGRESS_WINDOW_COUNT_EXCEEDS_DAYS"):
+        store.advance_after_db_commit(
+            key, proof, inserted=window.inclusive_days + 1, unchanged=0,
+        )
+    with pytest.raises(ProgressStoreError, match="MD08_PROGRESS_CONFLICT_REF_REQUIRED"):
+        store.mark_conflict_failure(key, proof)  # type: ignore[arg-type]
+
+
+def test_load_revalidates_pilot_plan_contract(tmp_path: Path):
+    store = Md08ProgressStore(tmp_path)
+    store.create_job(approval=APPROVAL, plans=_plans())
+    import json
+    path = tmp_path / STATE_FILE
+    data = json.loads(path.read_text(encoding="utf-8"))
+    # Keep a valid contiguous cover of the same span, but non-canonical split:
+    # move one day from window[1] into window[0] (window[1] is typically 100d).
+    first_key = next(iter(data["instruments"]))
+    windows = data["instruments"][first_key]["windows"]
+    assert len(windows) >= 2
+    first_end = date.fromisoformat(windows[0][1])
+    second_start = date.fromisoformat(windows[1][0])
+    assert second_start == first_end + timedelta(days=1)
+    windows[0][1] = (first_end + timedelta(days=1)).isoformat()
+    windows[1][0] = (first_end + timedelta(days=2)).isoformat()
+    path.write_text(json.dumps(data), encoding="utf-8")
+    path.chmod(0o600)
+    with pytest.raises(ProgressStoreError, match="MD08_PROGRESS_PLAN_APPROVAL_MISMATCH"):
+        store.load_job()
+
+    store2 = Md08ProgressStore(tmp_path / "symbols")
+    store2.create_job(approval=APPROVAL, plans=_plans())
+    path2 = tmp_path / "symbols" / STATE_FILE
+    data2 = json.loads(path2.read_text(encoding="utf-8"))
+    data2["job"]["instrument_keys"] = ["KR:000660", "US:AAPL"]
+    # Keep instruments keys mismatched → corrupt before approval revalidation.
+    path2.write_text(json.dumps(data2), encoding="utf-8")
+    path2.chmod(0o600)
+    with pytest.raises(ProgressStoreError, match="MD08_PROGRESS_CORRUPT"):
+        store2.load_job()
+
+    store3 = Md08ProgressStore(tmp_path / "approval")
+    store3.create_job(approval=APPROVAL, plans=_plans())
+    path3 = tmp_path / "approval" / STATE_FILE
+    data3 = json.loads(path3.read_text(encoding="utf-8"))
+    data3["job"]["approval_id"] = "x"  # too short
+    path3.write_text(json.dumps(data3), encoding="utf-8")
+    path3.chmod(0o600)
+    with pytest.raises(ProgressStoreError, match="MD08_PROGRESS_APPROVAL_SCOPE_FIXED"):
+        store3.load_job()
 
 
 def test_strict_json_rejects_type_coercion_and_approval_tamper(tmp_path: Path):

@@ -462,8 +462,9 @@ live KIS or deploy permission.**
 Split for reviewability:
 - **MD08B1:** Progress file schema (atomic write/fsync; post-commit advance) +
   pure planners (calendar/row-cap aware windows) + synthetic tests (window math,
-  pause/resume, dynamic budget reservation, crash same-window idempotent resume,
-  empty/`UNVERIFIED_COVERAGE`). See `docs/MD08B1_LONG_HISTORY_PLANNER.md`.
+  wait vs HTTP replay, `effective_cap` budget, dual-market MD06 deny, load-time
+  pilot revalidation, peer-stop, ConflictFailureRef, empty/`UNVERIFIED_COVERAGE`).
+  See `docs/MD08B1_LONG_HISTORY_PLANNER.md`.
 - **MD08B2 (required before live collect):** SIG03 `COUNT(*) OVER()` snapshot
   consistency + empty + PostgreSQL concurrent-insert tests (§7).
 - Still no MiniPC / KIS in either B1 or B2.

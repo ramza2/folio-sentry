@@ -129,9 +129,14 @@ class BudgetLedgerInput:
 
 @dataclass(frozen=True, slots=True)
 class BudgetReservation:
-    """Spendable MD08 slots after MD06 + token headroom. Caps unchanged."""
+    """Spendable MD08 slots after MD06 + token headroom.
+
+    Shared ledger may report cap 40 or 60, but MD08 effective_cap is always
+    min(shared_cap, 40). Rolling MD08 spend never exceeds 40.
+    """
 
     request_cap: int
+    effective_cap: int
     used_requests_24h: int
     reserved_md06_slots: int
     reserved_token_slots: int
@@ -364,11 +369,22 @@ def _validate_schedule(item: Md06ScheduleInput, expected: Market) -> None:
         _require_aware(item.next_timer_fire_at)
 
 
+def _md06_busy(sched: Md06ScheduleInput) -> str | None:
+    if sched.collector_lock_held:
+        return "MD08_MD06_LOCK_HELD"
+    if sched.timer_active:
+        return "MD08_MD06_TIMER_ACTIVE"
+    if sched.in_collection_window:
+        return "MD08_MD06_WINDOW_OPEN"
+    return None
+
+
 def reserve_md08_budget(ledger: BudgetLedgerInput) -> BudgetReservation:
     """Dynamic reservation: ledger + both markets' MD06 + token headroom.
 
-    MD08 spendable is capped at MD08_SPEND_CAP (40) even when request_cap is
-    the manual shared ledger ceiling of 60.
+    effective_cap = min(shared_cap, 40)
+    spendable = max(effective_cap − used − reserved, 0)
+    Shared cap 60 never lets MD08 rolling total exceed 40; used ≥ 40 → pause.
     """
     if not isinstance(ledger, BudgetLedgerInput):
         raise PlannerError("MD08_BUDGET_INPUT_INVALID")
@@ -386,6 +402,13 @@ def reserve_md08_budget(ledger: BudgetLedgerInput) -> BudgetReservation:
     _validate_schedule(ledger.md06_kr, "KR")
     _validate_schedule(ledger.md06_us, "US")
 
+    effective_cap = min(ledger.request_cap, MD08_SPEND_CAP)
+    if effective_cap != MD08_SPEND_CAP and ledger.request_cap == MANUAL_REQUEST_CAP:
+        # Manual shared ceiling 60 is observable, but MD08 effective stays 40.
+        pass
+    if type(effective_cap) is not int or effective_cap != min(ledger.request_cap, 40):
+        raise PlannerError("MD08_BUDGET_INPUT_INVALID")
+
     reserved_md06 = 0
     for sched in (ledger.md06_kr, ledger.md06_us):
         if sched.in_collection_window or sched.timer_active or sched.collector_lock_held:
@@ -394,8 +417,23 @@ def reserve_md08_budget(ledger: BudgetLedgerInput) -> BudgetReservation:
             reserved_md06 += sched.active_target_count
 
     pause = None
+    if ledger.used_requests_24h >= MD08_SPEND_CAP:
+        pause = "MD08_USED_AT_OR_ABOVE_SPEND_CAP"
+        reserved_token = 0
+        reserved_total = reserved_md06
+        spendable = 0
+        return BudgetReservation(
+            request_cap=ledger.request_cap,
+            effective_cap=effective_cap,
+            used_requests_24h=ledger.used_requests_24h,
+            reserved_md06_slots=reserved_md06,
+            reserved_token_slots=reserved_token,
+            reserved_total=reserved_total,
+            spendable_for_md08=0,
+            pause_reason=pause,
+        )
+
     if not ledger.token_usable_cached and not ledger.token_new_issue_approved:
-        # Unusable token + unapproved new issue → pause before spending.
         reserved_token = 2
         pause = "MD08_TOKEN_UNUSABLE_NEW_ISSUE_UNAPPROVED"
     elif ledger.token_may_need_new_issue or not ledger.token_usable_cached:
@@ -410,16 +448,17 @@ def reserve_md08_budget(ledger: BudgetLedgerInput) -> BudgetReservation:
         reserved_token = 1
 
     reserved_total = reserved_md06 + reserved_token
-    remaining = ledger.request_cap - ledger.used_requests_24h - reserved_total
-    # Hard MD08 ceiling ≤40 regardless of manual ledger cap 60.
-    spendable = min(max(remaining, 0), MD08_SPEND_CAP)
-    if pause is None and (remaining <= 0 or spendable <= 0):
-        spendable = 0
+    # Forbid interpreting shared cap 60 as room to exceed MD08 rolling 40.
+    spendable = max(effective_cap - ledger.used_requests_24h - reserved_total, 0)
+    if spendable + ledger.used_requests_24h > MD08_SPEND_CAP:
+        raise PlannerError("MD08_SPEND_CAP_INVARIANT")
+    if pause is None and spendable <= 0:
         pause = "MD08_BUDGET_RESERVATION_SHORTFALL"
     elif pause is not None:
         spendable = 0
     return BudgetReservation(
         request_cap=ledger.request_cap,
+        effective_cap=effective_cap,
         used_requests_24h=ledger.used_requests_24h,
         reserved_md06_slots=reserved_md06,
         reserved_token_slots=reserved_token,
@@ -434,21 +473,32 @@ def allow_md08_for_market(
     now: datetime,
     *,
     schedule: Md06ScheduleInput,
+    md06_kr: Md06ScheduleInput,
+    md06_us: Md06ScheduleInput,
     budget: BudgetReservation,
 ) -> AllowToRunDecision:
-    """MD06 always wins for that market; both markets already reserved in budget.
+    """Deny if either market's MD06 window/service/lock is active or unclear.
 
-    Planner allowed=True is not MD08C execution approval.
+    Planner allowed=True is not MD08C execution approval; real mutual exclusion
+    remains a separate MD08C requirement.
     """
     mkt = _require_market(market)
     _require_aware(now)
+    # Fail closed on unclear before any allow=true.
+    _validate_schedule(md06_kr, "KR")
+    _validate_schedule(md06_us, "US")
     _validate_schedule(schedule, mkt)
-    if schedule.collector_lock_held:
-        return AllowToRunDecision(market=mkt, allowed=False, reason_code="MD08_MD06_LOCK_HELD")
-    if schedule.timer_active:
-        return AllowToRunDecision(market=mkt, allowed=False, reason_code="MD08_MD06_TIMER_ACTIVE")
-    if schedule.in_collection_window or md06_collection_window_open(mkt, now):
-        return AllowToRunDecision(market=mkt, allowed=False, reason_code="MD08_MD06_WINDOW_OPEN")
+    if schedule.market != mkt:
+        raise PlannerError("MD08_SCHEDULE_INPUT_INVALID")
+
+    for peer in (md06_kr, md06_us):
+        busy = _md06_busy(peer)
+        if busy is not None:
+            return AllowToRunDecision(market=mkt, allowed=False, reason_code=busy)
+        if peer.market == mkt and md06_collection_window_open(mkt, now):
+            return AllowToRunDecision(
+                market=mkt, allowed=False, reason_code="MD08_MD06_WINDOW_OPEN",
+            )
     if budget.pause_reason is not None or budget.spendable_for_md08 <= 0:
         return AllowToRunDecision(
             market=mkt, allowed=False,
