@@ -14,8 +14,8 @@ FakeStore unit tests must NOT be cited as this PASS.
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date, datetime, timezone
-from decimal import Decimal
 import os
 import threading
 
@@ -51,14 +51,24 @@ DAY2 = date(2026, 11, 18)
 SYM_A = "880010"
 SYM_B = "880011"
 
+# Proven MD03 folio_ci OHLC band: high>=max(open,close), low<=min(open,close).
+_OHLC = {
+    "stck_oprc": "100",
+    "stck_hgpr": "110",
+    "stck_lwpr": "90",
+    "stck_clpr": "105",
+    "acml_vol": "123456",
+}
 
-def _batch(symbol: str, days: list[date], *, close: str = "71000"):
+
+def _batch(symbol: str, days: list[date], *, close: str | None = None):
     identity = InstrumentIdentity("KR", "XKRX", symbol, "KRW")
+    clpr = close if close is not None else _OHLC["stck_clpr"]
     rows = [
         {
             "stck_bsop_date": d.strftime("%Y%m%d"),
-            "stck_oprc": "70000", "stck_hgpr": "72000",
-            "stck_lwpr": "69000", "stck_clpr": close, "acml_vol": "1",
+            **_OHLC,
+            "stck_clpr": clpr,
         }
         for d in days
     ]
@@ -119,13 +129,15 @@ with Session(engine) as db, db.begin():
 
 assert instrument_id is not None
 
-# Conflict in a nested savepoint must not leave partial rows or wipe priors.
-from dataclasses import replace
+# Conflict: OHLC-valid bars that diverge only on close (MD03 pattern).
+# Batch = DAY2 unchanged + DAY close+1 → repository conflict; nested
+# savepoint must not leave partial rows or wipe priors.
 with Session(engine) as db, db.begin():
-    two = _batch(SYM_A, [DAY2, DAY], close="71000")
+    two = _batch(SYM_A, [DAY2, DAY])
+    day_bar = two.bars[1]
     conflict_batch = replace(two, bars=(
         two.bars[0],
-        replace(two.bars[1], close=Decimal("99999")),
+        replace(day_bar, close=day_bar.close + 1),
     ))
     count_before = db.scalars(
         select(func.count()).select_from(PriceBar).where(
@@ -170,7 +182,7 @@ def _writer(symbol: str, day: date) -> None:
                 db.add(inst)
                 db.flush()
             barrier.wait(timeout=10)
-            batch = _batch(symbol, [day], close="100")
+            batch = _batch(symbol, [day])
             insert_reference_daily_batch(
                 db, inst.id, batch, now=FETCHED, allow_write=True,
             )
