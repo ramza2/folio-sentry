@@ -470,10 +470,14 @@ Split for reviewability:
 - Still no MiniPC / KIS in either B1 or B2.
 
 ### Phase MD08C — Gated collector core
-- CLI or owner-auth POST (TBD) behind independent flags, default `no`.
-- Same shared state; MD06 mutual exclusion + lock order; pre-HTTP revalidation;
-  durable pause/resume; RAW reference inserts only; conflict fail-closed.
-- Synthetic transport CI only until live approval.
+Split for reviewability:
+- **MD08C1:** default-off **execution safety controller** (mutual exclusion,
+  lock order/timeout, dual-market revalidation, under-flock pre-HTTP, durable
+  HTTP intent, wait vs HTTP replay). No CLI/API wiring. See
+  `docs/MD08C1_EXECUTION_SAFETY.md`. Verified control ≠ ops wiring.
+- **MD08C2/C3:** CLI or owner-auth POST (TBD) behind independent flags, default
+  `no`; RAW reference inserts; conflict fail-closed; synthetic transport CI
+  until live approval.
 
 ### Phase MD08D — Owner UI progress (optional)
 - Per-instrument progress/quality/`UNVERIFIED_COVERAGE` labels; no auto poll of

@@ -183,6 +183,15 @@ class Md08cCollectorContract:
     keep_24h_token_issue_gap: Literal[True] = True
     default_deny_new_token_for_md08: Literal[True] = True
     no_trade_signals_or_alerts: Literal[True] = True
+    # MD08C1 execution-safety controller (default OFF; no CLI/ops wiring).
+    execution_safety_controller_default_off: Literal[True] = True
+    share_md06_collector_lock_without_markers: Literal[True] = True
+    durable_http_intent_before_request: Literal[True] = True
+    max_http_window_replays_3: Literal[True] = True
+    wait_resume_must_not_burn_http_replay: Literal[True] = True
+    peer_instrument_replay_isolation: Literal[True] = True
+    stale_running_recovery_requires_execution_lock: Literal[True] = True
+    collector_cli_wiring_deferred_to_c2_c3: Literal[True] = True
 
 
 MD08C_CONTRACT = Md08cCollectorContract()

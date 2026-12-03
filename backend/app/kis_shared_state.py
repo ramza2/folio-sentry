@@ -73,6 +73,18 @@ class TokenReadiness:
     gap_ends_at: float | None = None
 
 
+@dataclass(frozen=True)
+class HttpPreflight:
+    """Under-flock HTTP gate snapshot. No debit, no transport, no secrets."""
+
+    used_requests_24h: int
+    request_cap: int
+    slots_remaining: int
+    quote_spacing_ok: bool
+    token_readiness: TokenReadiness
+    needs_token: bool
+
+
 def _valid_token(value: object) -> bool:
     return isinstance(value, str) and 10 <= len(value) <= 4096 and not any(
         character.isspace() for character in value
@@ -278,6 +290,38 @@ class KisSharedState:
         state["last_clock"] = now
         self._write(state)  # durable reservation BEFORE an outbound request
 
+    def _token_readiness_from_state(
+        self, state: dict, now: float, *, allow_new_token: bool,
+    ) -> tuple[TokenReadiness, bool, int, bool]:
+        """Compute readiness from an already-locked state snapshot."""
+        token = state["token"]
+        needs_token = token is None or state["expires_at"] <= now + 60
+        recent_count = sum(ts > now - 86400 for ts in state["requests"])
+        spacing_ok = (
+            state["last_quote_attempt"] is None
+            or now - state["last_quote_attempt"] >= MIN_QUOTE_GAP
+        )
+        if not needs_token:
+            if recent_count + 1 > self._request_cap:
+                return TokenReadiness(TOKEN_ISSUE_DENIED), needs_token, recent_count, spacing_ok
+            return TokenReadiness(TOKEN_USABLE), needs_token, recent_count, spacing_ok
+        if recent_count + 2 > self._request_cap:
+            return TokenReadiness(TOKEN_ISSUE_DENIED), needs_token, recent_count, spacing_ok
+        if not allow_new_token:
+            return TokenReadiness(TOKEN_ISSUE_DENIED), needs_token, recent_count, spacing_ok
+        if state["last_token_attempt"] is not None \
+                and now - state["last_token_attempt"] < MIN_TOKEN_ISSUE_GAP:
+            return (
+                TokenReadiness(
+                    TOKEN_ISSUE_GAP_ACTIVE,
+                    gap_ends_at=float(state["last_token_attempt"]) + MIN_TOKEN_ISSUE_GAP,
+                ),
+                needs_token,
+                recent_count,
+                spacing_ok,
+            )
+        return TokenReadiness(TOKEN_ISSUABLE), needs_token, recent_count, spacing_ok
+
     def inspect_token_readiness(
         self, credentials: KisCredentials, *, allow_new_token: bool = False,
     ) -> TokenReadiness:
@@ -295,24 +339,10 @@ class KisSharedState:
             with self._lock():
                 state = self._read(fingerprint)
                 now = self._now(state)
-                token = state["token"]
-                needs_token = token is None or state["expires_at"] <= now + 60
-                recent_count = sum(ts > now - 86400 for ts in state["requests"])
-                if not needs_token:
-                    if recent_count + 1 > self._request_cap:
-                        return TokenReadiness(TOKEN_ISSUE_DENIED)
-                    return TokenReadiness(TOKEN_USABLE)
-                if recent_count + 2 > self._request_cap:
-                    return TokenReadiness(TOKEN_ISSUE_DENIED)
-                if not allow_new_token:
-                    return TokenReadiness(TOKEN_ISSUE_DENIED)
-                if state["last_token_attempt"] is not None \
-                        and now - state["last_token_attempt"] < MIN_TOKEN_ISSUE_GAP:
-                    return TokenReadiness(
-                        TOKEN_ISSUE_GAP_ACTIVE,
-                        gap_ends_at=float(state["last_token_attempt"]) + MIN_TOKEN_ISSUE_GAP,
-                    )
-                return TokenReadiness(TOKEN_ISSUABLE)
+                readiness, _, _, _ = self._token_readiness_from_state(
+                    state, now, allow_new_token=allow_new_token,
+                )
+                return readiness
         except KisSharedStateError as exc:
             code = str(exc)
             if code in _READINESS_STATE_UNAVAILABLE:
@@ -320,6 +350,32 @@ class KisSharedState:
             if code in _READINESS_ISSUE_DENIED:
                 return TokenReadiness(TOKEN_ISSUE_DENIED)
             return TokenReadiness(TOKEN_STATE_UNAVAILABLE)
+
+    def inspect_http_preflight(
+        self, credentials: KisCredentials, *, allow_new_token: bool = False,
+    ) -> HttpPreflight:
+        """Under-flock pre-HTTP snapshot for MD08C1. No debit, no transport.
+
+        Callers must still invoke call_quote for any real HTTP; this only
+        revalidates rolling ledger, spacing, and token readiness under flock.
+        """
+        if not isinstance(credentials, KisCredentials):
+            raise KisSharedStateError("INVALID_KIS_CREDENTIALS")
+        fingerprint = hashlib.sha256(credentials.appkey.encode("utf-8")).hexdigest()
+        with self._lock():
+            state = self._read(fingerprint)
+            now = self._now(state)
+            readiness, needs_token, used, spacing_ok = self._token_readiness_from_state(
+                state, now, allow_new_token=allow_new_token,
+            )
+            return HttpPreflight(
+                used_requests_24h=used,
+                request_cap=self._request_cap,
+                slots_remaining=max(self._request_cap - used, 0),
+                quote_spacing_ok=spacing_ok,
+                token_readiness=readiness,
+                needs_token=needs_token,
+            )
 
     def call_quote(
         self, credentials: KisCredentials, transport: Transport, *,

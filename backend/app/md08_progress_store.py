@@ -9,6 +9,10 @@ Budget/token waits use resume() and do not burn the HTTP replay limit.
 Real HTTP attempt replay uses resume_http_window_replay() or
 recover_interrupted_running(), capped at MAX_HTTP_WINDOW_REPLAYS (3).
 Conflict rollback uses ConflictFailureRef — not DbCommitProof.
+
+MD08C1 extends each instrument with durable HTTP intent phases in the same
+atomic md08-state.json. Wait pauses must keep phase NONE; real/unclear HTTP
+intent forbids normal resume() bypass.
 """
 from __future__ import annotations
 
@@ -56,6 +60,12 @@ WAIT_PAUSE_REASONS = frozenset({
     "MD08_MD06_TIMER_ACTIVE",
     "MD08_MD06_SCHEDULE_UNCLEAR",
     "MD08_PAUSED",
+    "MD08_EXEC_LOCK_TIMEOUT",
+    "MD08_EXEC_LOCK_BUSY",
+    "MD08_PREFLIGHT_SPACING",
+    "MD08_PREFLIGHT_CAP",
+    "MD08_PREFLIGHT_TOKEN",
+    "MD08_SLICE_BUDGET_EXHAUSTED",
 })
 STATE_FILE = "md08-state.json"
 STATE_LOCK_FILE = "md08-state.lock"
@@ -83,6 +93,9 @@ JobState = Literal[
     "COVERAGE_UNVERIFIED_STOP",
 ]
 InstrumentState = JobState
+HttpIntentPhase = Literal["NONE", "INTENT_RECORDED", "REQUEST_ATTEMPTED"]
+_HTTP_INTENT_PHASES = frozenset({"NONE", "INTENT_RECORDED", "REQUEST_ATTEMPTED"})
+_HTTP_INTENT_ACTIVE = frozenset({"INTENT_RECORDED", "REQUEST_ATTEMPTED"})
 
 _TERMINAL = frozenset({
     "FAILED", "CANCELLED", "PROCESSING_COMPLETE", "COVERAGE_UNVERIFIED_STOP",
@@ -178,6 +191,10 @@ class ProgressRecord:
     processing_complete: bool
     updated_at: str
     policy_version: str
+    # MD08C1 durable HTTP attempt intent (same atomic state file).
+    http_intent_phase: HttpIntentPhase = "NONE"
+    http_intent_window_index: int | None = None
+    http_intent_attempt_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -436,6 +453,28 @@ def _job_from_mapping(data: Mapping[str, Any]) -> JobRecord:
     )
 
 
+def _parse_http_intent(
+    data: Mapping[str, Any], *, next_index: int, current_attempt_id: str,
+) -> tuple[HttpIntentPhase, int | None, str | None]:
+    phase = data["http_intent_phase"]
+    if phase not in _HTTP_INTENT_PHASES:
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    window_index = data["http_intent_window_index"]
+    attempt_id = data["http_intent_attempt_id"]
+    if phase == "NONE":
+        if window_index is not None or attempt_id is not None:
+            raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+        return "NONE", None, None
+    if type(window_index) is not int or isinstance(window_index, bool) or window_index < 0:
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    if window_index != next_index:
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    parsed_attempt = _require_uuid(attempt_id)
+    if parsed_attempt != current_attempt_id:
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    return phase, window_index, parsed_attempt  # type: ignore[return-value]
+
+
 def _progress_from_mapping(data: Mapping[str, Any], *, job_id: str) -> ProgressRecord:
     required = {
         "job_id", "instrument_key", "market", "symbol", "target_start", "target_end",
@@ -444,6 +483,7 @@ def _progress_from_mapping(data: Mapping[str, Any], *, job_id: str) -> ProgressR
         "unchanged_count", "conflict_count", "unverified_coverage",
         "last_pause_reason", "coverage_verified", "history_end_proven",
         "processing_complete", "updated_at", "policy_version",
+        "http_intent_phase", "http_intent_window_index", "http_intent_attempt_id",
     }
     if set(data) != required:
         raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
@@ -491,6 +531,12 @@ def _progress_from_mapping(data: Mapping[str, Any], *, job_id: str) -> ProgressR
         data["last_pause_reason"],
         allow_none=state not in ("PAUSED", "FAILED", "CANCELLED", "COVERAGE_UNVERIFIED_STOP"),
     )
+    current_attempt = _require_uuid(data["current_attempt_id"])
+    phase, intent_window, intent_attempt = _parse_http_intent(
+        data, next_index=next_index, current_attempt_id=current_attempt,
+    )
+    if processing_complete and phase != "NONE":
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
     return ProgressRecord(
         job_id=job_id,
         instrument_key=key,
@@ -503,7 +549,7 @@ def _progress_from_mapping(data: Mapping[str, Any], *, job_id: str) -> ProgressR
         windows_done=windows_done,
         state=state,  # type: ignore[arg-type]
         same_window_resume_count=resume_count,
-        current_attempt_id=_require_uuid(data["current_attempt_id"]),
+        current_attempt_id=current_attempt,
         inserted_count=inserted,
         unchanged_count=unchanged,
         conflict_count=conflict,
@@ -514,6 +560,9 @@ def _progress_from_mapping(data: Mapping[str, Any], *, job_id: str) -> ProgressR
         processing_complete=processing_complete,
         updated_at=_require_iso_dt(data["updated_at"]),
         policy_version=policy,
+        http_intent_phase=phase,
+        http_intent_window_index=intent_window,
+        http_intent_attempt_id=intent_attempt,
     )
 
 
@@ -671,6 +720,9 @@ def _progress_to_dict(record: ProgressRecord) -> dict[str, Any]:
         "processing_complete": record.processing_complete,
         "updated_at": record.updated_at,
         "policy_version": record.policy_version,
+        "http_intent_phase": record.http_intent_phase,
+        "http_intent_window_index": record.http_intent_window_index,
+        "http_intent_attempt_id": record.http_intent_attempt_id,
     }
 
 
@@ -708,6 +760,14 @@ def _replace_job(job: JobRecord, **fields) -> JobRecord:
     return JobRecord(**values)  # type: ignore[arg-type]
 
 
+def _clear_http_intent_fields() -> dict[str, Any]:
+    return {
+        "http_intent_phase": "NONE",
+        "http_intent_window_index": None,
+        "http_intent_attempt_id": None,
+    }
+
+
 def _replace_progress(progress: ProgressRecord, **fields) -> ProgressRecord:
     values = {
         "job_id": progress.job_id,
@@ -732,6 +792,9 @@ def _replace_progress(progress: ProgressRecord, **fields) -> ProgressRecord:
         "processing_complete": progress.processing_complete,
         "updated_at": progress.updated_at,
         "policy_version": progress.policy_version,
+        "http_intent_phase": progress.http_intent_phase,
+        "http_intent_window_index": progress.http_intent_window_index,
+        "http_intent_attempt_id": progress.http_intent_attempt_id,
     }
     values.update(fields)
     values["coverage_verified"] = False
@@ -821,6 +884,19 @@ def _burn_http_window_replay(
         current_attempt_id=_new_attempt_id(),
         last_pause_reason=reason,
         updated_at=now,
+        **_clear_http_intent_fields(),
+    )
+
+
+def _wait_resume_progress(progress: ProgressRecord, *, now: str) -> ProgressRecord:
+    """PAUSED → RUNNING without burning HTTP replay (wait/budget/token gates)."""
+    return _replace_progress(
+        progress,
+        state="RUNNING",
+        current_attempt_id=_new_attempt_id(),
+        last_pause_reason=None,
+        updated_at=now,
+        **_clear_http_intent_fields(),
     )
 
 
@@ -927,6 +1003,9 @@ class Md08ProgressStore:
                     processing_complete=False,
                     updated_at=now,
                     policy_version=STORE_POLICY_VERSION,
+                    http_intent_phase="NONE",
+                    http_intent_window_index=None,
+                    http_intent_attempt_id=None,
                 )
             job = JobRecord(
                 job_id=jid,
@@ -1043,12 +1122,18 @@ class Md08ProgressStore:
         Does **not** burn the HTTP window replay limit. Rotates attempt ids so
         stale commit proofs cannot advance. Real HTTP replays must use
         resume_http_window_replay() or recover_interrupted_running().
+        Forbidden when any non-terminal instrument has durable HTTP intent.
         """
         def body():
             state = self._load()
             job = state.job
             if job.state != "PAUSED":
                 raise ProgressStoreError("MD08_PROGRESS_INVALID_TRANSITION")
+            for progress in state.instruments.values():
+                if progress.state in _TERMINAL or progress.processing_complete:
+                    continue
+                if progress.http_intent_phase in _HTTP_INTENT_ACTIVE:
+                    raise ProgressStoreError("MD08_PROGRESS_RESUME_BYPASS_FORBIDDEN")
             now = _utc_now_iso(self._clock)
             instruments = {}
             for key, progress in state.instruments.items():
@@ -1057,13 +1142,7 @@ class Md08ProgressStore:
                     continue
                 if progress.state != "PAUSED":
                     raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
-                instruments[key] = _replace_progress(
-                    progress,
-                    state="RUNNING",
-                    current_attempt_id=_new_attempt_id(),
-                    last_pause_reason=None,
-                    updated_at=now,
-                )
+                instruments[key] = _wait_resume_progress(progress, now=now)
             new_job = _replace_job(
                 job, state="RUNNING", updated_at=now, pause_reason=None,
                 processing_complete=False,
@@ -1072,28 +1151,45 @@ class Md08ProgressStore:
             return new_job
         return self._with_lock(body)
 
-    def resume_http_window_replay(self) -> JobRecord:
+    def resume_http_window_replay(self, key: str | None = None) -> JobRecord:
         """PAUSED → RUNNING after a real HTTP attempt that must be replayed.
 
         Burns toward MAX_HTTP_WINDOW_REPLAYS (3). Wait/budget resumes must use
         resume() instead.
+
+        key=None (B1 default): burn every non-terminal paused instrument.
+        key=str (MD08C1): burn only that instrument; peers wait-resume without
+        burning replay quota.
         """
+        if key is not None:
+            if ":" not in key:
+                raise ProgressStoreError("MD08_PROGRESS_INSTRUMENT_KEY_INVALID")
+            market, symbol = key.split(":", 1)
+            if instrument_key(market, symbol) != key:
+                raise ProgressStoreError("MD08_PROGRESS_INSTRUMENT_KEY_INVALID")
+
         def body():
             state = self._load()
             job = state.job
             if job.state != "PAUSED":
                 raise ProgressStoreError("MD08_PROGRESS_INVALID_TRANSITION")
+            if key is not None and key not in state.instruments:
+                raise ProgressStoreError("MD08_PROGRESS_INSTRUMENT_KEY_INVALID")
             now = _utc_now_iso(self._clock)
             instruments = {}
-            for key, progress in state.instruments.items():
+            for item_key, progress in state.instruments.items():
                 if progress.state in _TERMINAL or progress.processing_complete:
-                    instruments[key] = progress
+                    instruments[item_key] = progress
                     continue
                 if progress.state != "PAUSED":
                     raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
-                instruments[key] = _burn_http_window_replay(
-                    progress, now=now, reason=None,
-                )
+                if key is None or item_key == key:
+                    instruments[item_key] = _burn_http_window_replay(
+                        progress, now=now, reason=None,
+                    )
+                else:
+                    # Peer instruments: wait resume, no replay charge.
+                    instruments[item_key] = _wait_resume_progress(progress, now=now)
             new_job = _replace_job(
                 job, state="RUNNING", updated_at=now, pause_reason=None,
                 processing_complete=False,
@@ -1102,30 +1198,52 @@ class Md08ProgressStore:
             return new_job
         return self._with_lock(body)
 
-    def recover_interrupted_running(self, *, reason: str = "MD08_CRASH_RECOVERY") -> JobRecord:
+    def recover_interrupted_running(
+        self, key: str | None = None, *, reason: str = "MD08_CRASH_RECOVERY",
+    ) -> JobRecord:
         """Explicit recovery when durable state is RUNNING after a crash.
 
         Burns one HTTP window replay / rotates attempt id. Not a silent
         transition_job bypass. Wait/budget pauses must use pause+resume.
+
+        key=None (B1): burn every non-terminal RUNNING instrument.
+        key=str (MD08C1): burn only that instrument; peers rotate attempt
+        without burning when they have no HTTP intent.
         """
         reason = _require_reason(reason, allow_none=False)  # type: ignore[assignment]
+        if key is not None and ":" not in key:
+            raise ProgressStoreError("MD08_PROGRESS_INSTRUMENT_KEY_INVALID")
 
         def body():
             state = self._load()
             job = state.job
             if job.state != "RUNNING":
                 raise ProgressStoreError("MD08_PROGRESS_INVALID_TRANSITION")
+            if key is not None and key not in state.instruments:
+                raise ProgressStoreError("MD08_PROGRESS_INSTRUMENT_KEY_INVALID")
             now = _utc_now_iso(self._clock)
             instruments = {}
-            for key, progress in state.instruments.items():
+            for item_key, progress in state.instruments.items():
                 if progress.state in _TERMINAL or progress.processing_complete:
-                    instruments[key] = progress
+                    instruments[item_key] = progress
                     continue
                 if progress.state != "RUNNING":
                     raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
-                instruments[key] = _burn_http_window_replay(
-                    progress, now=now, reason=reason,
-                )
+                if key is None or item_key == key:
+                    instruments[item_key] = _burn_http_window_replay(
+                        progress, now=now, reason=reason,
+                    )
+                elif progress.http_intent_phase in _HTTP_INTENT_ACTIVE:
+                    # Peer with its own durable intent stays replay-charged only
+                    # when explicitly recovered; do not silently burn here.
+                    instruments[item_key] = progress
+                else:
+                    instruments[item_key] = _replace_progress(
+                        progress,
+                        current_attempt_id=_new_attempt_id(),
+                        updated_at=now,
+                        **_clear_http_intent_fields(),
+                    )
             new_job = _replace_job(
                 job, state="RUNNING", updated_at=now, pause_reason=None,
                 processing_complete=False,
@@ -1367,6 +1485,7 @@ class Md08ProgressStore:
                 last_pause_reason=None,
                 processing_complete=complete,
                 updated_at=now,
+                **_clear_http_intent_fields(),
             )
             instruments[key] = updated
             all_done = all(p.processing_complete for p in instruments.values())
@@ -1381,10 +1500,106 @@ class Md08ProgressStore:
             return updated
         return self._with_lock(body)
 
+    def record_http_intent(self, key: str) -> ProgressRecord:
+        """Durable INTENT_RECORDED before outbound HTTP. Fail closed if cancelled."""
+        if ":" not in key:
+            raise ProgressStoreError("MD08_PROGRESS_INSTRUMENT_KEY_INVALID")
+
+        def body():
+            state = self._load()
+            job = state.job
+            _require_nonterminal_job(job)
+            if job.state != "RUNNING":
+                raise ProgressStoreError("MD08_PROGRESS_INVALID_TRANSITION")
+            if key not in state.instruments:
+                raise ProgressStoreError("MD08_PROGRESS_INSTRUMENT_KEY_INVALID")
+            progress = state.instruments[key]
+            if progress.state in _TERMINAL:
+                raise ProgressStoreError("MD08_PROGRESS_TERMINAL_MUTATION_BLOCKED")
+            if progress.state != "RUNNING":
+                raise ProgressStoreError("MD08_PROGRESS_INVALID_TRANSITION")
+            if progress.next_window_index >= len(progress.windows):
+                raise ProgressStoreError("MD08_PROGRESS_NO_CURRENT_WINDOW")
+            if progress.http_intent_phase != "NONE":
+                raise ProgressStoreError("MD08_PROGRESS_HTTP_INTENT_ACTIVE")
+            now = _utc_now_iso(self._clock)
+            updated = _replace_progress(
+                progress,
+                http_intent_phase="INTENT_RECORDED",
+                http_intent_window_index=progress.next_window_index,
+                http_intent_attempt_id=progress.current_attempt_id,
+                updated_at=now,
+            )
+            instruments = dict(state.instruments)
+            instruments[key] = updated
+            self._save(StoreState(job=_replace_job(job, updated_at=now), instruments=instruments))
+            return updated
+        return self._with_lock(body)
+
+    def mark_http_request_attempted(self, key: str) -> ProgressRecord:
+        """INTENT_RECORDED → REQUEST_ATTEMPTED after a real HTTP attempt began/finished."""
+        if ":" not in key:
+            raise ProgressStoreError("MD08_PROGRESS_INSTRUMENT_KEY_INVALID")
+
+        def body():
+            state = self._load()
+            job = state.job
+            _require_nonterminal_job(job)
+            if job.state != "RUNNING":
+                raise ProgressStoreError("MD08_PROGRESS_INVALID_TRANSITION")
+            if key not in state.instruments:
+                raise ProgressStoreError("MD08_PROGRESS_INSTRUMENT_KEY_INVALID")
+            progress = state.instruments[key]
+            if progress.state != "RUNNING":
+                raise ProgressStoreError("MD08_PROGRESS_INVALID_TRANSITION")
+            if progress.http_intent_phase != "INTENT_RECORDED":
+                raise ProgressStoreError("MD08_PROGRESS_HTTP_INTENT_REQUIRED")
+            if (
+                progress.http_intent_window_index != progress.next_window_index
+                or progress.http_intent_attempt_id != progress.current_attempt_id
+            ):
+                raise ProgressStoreError("MD08_PROGRESS_HTTP_INTENT_MISMATCH")
+            now = _utc_now_iso(self._clock)
+            updated = _replace_progress(
+                progress,
+                http_intent_phase="REQUEST_ATTEMPTED",
+                updated_at=now,
+            )
+            instruments = dict(state.instruments)
+            instruments[key] = updated
+            self._save(StoreState(job=_replace_job(job, updated_at=now), instruments=instruments))
+            return updated
+        return self._with_lock(body)
+
+    def clear_http_intent(self, key: str) -> ProgressRecord:
+        """Clear durable intent after a known no-HTTP wait/preflight failure."""
+        if ":" not in key:
+            raise ProgressStoreError("MD08_PROGRESS_INSTRUMENT_KEY_INVALID")
+
+        def body():
+            state = self._load()
+            job = state.job
+            _require_nonterminal_job(job)
+            if key not in state.instruments:
+                raise ProgressStoreError("MD08_PROGRESS_INSTRUMENT_KEY_INVALID")
+            progress = state.instruments[key]
+            if progress.state in _TERMINAL:
+                raise ProgressStoreError("MD08_PROGRESS_TERMINAL_MUTATION_BLOCKED")
+            if progress.http_intent_phase == "REQUEST_ATTEMPTED":
+                raise ProgressStoreError("MD08_PROGRESS_HTTP_ATTEMPTED_CLEAR_FORBIDDEN")
+            now = _utc_now_iso(self._clock)
+            updated = _replace_progress(progress, updated_at=now, **_clear_http_intent_fields())
+            instruments = dict(state.instruments)
+            instruments[key] = updated
+            self._save(StoreState(job=_replace_job(job, updated_at=now), instruments=instruments))
+            return updated
+        return self._with_lock(body)
+
 
 __all__ = (
     "ConflictFailureRef",
     "DbCommitProof",
+    "HttpIntentPhase",
     "JOB_FILE",
     "JOB_LOCK_FILE",
     "JobRecord",
