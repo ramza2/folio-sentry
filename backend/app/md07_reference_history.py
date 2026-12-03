@@ -6,9 +6,9 @@ import os
 from typing import Literal
 from uuid import UUID
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Query
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -18,11 +18,27 @@ from app.portfolio_api import error
 from app.portfolio_models import Instrument, TrackedInstrument
 from app.price_models import PriceBar
 from app.price_quality import UnverifiedPriceBar
+from app.reference_backtest_stats import (
+    COMPLETED_CONTRADICTIONS,
+    MAX_INPUT_BARS as SIG03_MAX_INPUT_BARS,
+    POLICY_VERSION as BACKTEST_STATS_POLICY_VERSION,
+    BacktestStatsError,
+    compute_reference_backtest_stats,
+)
+from app.reference_data_readiness import (
+    POLICY_VERSION as READINESS_POLICY_VERSION,
+    ReadinessError,
+    diagnose_reference_data_readiness,
+)
 from app.reference_indicators import calculate_reference_indicators, POLICY_VERSION, IndicatorError
 from app.reference_strategy import (
     POLICY_VERSION as ASSESSMENT_POLICY_VERSION,
     assess_reference_trend,
 )
+
+# SIG03A readiness codes that contradict a completed SIG03C/D research result.
+READINESS_PRECOMPLETION = frozenset({"HISTORICAL_EVALUATION_ENGINE_PENDING"})
+SIG03D_POLICY_VERSION = "SIG03D_REFERENCE_BACKTEST_API_V1"
 
 router = APIRouter(prefix="/api/v1")
 
@@ -248,3 +264,216 @@ def reference_assessment(tracked_id: UUID):
         }
     except (IndicatorError, ValueError, ArithmeticError, TypeError):
         return error(503, "SIG02_UNAVAILABLE", "저장된 참고 일봉의 추세 평가를 계산할 수 없습니다.")
+
+
+def backtest_enabled():
+    """SIG03D requires MD07 history display; SIG01/SIG02 remain independent panels."""
+    return enabled() and os.getenv("FOLIOSENTRY_SIG03_REFERENCE_BACKTEST_ENABLED") == "yes"
+
+
+def _decimal_str(value: Decimal | None) -> str | None:
+    if value is None:
+        return None
+    return format(value, "f")
+
+
+def _strip_precompletion(codes: list[str] | tuple[str, ...], *, completed: bool) -> list[str]:
+    """On completed OK, drop pre-completion markers from readiness and backtest.
+
+    INVALID_SERIES keeps inherited FORWARD_RETURNS_* markers (SIG03C contract).
+    Quality/safety blockers are never stripped here.
+    """
+    if not completed:
+        return list(codes)
+    deny = COMPLETED_CONTRADICTIONS | READINESS_PRECOMPLETION
+    return [code for code in codes if code not in deny]
+
+
+def _raw_partial_filters(instrument_id, latest_allowed: date):
+    return (
+        PriceBar.instrument_id == instrument_id,
+        PriceBar.timeframe == "1d", PriceBar.price_basis == "RAW",
+        PriceBar.source == "KIS", PriceBar.quality_status == "PARTIAL",
+        PriceBar.is_final.is_(False), PriceBar.source_observed_at.is_(None),
+        PriceBar.session_date <= latest_allowed,
+    )
+
+
+def _load_backtest_snapshot(tracked_id: UUID):
+    """Load latest RAW/PARTIAL/nonfinal bars (≤120) for one tracked instrument.
+
+    Returns (identity, latest_allowed_date, bars, truncated, total_stored_available)
+    or a JSONResponse error. Read-only SELECT; never writes or calls KIS.
+    """
+    with Session(get_engine()) as db:
+        row = db.scalars(select(Instrument).join(
+            TrackedInstrument, TrackedInstrument.instrument_id == Instrument.id
+        ).where(TrackedInstrument.id == tracked_id,
+                Instrument.active.is_(True))).one_or_none()
+        if row is None:
+            return error(404, "TRACKED_NOT_FOUND", "등록 종목을 찾을 수 없습니다.")
+        identity = InstrumentIdentity(row.market, row.exchange_mic,
+                                      row.normalized_symbol, row.currency)
+        now = datetime.now(timezone.utc)
+        latest_allowed = now.astimezone(identity.exchange_timezone).date() - timedelta(days=1)
+        filters = _raw_partial_filters(row.id, latest_allowed)
+        total_available = int(db.scalar(select(func.count()).select_from(PriceBar).where(*filters)) or 0)
+        truncated = total_available > SIG03_MAX_INPUT_BARS
+        desc = db.scalars(select(PriceBar).where(*filters)
+                          .order_by(PriceBar.session_date.desc())
+                          .limit(SIG03_MAX_INPUT_BARS)).all()
+        selected = list(reversed(desc))
+        bars: list[UnverifiedPriceBar] = []
+        for bar in selected:
+            fetched = bar.fetched_at
+            if fetched.tzinfo is None or fetched.utcoffset() is None:
+                if db.bind.dialect.name != "sqlite":
+                    raise ValueError("SIG03D_INVALID_RECEIPT")
+                fetched = fetched.replace(tzinfo=timezone.utc)
+            fetched = fetched.astimezone(timezone.utc)
+            if fetched > now + timedelta(seconds=5) or bar.session_date >= fetched.astimezone(
+                    identity.exchange_timezone).date():
+                raise ValueError("SIG03D_INVALID_RECEIPT")
+            bars.append(UnverifiedPriceBar(
+                session_date=bar.session_date, price_basis="RAW",
+                open=bar.open, high=bar.high, low=bar.low, close=bar.close,
+                volume=int(bar.volume), fetched_at=fetched,
+            ))
+        return identity, latest_allowed, tuple(bars), truncated, total_available
+
+
+@router.get("/market-data/backtest-capabilities")
+def backtest_capabilities():
+    return {"reference_backtest_enabled": backtest_enabled()}
+
+
+@router.get("/tracked/{tracked_id}/reference-backtest")
+def reference_backtest(
+    tracked_id: UUID,
+    include_evaluations: bool = Query(False),
+):
+    """Owner-only SIG03A readiness + SIG03C research stats from one stored snapshot.
+
+    Uses at most 120 latest RAW/PARTIAL/nonfinal bars for the instrument.
+    One SIG03C compute (single internal SIG03B replay). No KIS, writes, or
+    trade/alert authorization.
+    """
+    if not backtest_enabled():
+        return error(503, "SIG03_DISABLED", "참고 백테스트 연구가 아직 활성화되지 않았습니다.")
+    try:
+        loaded = _load_backtest_snapshot(tracked_id)
+        if not isinstance(loaded, tuple):
+            return loaded
+        identity, latest_allowed, bars, truncated, total_available = loaded
+        readiness = diagnose_reference_data_readiness(
+            bars, identity=identity, latest_allowed_date=latest_allowed,
+        )
+        # Single SIG03C call: internally recomputes SIG03B once from the same bars.
+        stats = compute_reference_backtest_stats(
+            bars, identity=identity, latest_allowed_date=latest_allowed,
+        )
+        completed = stats.status == "REFERENCE_BACKTEST_STATS_OK"
+        readiness_findings = _strip_precompletion(readiness.findings, completed=completed)
+        readiness_blockers = _strip_precompletion(readiness.blockers, completed=completed)
+        backtest_findings = _strip_precompletion(stats.findings, completed=completed)
+        backtest_blockers = _strip_precompletion(stats.blockers, completed=completed)
+        # SIG03A actual sample fields stay 0 by contract; research samples live in stats.
+        if readiness.actual_backtest_eligible_evaluation_points != 0:
+            raise BacktestStatsError("SIG03D_READINESS_ACTUAL_SAMPLES_NONZERO")
+        replay_start = bars[0].session_date if bars else None
+        replay_end = bars[-1].session_date if bars else None
+        evaluations = None
+        if include_evaluations:
+            evaluations = [
+                {
+                    "evaluation_date": c.evaluation_date,
+                    "bias_status": c.bias_status,
+                    "up_score": c.up_score,
+                    "down_score": c.down_score,
+                }
+                for c in stats.scored_cutoffs
+            ]
+        return {
+            "tracked_id": tracked_id,
+            "policy_version": SIG03D_POLICY_VERSION,
+            "stats_policy_version": BACKTEST_STATS_POLICY_VERSION,
+            "readiness_policy_version": READINESS_POLICY_VERSION,
+            "reference_only": True,
+            "analysis_eligible": False,
+            "signal_eligible": False,
+            "trade_signal": None,
+            "alert_allowed": False,
+            "retrospective_replay_only": True,
+            "contemporaneous_availability_verified": False,
+            "trading_day_completeness_verified": False,
+            "fills_or_strategy_pnl": False,
+            "dividends_fees_slippage_included": False,
+            "overlapping_samples_independent": False,
+            "statistical_significance_claimed": False,
+            "strategy_validation_success_claimed": False,
+            "coverage_verified": False,
+            "finality_verified": False,
+            "corporate_actions_verified": False,
+            "latest_allowed_date": latest_allowed,
+            "input_truncated": truncated,
+            # Exact DB matching-row count vs analysis input after ≤120 truncation.
+            "stored_before_truncation": total_available,
+            "replay_input_rows": len(bars),
+            "replay_input_start_date": replay_start,
+            "replay_input_end_date": replay_end,
+            "evaluation_window_start": readiness.requested_window_start,
+            "evaluation_window_end": readiness.requested_window_end,
+            "change_rate_unit": "FRACTION",
+            "min_sample_threshold": stats.min_sample_threshold,
+            "readiness": {
+                "status": readiness.status,
+                "total_stored_count": readiness.total_stored_count,
+                "valid_observation_count": readiness.valid_observation_count,
+                "out_of_window_excluded_count": readiness.out_of_window_excluded_count,
+                "observation_span_start": readiness.observation_span_start,
+                "observation_span_end": readiness.observation_span_end,
+                "latest_session_date": readiness.latest_session_date,
+                "calendar_lag_days": readiness.calendar_lag_days,
+                "indicator_warmup_met": readiness.indicator_warmup_met,
+                "min_observations_met": readiness.min_observations_met,
+                "indicators_computable": readiness.indicators_computable,
+                "theoretical_evaluation_point_upper_bound": (
+                    readiness.theoretical_evaluation_point_upper_bound
+                ),
+                "actual_backtest_eligible_evaluation_points": (
+                    readiness.actual_backtest_eligible_evaluation_points
+                ),
+                "findings": readiness_findings,
+                "blockers": readiness_blockers,
+            },
+            "backtest": {
+                "status": stats.status,
+                "replay_status": stats.replay_status,
+                "successful_scored_cutoff_count": stats.successful_scored_cutoff_count,
+                "findings": backtest_findings,
+                "blockers": backtest_blockers,
+                "stats": [
+                    {
+                        "group": s.group,
+                        "horizon": s.horizon,
+                        "sample_count": s.sample_count,
+                        "incomplete_count": s.incomplete_count,
+                        "mean_return": _decimal_str(s.mean_return),
+                        "median_return": _decimal_str(s.median_return),
+                        "up_count": s.up_count,
+                        "down_count": s.down_count,
+                        "flat_count": s.flat_count,
+                        "directional_hit_rate": _decimal_str(s.directional_hit_rate),
+                        "sample_status": s.sample_status,
+                        "low_sample": s.low_sample,
+                    }
+                    for s in stats.stats
+                ],
+            },
+            "evaluations": evaluations,
+        }
+    except MarketDataContractError:
+        return error(422, "SIG03_UNSUPPORTED_INSTRUMENT", "지원하지 않는 종목입니다.")
+    except (SQLAlchemyError, ValueError, ReadinessError, BacktestStatsError,
+            IndicatorError, ArithmeticError, TypeError):
+        return error(503, "SIG03_UNAVAILABLE", "저장된 참고 일봉의 백테스트 연구를 계산할 수 없습니다.")

@@ -7,6 +7,14 @@ import {
   cautionLabel, loadAssessmentCapability, loadReferenceAssessment, reasonLabel,
   scoresVisible, statusLabel, type ReferenceAssessment,
 } from "./referenceAssessment";
+import {
+  formatRate, groupLabel, loadBacktestCapability, loadReferenceBacktest,
+  readinessStatusLabel, sampleStatusLabel, shouldApplyBacktestResult, statsForHorizon,
+  type BacktestHorizon, type ReferenceBacktest, type StatsGroup,
+} from "./referenceBacktest";
+
+const BACKTEST_HORIZONS: BacktestHorizon[] = [1, 5, 10, 20];
+const BACKTEST_GROUPS: StatsGroup[] = ["UPWARD_BIAS", "DOWNWARD_BIAS", "MIXED", "ALL_SCORED"];
 
 const PRICE_LINES: { key: IndicatorField; label: string; color: string }[] = [
   { key: "sma5", label: "MA 5", color: "#ca8a04" },
@@ -165,6 +173,12 @@ export default function ReferenceHistoryChart({ item, close }: {
   const [assessment, setAssessment] = useState<ReferenceAssessment | null>(null);
   const [assessmentLoading, setAssessmentLoading] = useState(false);
   const [assessmentError, setAssessmentError] = useState("");
+  const [backtestCapability, setBacktestCapability] = useState(false);
+  const [backtestMode, setBacktestMode] = useState(false);
+  const [backtest, setBacktest] = useState<ReferenceBacktest | null>(null);
+  const [backtestLoading, setBacktestLoading] = useState(false);
+  const [backtestError, setBacktestError] = useState("");
+  const [backtestHorizon, setBacktestHorizon] = useState<BacktestHorizon>(1);
   const [lines, setLines] = useState<IndicatorField[]>(["sma5","sma20"]);
   const [volumeAverage, setVolumeAverage] = useState(false);
   const [rsi, setRsi] = useState(true);
@@ -177,11 +191,18 @@ export default function ReferenceHistoryChart({ item, close }: {
     setAssessmentMode(false);
     setAssessment(null);
     setAssessmentError("");
+    setBacktestCapability(false);
+    setBacktestMode(false);
+    setBacktest(null);
+    setBacktestError("");
     void loadIndicatorCapability(controller.signal).then(value => {
       if (!controller.signal.aborted) setCapability(value);
     }).catch(() => { /* Older or disabled backend: keep existing history usable. */ });
     void loadAssessmentCapability(controller.signal).then(value => {
       if (!controller.signal.aborted) setAssessmentCapability(value);
+    }).catch(() => { /* Older or disabled backend: keep existing history usable. */ });
+    void loadBacktestCapability(controller.signal).then(value => {
+      if (!controller.signal.aborted) setBacktestCapability(value);
     }).catch(() => { /* Older or disabled backend: keep existing history usable. */ });
     return () => controller.abort();
   }, [item.id]);
@@ -235,12 +256,40 @@ export default function ReferenceHistoryChart({ item, close }: {
       });
     return () => controller.abort();
   }, [item.id, assessmentMode, assessmentCapability, refresh]);
+  useEffect(() => {
+    // Instrument switch / mode off / refresh: clear prior research result immediately.
+    setBacktest(null);
+    setBacktestError("");
+    if (!backtestMode || !backtestCapability) {
+      setBacktestLoading(false);
+      return;
+    }
+    const requestId = item.id;
+    const controller = new AbortController();
+    setBacktestLoading(true);
+    void loadReferenceBacktest(requestId, controller.signal)
+      .then(result => {
+        if (!shouldApplyBacktestResult(requestId, result, controller.signal.aborted)) return;
+        setBacktest(result);
+      })
+      .catch(reason => {
+        if (!controller.signal.aborted) {
+          setBacktestError(reason instanceof Error ? reason.message : "참고 백테스트 연구 조회 실패");
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setBacktestLoading(false);
+      });
+    return () => controller.abort();
+  }, [item.id, backtestMode, backtestCapability, refresh]);
   const data = history?.days === days && history.tracked_id === item.id ? history : null;
   const bar = data?.bars[selected];
   const activeAnalysis = analysisMode && capability && analysis?.history === data ? analysis : null;
   const point = activeAnalysis?.points[selected];
   const activeAssessment = assessmentMode && assessmentCapability &&
     assessment?.tracked_id === item.id ? assessment : null;
+  const activeBacktest = backtestMode && backtestCapability &&
+    backtest?.tracked_id === item.id ? backtest : null;
   return (
     <section className="card real-card" aria-label="저장된 참고 일봉 차트">
       <div className="real-section-title">
@@ -256,6 +305,10 @@ export default function ReferenceHistoryChart({ item, close }: {
         {assessmentCapability && <button type="button" aria-pressed={assessmentMode}
           onClick={() => setAssessmentMode(v => !v)}>
           {assessmentMode ? "추세 평가 닫기" : "참고 추세 평가"}
+        </button>}
+        {backtestCapability && <button type="button" aria-pressed={backtestMode}
+          onClick={() => setBacktestMode(v => !v)}>
+          {backtestMode ? "백테스트 연구 닫기" : "참고 백테스트 연구"}
         </button>}
       </div>
       {loading && <p role="status">저장된 일봉을 확인 중입니다.</p>}
@@ -290,6 +343,58 @@ export default function ReferenceHistoryChart({ item, close }: {
               {activeAssessment.cautions.map(code =>
                 <span key={code}>주의 <b>{cautionLabel(code)}</b></span>)}
             </div>}
+        </div>}
+      </>}
+      {backtestMode && backtestCapability && <>
+        {backtestLoading && <p role="status">참고 백테스트 연구를 확인 중입니다.</p>}
+        {!backtestLoading && backtestError && <p className="real-error" role="alert">{backtestError}</p>}
+        {!backtestLoading && !backtestError && !activeBacktest &&
+          <p className="real-muted">백테스트 연구 결과가 없습니다.</p>}
+        {!backtestLoading && activeBacktest && <div aria-label="참고 백테스트 연구">
+          <p className="real-muted">
+            참고 연구 전용 · 실제 체결 수익률 아님 · 비확정 RAW 종가 변화율 · 기업행동(배당·분할 등) 미검증 ·
+            거래일 완전성·당시 가용성 미검증 · 배당·수수료·슬리피지 미포함 · 매매 신호/알림 아님.
+            관측일(observation-step) 변화율 단위는 분수(FRACTION)이며 화면만 소수 2자리 %로 반올림합니다.
+            최소 표본 임계 {activeBacktest.min_sample_threshold}건 충족은 통계적 유의성이 아닙니다.
+          </p>
+          {activeBacktest.backtest.status === "INVALID_SERIES" &&
+            <p className="real-error" role="alert">시계열 구조 오류로 연구 통계를 표시하지 않습니다.</p>}
+          {activeBacktest.replay_input_rows === 0 &&
+            <p className="real-muted">저장된 참고 일봉이 없어 표본이 없습니다.</p>}
+          <div className="real-item-values">
+            <span>전체 저장 행 <b>{activeBacktest.stored_before_truncation}건</b></span>
+            <span>분석 입력 행 <b>{activeBacktest.replay_input_rows}건</b></span>
+            <span>스냅샷 내 저장 <b>{activeBacktest.readiness.total_stored_count}건</b></span>
+            <span>유효 관측 <b>{activeBacktest.readiness.valid_observation_count}건</b></span>
+            <span>창 밖 제외 <b>{activeBacktest.readiness.out_of_window_excluded_count}건</b></span>
+            <span>진단 상태 <b>{readinessStatusLabel(activeBacktest.readiness.status)}</b></span>
+            <span>분석 기간(90일) <b>{activeBacktest.evaluation_window_start} ~ {activeBacktest.evaluation_window_end}</b></span>
+            <span>재생 입력 구간 <b>{activeBacktest.replay_input_start_date ?? "—"} ~ {activeBacktest.replay_input_end_date ?? "—"}</b></span>
+            <span>최근 관측일 <b>{activeBacktest.readiness.latest_session_date ?? "—"}</b></span>
+            <span>성공 평가 수 <b>{activeBacktest.backtest.successful_scored_cutoff_count}건</b></span>
+            {activeBacktest.input_truncated &&
+              <span>입력 절단 <b>전체 {activeBacktest.stored_before_truncation}건 중 최신 120건만 분석</b></span>}
+          </div>
+          <div className="real-filter" role="group" aria-label="관측일 선택">
+            {BACKTEST_HORIZONS.map(horizon =>
+              <button type="button" key={horizon} aria-pressed={backtestHorizon === horizon}
+                className={backtestHorizon === horizon ? "active" : ""}
+                onClick={() => setBacktestHorizon(horizon)}>{horizon}관측일</button>)}
+          </div>
+          {BACKTEST_GROUPS.map(group => {
+            const row = statsForHorizon(activeBacktest.backtest.stats, backtestHorizon, group);
+            if (!row) return null;
+            return <div key={group} className="real-item-values" aria-label={groupLabel(group) + " 통계"}>
+              <span>{groupLabel(group)} · {backtestHorizon}관측일</span>
+              <span>표본 상태 <b>{sampleStatusLabel(row.sample_status)}</b></span>
+              <span>완전 표본 <b>{row.sample_count}건</b></span>
+              <span>미완 표본 <b>{row.incomplete_count}건</b></span>
+              <span>평균 변화율 <b>{formatRate(row.mean_return)}</b></span>
+              <span>중앙 변화율 <b>{formatRate(row.median_return)}</b></span>
+              <span>방향 적중률 <b>{formatRate(row.directional_hit_rate)}</b></span>
+              <span>상승/하락/보합 <b>{row.up_count}/{row.down_count}/{row.flat_count}</b></span>
+            </div>;
+          })}
         </div>}
       </>}
       {!loading && data && <>

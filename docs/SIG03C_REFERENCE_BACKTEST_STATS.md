@@ -45,5 +45,8 @@ Existing `analysis_eligible()` hard stop remains in the path.
 ## Non-goals
 No DB migration, MiniPC ops, KIS calls/tokens, API/UI wiring, trade signals, alerts, new dependencies, main merge, or deploy in this step.
 
+## Merge
+PR #51 merged `main@3fd3bc5` with hosted CI PASS.
+
 ## Next
-**SIG03D** = owner-only research API/UI exposure of these stats (separate approval; still reference-only unless redesigned). Any live promotion / alert policy remains a separate human decision.
+**SIG03D** = owner-only research API/UI exposure of these stats (`docs/SIG03D_REFERENCE_BACKTEST_UI.md`; separate approval; still reference-only unless redesigned). Any live promotion / alert policy remains a separate human decision.

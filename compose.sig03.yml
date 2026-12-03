@@ -1,0 +1,5 @@
+# Owner-approved reference backtest research display only; no alerts or orders.
+services:
+  backend:
+    environment:
+      FOLIOSENTRY_SIG03_REFERENCE_BACKTEST_ENABLED: "${FOLIOSENTRY_SIG03_REFERENCE_BACKTEST_ENABLED:-no}"
