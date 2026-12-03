@@ -24,7 +24,7 @@ reference storage contracts.
 | Parse/validate; US older BYMD filtered; **after window-end / abnormal dates fail-closed**; no auto pagination/retry | US max rows / depth / continuation (UNCONFIRMED) |
 | PriceBar RAW/PARTIAL/`is_final=false`/`source_observed_at=null`; conflict → rollback + `ConflictFailureRef`; `DbCommitProof` only after commit path | — |
 | Explicit empty-window commit contract (**no silent no-op default**). FakeStore is **synthetic**, not PostgreSQL proof. | — |
-| **Isolated folio_ci PostgreSQL** (`scripts/test_md08c2_persist_isolated_ci.py`): insert, unchanged NOOP, mid-batch conflict full rollback, concurrent INSERT, idempotent replay | Hosted CI result is the PG PASS evidence (unit FakeStore ≠ PG PASS) |
+| **Isolated folio_ci PostgreSQL** (`scripts/test_md08c2_persist_isolated_ci.py`): insert, unchanged NOOP, mid-batch conflict full rollback, concurrent INSERT, idempotent replay — Hosted CI **PASS** on `8f3b86c` (`auth-db-migration` + CI gate). Fixtures: KR pads `880010`/`880011`, MD03 OHLC `100/110/90/105`, conflict via OHLC-valid `close+1`. | FakeStore unit tests ≠ PG PASS; ops/live MiniPC DB still forbidden |
 | Empty/short/ambiguous → `UNVERIFIED_*`; processing-complete ≠ coverage/history-end | Official holiday calendar attestation |
 | Preserves C1 shared lock, cap40, MD06 reservation/priority, durable intent, slice; default OFF → 0 outbound | Collector CLI (**C3**) |
 
