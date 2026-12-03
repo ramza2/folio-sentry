@@ -74,6 +74,10 @@ SYM_B = "880011"
 PILOT_SYM = "005930"
 PILOT_KEY = instrument_key("KR", PILOT_SYM)
 
+for _d in (DAY, DAY2, DAY3, DAY_NEW, DAY4):
+    if _d.weekday() >= 5:
+        raise SystemExit(f"MD08C2_FIXTURE_WEEKEND_FORBIDDEN:{_d.isoformat()}")
+
 _OHLC = {
     "stck_oprc": "100",
     "stck_hgpr": "110",
