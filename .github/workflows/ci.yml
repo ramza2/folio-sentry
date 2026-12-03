@@ -276,6 +276,17 @@ jobs:
           else
             echo "FOLIOSENTRY_MD08B2_NOT_PRESENT_PRE_MERGE"
           fi
+      - name: MD08C2 reference persist concurrency (isolated PostgreSQL)
+        env:
+          FOLIOSENTRY_MD08C2_ISOLATED_DB_TEST: "yes"
+        run: |
+          if test -f scripts/test_md08c2_persist_isolated_ci.py; then
+            test -f migrations/versions/20261120_pricebar01.py
+            test -f app/md08_long_history_collector.py
+            python scripts/test_md08c2_persist_isolated_ci.py
+          else
+            echo "FOLIOSENTRY_MD08C2_NOT_PRESENT_PRE_MERGE"
+          fi
 
   deploy01-production-config:
     needs: changes
