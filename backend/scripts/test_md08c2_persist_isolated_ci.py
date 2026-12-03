@@ -47,8 +47,9 @@ if not (
 FETCHED = datetime(2026, 12, 1, 1, 0, tzinfo=timezone.utc)
 DAY = date(2026, 11, 19)
 DAY2 = date(2026, 11, 18)
-SYM_A = "MD08C2A"
-SYM_B = "MD08C2B"
+# Valid KR 6-digit pads (market_data contract); avoid MD08B2 880001–880003.
+SYM_A = "880010"
+SYM_B = "880011"
 
 
 def _batch(symbol: str, days: list[date], *, close: str = "71000"):
