@@ -537,4 +537,12 @@ Figma Make 시안 승인 이후에만 `AGENTS.md`와 `docs/API_CONTRACT.md`를 �
 ## SIG03D owner-only research API/UI — 2026-12-03
 - [x] Owner-only default-off capability + GET readiness/backtest research from stored RAW snapshot (exact total vs ≤120 analysis input); compose.sig03.yml; **MD07 required**; SIG01/SIG02 display independent; single SIG03C compute; optional evaluations; completed-OK strips readiness+backtest pre-completion contradictions; INVALID keeps forward-defer; Decimal FRACTION rates.
 - [x] Real-instrument chart panel: stored vs truncated counts, observation-day selector, ALL_SCORED/corporate-action/no-dividend Korean copy; null→— / 2dp %; instrument-switch clear+abort; SIG01/SIG02/30/90d preserved; strict FE aggregate/hit-rate/DTO validation + backend fixture contract tests.
-- [ ] SIG03D Draft PR CI/review follow-up; merge, MiniPC rollout, and display activation remain separate approvals. No live trade signals or alerts unless separately approved.
+- [x] SIG03D merge + MiniPC deploy/activate on ops `6564225`: `FOLIOSENTRY_SIG03_DEPLOY_ACTIVATE_PASS` (quality02 unchanged; MD05/MD07/SIG01/SIG02 preserved; scheduler pin coordinated).
+- [x] SIG03 browser acceptance: `FOLIOSENTRY_SIG03_BROWSER_ACCEPTANCE_PASS` — Samsung stored62/valid60/eval3; Apple stored63/valid62/eval4; 1-day complete samples 2/3; login session FAIL→relogin PASS; GET HTTP N/A. Research display only — no trade/alert authorization.
+- [ ] Future AUTH session retention/idle keep-alive improvement (8h absolute + 30m idle friction observed during SIG03 browser acceptance). Separate AUTH PR; do not weaken CSRF/lockout.
+- [ ] Live trade signals or alerts remain separately approved (still forbidden by default).
+
+## MD08A long reference history acquisition — design (2026-12-03)
+- [x] Design-only doc: confirmed KIS KR/US daily contracts (≤100 calendar-day window, no pagination in app, RAW PARTIAL storage, MD06 90d/40-cap/MD06D priority) vs officially UNCONFIRMED provider row/page/depth/quota items — `docs/MD08A_LONG_HISTORY_ACQUISITION.md`.
+- [x] Feasibility notes for 1/3/5y windowed calls, dedupe/incremental resume, per-instrument owner approval, SIG03 max-120 + rolling 90d eval retention, COUNT/SELECT snapshot consistency follow-up.
+- [ ] MD08B+ implementation PRs (default OFF), MiniPC enablement, live KIS backfill, SIG03 input-bound extension, chart range >90d — each requires separate explicit approval. No cap relaxation or trade/alert enablement by default.
