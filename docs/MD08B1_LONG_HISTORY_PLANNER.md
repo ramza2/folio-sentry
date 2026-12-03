@@ -4,10 +4,13 @@ Status: **offline scaffolding only**. No live KIS, tokens, MiniPC ops, DB
 writes/migrations, collector wiring, deploy, main merge, trade signals, or
 alerts.
 
-Baseline: `ramza2/folio-sentry` `main@35af8a389e007555a7a476129f884afec2ff433b`
-(MD08A design merged via PR #53). Draft PR #55.
+Baseline for MD08B1 work originally: `main@35af8a3` (MD08A PR #53).
+Draft PR #55 is restacked onto `main@f9bb1ed` after **MD08B2 PR #54** merge
+(`COUNT(*) OVER()` SIG03 read snapshot). This branch must not alter MD08B2
+semantics.
 
-Related: `docs/MD08A_LONG_HISTORY_ACQUISITION.md`.
+Related: `docs/MD08A_LONG_HISTORY_ACQUISITION.md`,
+`docs/MD08B2_SIG03_READ_SNAPSHOT.md`.
 
 ---
 
@@ -16,10 +19,9 @@ Related: `docs/MD08A_LONG_HISTORY_ACQUISITION.md`.
 | Slice | Contents | This PR |
 |-------|----------|---------|
 | **MD08B1** | Pure planner + durable progress store + synthetic tests | **Yes** |
-| **MD08B2** | Required SIG03 `COUNT(*) OVER()` read-snapshot consistency + empty/PG concurrent-insert tests | **No** (follow-up; do not modify here) |
+| **MD08B2** | SIG03 `COUNT(*) OVER()` read-snapshot consistency + empty/PG concurrent-insert tests | **On main via #54** (included by rebase; do not modify here) |
 
-MD08B2 remains a **required prerequisite** before any live MD08 collect enablement
-(MD08A §7). MD08C gated collector is separate and must implement the exported
+MD08C gated collector is separate and must implement the exported
 `MD08C_CONTRACT` (mutual exclusion, bounded slice, pre-HTTP revalidation;
 **lock-check alone ≠ safety**; **planner allow ≠ execution approval**).
 
@@ -120,11 +122,10 @@ MD08C must still provide:
 ---
 
 ## Out of scope / forbidden in this PR
-Live KIS, token issue, ops access, DB migration/writes/connect, MD08B2 snapshot
-SQL, collector CLI/API, feature flags enablement, deploy, main merge, trade
-signals/alerts, new dependencies.
+Live KIS, token issue, ops access, DB migration/writes/connect, changing
+MD08B2 snapshot semantics, collector CLI/API, feature flags enablement, deploy,
+main merge, trade signals/alerts, new dependencies.
 
 ## Next
-1. MD08B2 — SIG03 `COUNT(*) OVER()` snapshot consistency tests.
-2. MD08C — default-off gated collector implementing `MD08C_CONTRACT`.
-3. Separate owner approvals for MiniPC deploy and 1Y pilot collect.
+1. MD08C — default-off gated collector implementing `MD08C_CONTRACT`.
+2. Separate owner approvals for MiniPC deploy and 1Y pilot collect.
