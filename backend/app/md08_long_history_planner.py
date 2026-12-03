@@ -194,6 +194,14 @@ class Md08cCollectorContract:
     collector_cli_wiring_deferred_to_c2_c3: Literal[True] = True
     c2_finite_transport_timeout_required_before_live: Literal[True] = True
     c3_process_hard_timeout_required_before_live: Literal[True] = True
+    # MD08C2 collector adapter (default OFF; CLI/ops still C3).
+    c2_collector_adapter_default_off: Literal[True] = True
+    c2_in_flight_transport_timeout_implemented: Literal[True] = True
+    c2_alone_does_not_authorize_live: Literal[True] = True
+    c3_process_hard_timeout_still_required: Literal[True] = True
+    pilot_db_identity_fixed_365d_only: Literal[True] = True
+    progress_advance_only_after_db_commit_proof: Literal[True] = True
+    conflict_uses_conflict_failure_ref_after_rollback: Literal[True] = True
 
 
 MD08C_CONTRACT = Md08cCollectorContract()

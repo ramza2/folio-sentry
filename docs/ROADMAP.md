@@ -559,6 +559,10 @@ Figma Make 시안 승인 이후에만 `AGENTS.md`와 `docs/API_CONTRACT.md`를 �
 - [x] Safety review: advisory preflight vs in-flock `HttpCriticalGate` (token+quote); INTENT clear rules; intent-only replay burns; bounded slice/deadline/timeout; bound RAW daily request; schema `MD08C1_PROGRESS_V1`; MD05 concurrency tests.
 - [x] Synthetic tests (clock/ledger/schedule/transport + temp lock/state) + B1/B2/MD06/SIG03A–C regressions. **Verified = execution-safety control; ops wiring unverified.**
 - [x] Final boundary pass: active-intent re-entry block; invocation-only pre-debit abort; hold_lock thread ownership; slice charge at attempt start; monotonic deadline in critical gate; no-intent RUNNING recovery without replay burn; document C2 in-flight timeout + C3 process hard timeout as live prerequisites (`_TimeoutTransport` is pre-call only).
-- [ ] MD08C2: finite in-flight transport timeout adapter + default-off gated wiring (required before live).
-- [ ] MD08C3: process hard timeout + collector CLI/API wiring on top of C1/C2 (still no live collect by merge alone).
+- [x] **MD08C1** PR #56 merged `main@485739e` (reported hosted CI success on that lineage).
+
+## MD08C2 long-history collector adapter + persistence (2026-12-03)
+- [x] Default-OFF collector engine on C1: finite in-flight transport timeout; pilot `005930/XKRX/KRW` + `AAPL/XNAS/USD` fixed 365d bind; KR/US parse/validate; US BYMD out-of-window drop; PriceBar RAW/PARTIAL nonfinal persist; `DbCommitProof` / `ConflictFailureRef`; same-window idempotent reprocess; empty/short ≠ history-end — `backend/app/md08_long_history_collector.py`, `docs/MD08C2_COLLECTOR_PERSISTENCE.md`.
+- [x] Synthetic tests (FakeStore; PostgreSQL txn/concurrency **N/A**): good/bad OHLCV, delayed mock timeout, idempotency, conflict rollback, crash around commit/progress, replay/cancel/MD06 priority/budget, default OFF 0 outbound; MD05/MD06D/SIG/MD08B/C1 regressions.
+- [ ] MD08C3: process hard timeout + collector CLI/API wiring on top of C1/C2 (C2 alone must not authorize live; still no live collect by merge alone).
 - [ ] MiniPC 1Y pilot collect; 3Y/5Y / more instruments; SIG03 input-bound extension — each separate explicit approval. No cap relaxation or trade/alert enablement by default.

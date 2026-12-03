@@ -257,10 +257,14 @@ class _TimeoutTransport:
         return self._inner(method, path, headers, params=params, body=body)
 
 
-# Live activation remains blocked until C2/C3 supply real timeouts (docs + gate).
+# Live activation remains blocked until C2+C3 timeouts are both satisfied.
+# MD08C2 implements finite in-flight transport timeout; C3 process hard timeout
+# and ops wiring remain outstanding — C2 alone must not authorize live.
 C2_FINITE_TRANSPORT_TIMEOUT_REQUIRED = True
 C3_PROCESS_HARD_TIMEOUT_REQUIRED = True
 LIVE_ACTIVATION_REQUIRES_C2_C3_TIMEOUTS = True
+# C1 pre-call _TimeoutTransport is NOT an in-flight timeout PASS.
+C1_PRECALL_TIMEOUT_IS_NOT_IN_FLIGHT_PASS = True
 
 
 @contextmanager
@@ -913,6 +917,7 @@ def is_md08_execution_enabled() -> bool:
 
 
 __all__ = (
+    "C1_PRECALL_TIMEOUT_IS_NOT_IN_FLIGHT_PASS",
     "C2_FINITE_TRANSPORT_TIMEOUT_REQUIRED",
     "C3_PROCESS_HARD_TIMEOUT_REQUIRED",
     "DEFAULT_LOCK_TIMEOUT_SECONDS",
