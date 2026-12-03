@@ -26,62 +26,107 @@ export default function LongHistoryManagementPanel({ csrfToken, busy, onBusy }: 
   const [capability, setCapability] = useState<LongHistoryCapability | null>(null);
   const [status, setStatus] = useState<LongHistoryStatus | null>(null);
   const [plan, setPlan] = useState<LongHistoryPlanPreview | null>(null);
-  const [loadError, setLoadError] = useState("");
+  const [capabilityError, setCapabilityError] = useState("");
+  const [statusError, setStatusError] = useState("");
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [approvalId, setApprovalId] = useState("");
   const [targetEnd, setTargetEnd] = useState("");
   const [selectedInstrument, setSelectedInstrument] = useState<"KR:005930" | "US:AAPL">("KR:005930");
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const latestRef = useRef(0);
+  const planRequestRef = useRef(0);
+  const planAbortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
 
-  useEffect(() => {
-    mountedRef.current = true;
+  const refreshAll = async () => {
     const requestId = ++latestRef.current;
     const controller = new AbortController();
-    setLoading(true);
-    void (async () => {
+    setRefreshing(true);
+    try {
+      const nextCapability = await loadLongHistoryCapability(controller.signal);
+      if (!shouldApplyLongHistoryResult(requestId, latestRef.current, controller.signal.aborted)) {
+        return;
+      }
+      if (!mountedRef.current) return;
+      setCapability(nextCapability);
+      setCapabilityError("");
+      if (!nextCapability.long_history_management_enabled) {
+        setStatus(null);
+        setStatusError("");
+        setPlan(null);
+        setLoading(false);
+        return;
+      }
       try {
-        const nextCapability = await loadLongHistoryCapability(controller.signal);
-        if (!shouldApplyLongHistoryResult(requestId, latestRef.current, controller.signal.aborted)) {
-          return;
-        }
-        if (!mountedRef.current) return;
-        setCapability(nextCapability);
-        if (!nextCapability.long_history_management_enabled) {
-          setStatus(null);
-          setPlan(null);
-          setLoadError("");
-          setLoading(false);
-          return;
-        }
         const nextStatus = await loadLongHistoryStatus(controller.signal);
         if (!shouldApplyLongHistoryResult(requestId, latestRef.current, controller.signal.aborted)) {
           return;
         }
         if (!mountedRef.current) return;
         setStatus(nextStatus);
-        setLoadError("");
-        setError("");
-        setLoading(false);
+        setStatusError("");
       } catch (reason) {
         if (controller.signal.aborted) return;
         if (!shouldApplyLongHistoryResult(requestId, latestRef.current, false)) return;
         if (!mountedRef.current) return;
         setStatus(null);
-        setPlan(null);
-        setLoadError(reason instanceof Error ? reason.message : "장기 일봉 수집 상태를 확인할 수 없습니다.");
-        setLoading(false);
+        setStatusError(reason instanceof Error ? reason.message : "진행 상태를 확인할 수 없습니다.");
       }
-    })();
+      setLoading(false);
+    } catch (reason) {
+      if (controller.signal.aborted) return;
+      if (!shouldApplyLongHistoryResult(requestId, latestRef.current, false)) return;
+      if (!mountedRef.current) return;
+      setCapability(null);
+      setStatus(null);
+      setCapabilityError(reason instanceof Error ? reason.message : "장기 일봉 수집 기능 상태를 확인할 수 없습니다.");
+      setStatusError("");
+      setLoading(false);
+    } finally {
+      if (mountedRef.current && shouldApplyLongHistoryResult(requestId, latestRef.current, false)) {
+        setRefreshing(false);
+      }
+    }
+  };
+
+  const refreshStatusOnly = async () => {
+    const requestId = ++latestRef.current;
+    setRefreshing(true);
+    try {
+      const nextStatus = await loadLongHistoryStatus();
+      if (!shouldApplyLongHistoryResult(requestId, latestRef.current, false)) return;
+      if (!mountedRef.current) return;
+      setStatus(nextStatus);
+      setStatusError("");
+      setMessage("진행 상태를 다시 확인했습니다.");
+    } catch (reason) {
+      if (!shouldApplyLongHistoryResult(requestId, latestRef.current, false)) return;
+      if (!mountedRef.current) return;
+      setStatus(null);
+      setStatusError(reason instanceof Error ? reason.message : "진행 상태를 확인할 수 없습니다.");
+    } finally {
+      if (mountedRef.current && shouldApplyLongHistoryResult(requestId, latestRef.current, false)) {
+        setRefreshing(false);
+      }
+    }
+  };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    void refreshAll();
     return () => {
       mountedRef.current = false;
-      controller.abort();
+      planAbortRef.current?.abort();
     };
   }, []);
 
   useEffect(() => {
+    // Invalidate in-flight plan results when inputs change.
+    planAbortRef.current?.abort();
+    planAbortRef.current = null;
+    planRequestRef.current += 1;
     setPlan(null);
   }, [approvalId, targetEnd]);
 
@@ -93,25 +138,32 @@ export default function LongHistoryManagementPanel({ csrfToken, busy, onBusy }: 
     );
   }
 
-  if (loadError) {
+  if (capabilityError || !capability) {
     return (
       <section className="card real-card" aria-label="장기 일봉 수집 관리">
         <div className="real-section-title">
           <h3>장기 일봉 수집 관리</h3>
-          <span>상태 확인 실패</span>
+          <span>기능 상태 확인 실패</span>
         </div>
-        <div className="real-error" role="alert">{loadError}</div>
-        <p className="real-muted">오류를 작업 없음으로 표시하지 않습니다. 경로·권한·잠금·손상 여부를 확인하세요.</p>
+        <div className="real-error" role="alert">
+          {capabilityError || "장기 일봉 수집 기능 상태를 확인할 수 없습니다."}
+        </div>
+        <p className="real-muted">오류를 작업 없음으로 표시하지 않습니다. 잠시 후 다시 확인할 수 있습니다.</p>
+        <div className="real-item-actions">
+          <button type="button" disabled={busy || refreshing} onClick={() => void onBusy(refreshAll)}>
+            다시 확인
+          </button>
+        </div>
       </section>
     );
   }
 
-  if (!capability || !capability.long_history_management_enabled) {
+  if (!capability.long_history_management_enabled) {
     return null;
   }
 
   const executionAllowed = canRunOwnerCommands(capability);
-  const commandsDisabled = busy || !executionAllowed;
+  const commandsDisabled = busy || !executionAllowed || refreshing;
   const blockText = capability.block_reason_ko ||
     status?.block_reason_ko ||
     "실제 수집은 서버에서 차단되어 있습니다.";
@@ -143,19 +195,7 @@ export default function LongHistoryManagementPanel({ csrfToken, busy, onBusy }: 
         setError(text);
         setMessage("실행 명령은 UI에서만 준비되어 있으며, 활성화 전 서버가 거부해야 합니다.");
       }
-      const requestId = ++latestRef.current;
-      try {
-        const refreshed = await loadLongHistoryStatus();
-        if (!mountedRef.current) return;
-        if (shouldApplyLongHistoryResult(requestId, latestRef.current, false)) {
-          setStatus(refreshed);
-          setLoadError("");
-        }
-      } catch (reason) {
-        if (!mountedRef.current) return;
-        if (!shouldApplyLongHistoryResult(requestId, latestRef.current, false)) return;
-        setLoadError(reason instanceof Error ? reason.message : "진행 상태를 다시 확인할 수 없습니다.");
-      }
+      await refreshStatusOnly();
     });
   };
 
@@ -164,18 +204,18 @@ export default function LongHistoryManagementPanel({ csrfToken, busy, onBusy }: 
     void onBusy(async () => {
       setError("");
       setMessage("");
-      const requestId = ++latestRef.current;
+      planAbortRef.current?.abort();
       const controller = new AbortController();
+      planAbortRef.current = controller;
+      const requestId = ++planRequestRef.current;
       try {
         const next = await loadLongHistoryPlan(approvalId, targetEnd, controller.signal);
-        if (!shouldApplyLongHistoryResult(requestId, latestRef.current, controller.signal.aborted)) {
-          return;
-        }
+        if (controller.signal.aborted || requestId !== planRequestRef.current) return;
         if (!mountedRef.current) return;
         setPlan(next);
         setMessage("계획 미리보기만 표시했습니다. 작업은 생성하지 않았습니다.");
       } catch (reason) {
-        if (!shouldApplyLongHistoryResult(requestId, latestRef.current, false)) return;
+        if (controller.signal.aborted || requestId !== planRequestRef.current) return;
         if (!mountedRef.current) return;
         setPlan(null);
         setError(reason instanceof Error ? reason.message : "계획 미리보기에 실패했습니다.");
@@ -214,7 +254,7 @@ export default function LongHistoryManagementPanel({ csrfToken, busy, onBusy }: 
           승인 ID
           <input
             value={approvalId}
-            disabled={busy}
+            disabled={busy || refreshing}
             onChange={(event) => setApprovalId(event.target.value.trim())}
             placeholder="소유자 승인 ID"
             required
@@ -225,15 +265,16 @@ export default function LongHistoryManagementPanel({ csrfToken, busy, onBusy }: 
           <input
             type="date"
             value={targetEnd}
-            disabled={busy}
+            disabled={busy || refreshing}
             onChange={(event) => setTargetEnd(event.target.value)}
             required
           />
         </label>
         <div className="real-item-actions">
-          <button type="submit" disabled={busy}>계획 미리보기</button>
+          <button type="submit" disabled={busy || refreshing}>계획 미리보기</button>
         </div>
       </form>
+      <p className="real-muted">계획 미리보기는 진행 상태 조회와 독립입니다. 진행 상태 오류가 있어도 미리보기할 수 있습니다.</p>
 
       {plan && (
         <div className="real-item" aria-label="계획 미리보기 결과">
@@ -256,20 +297,30 @@ export default function LongHistoryManagementPanel({ csrfToken, busy, onBusy }: 
       <div className="real-section-title" style={{ marginTop: 18 }}>
         <h3>진행 상태</h3>
         <span>
-          {status == null
-            ? "미확인"
-            : status.progress_availability === "NO_JOB"
-              ? "작업 없음"
-              : (status.state_label_ko || status.state)}
+          {statusError
+            ? "조회 실패"
+            : status == null
+              ? "미확인"
+              : status.progress_availability === "NO_JOB"
+                ? "작업 없음"
+                : (status.state_label_ko || status.state)}
         </span>
       </div>
-      {status == null && (
-        <div className="real-error" role="alert">진행 상태를 아직 확인하지 못했습니다.</div>
+      {statusError && (
+        <div className="real-item">
+          <div className="real-error" role="alert">{statusError}</div>
+          <p className="real-muted">잠금 충돌·권한·손상 등은 작업 없음이 아닙니다. 잠시 후 다시 확인할 수 있습니다.</p>
+          <div className="real-item-actions">
+            <button type="button" disabled={busy || refreshing} onClick={() => void onBusy(refreshStatusOnly)}>
+              진행 상태 다시 확인
+            </button>
+          </div>
+        </div>
       )}
-      {status?.progress_availability === "NO_JOB" && (
+      {!statusError && status?.progress_availability === "NO_JOB" && (
         <div className="real-empty">등록된 장기 수집 작업이 없습니다. 미리보기만 가능합니다.</div>
       )}
-      {status?.progress_availability === "READY" && status.has_job && (
+      {!statusError && status?.progress_availability === "READY" && status.has_job && (
         <div className="real-item">
           <div className="real-item-main">
             <strong>작업 {status.job_id}</strong>
@@ -308,7 +359,7 @@ export default function LongHistoryManagementPanel({ csrfToken, busy, onBusy }: 
         재개/복구 종목
         <select
           value={selectedInstrument}
-          disabled={busy}
+          disabled={busy || refreshing}
           onChange={(event) => setSelectedInstrument(event.target.value as "KR:005930" | "US:AAPL")}
         >
           <option value="KR:005930">KR:005930 삼성전자</option>
@@ -325,23 +376,8 @@ export default function LongHistoryManagementPanel({ csrfToken, busy, onBusy }: 
         <button
           type="button"
           className="button secondary"
-          disabled={busy}
-          onClick={() => void onBusy(async () => {
-            const requestId = ++latestRef.current;
-            try {
-              const next = await loadLongHistoryStatus();
-              if (!mountedRef.current) return;
-              if (shouldApplyLongHistoryResult(requestId, latestRef.current, false)) {
-                setStatus(next);
-                setLoadError("");
-                setMessage("진행 상태를 새로고침했습니다.");
-              }
-            } catch (reason) {
-              if (!mountedRef.current) return;
-              if (!shouldApplyLongHistoryResult(requestId, latestRef.current, false)) return;
-              setLoadError(reason instanceof Error ? reason.message : "진행 상태를 확인할 수 없습니다.");
-            }
-          })}
+          disabled={busy || refreshing}
+          onClick={() => void onBusy(refreshStatusOnly)}
         >
           상태 새로고침
         </button>

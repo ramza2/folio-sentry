@@ -552,6 +552,7 @@
 ## MD08C3 merged / MD08D Owner 관리 UI (2026-12-03)
 - MD08D Draft PR **#59**: owner-only default-off `FOLIOSENTRY_MD08_OWNER_MANAGEMENT_ENABLED` (`compose.md08d.yml`). Capability / plan-preview / status GETs + command POST UI on 실제 종목 관리. Reuses planner/progress validators/C1–C3 gates — **no** duplicate KIS path, **no** HTTP `collect-window`, **no** DB migration.
 - Pilot fixed `PILOT_1Y_005930_AAPL` (삼성전자·Apple 1Y). Plan preview shows window 수·계획상 GET 추정(~8, coverage 보장 아님); status shows progress ratio, inserted/unchanged, Korean state, coverage 미확정. 완료율 ≠ coverage 확정.
-- Status GET is **read-only snapshot** (`read_state_snapshot_readonly`): no mkdir / lock create / state rewrite. Path missing·permission·corrupt·lock busy are distinct 503s — never disguised as `has_job=false`.
+- Status GET is **read-only snapshot** (`read_state_snapshot_readonly`): no mkdir / lock create / state rewrite; `O_NOFOLLOW|O_NONBLOCK` + open-FD `fstat`/size limits. Path missing·permission·corrupt·lock busy·dangling symlink/FIFO are distinct 503s — never disguised as `has_job=false`; writer contracts unchanged. Lock busy is retry-recoverable.
+- FE: capability/status 실패 분리·재조회; capability 정상 시 status 실패와 무관하게 계획 미리보기 가능; 입력 변경 시 이전 plan 요청 abort/clear; parser는 `next_window_index===windows_done`, 유효 state enum, `processing_complete` 정합성 강제.
 - 조회/변경 분리. `execution_allowed=false`이면 FE 6개 변경 버튼 disabled + 핸들러 POST 차단; POST는 명시적 승인·job/attempt 검증 후 activation 전 **항상** 서버 503 `MD08_C3_LIVE_HTTPS_ACTIVATION_REQUIRED` (`MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED=False` 유지).
 - Docs: `docs/MD08D_OWNER_HISTORY_MANAGEMENT.md`. Merge/deploy/live collect/MiniPC enablement remain separate approvals.

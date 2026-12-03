@@ -19,6 +19,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+import errno
 import fcntl
 import json
 import os
@@ -1703,14 +1704,89 @@ class Md08ProgressStore:
         return self._with_lock(body)
 
 
+def _readonly_open_flags() -> int:
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    # Avoid blocking forever on FIFO/device nodes before fstat rejects them.
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    return flags
+
+
+def _open_private_readonly_file(path: Path) -> tuple[int, os.stat_result]:
+    """Open an existing regular 0600 file without following symlinks.
+
+    Uses the opened FD's ``fstat`` (not a second path lookup) for type/owner/
+    mode/size checks. Does not create files. Writer contracts unchanged.
+    """
+    try:
+        fd = os.open(path, _readonly_open_flags())
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        err = getattr(exc, "errno", None)
+        if err in {errno.ELOOP, getattr(errno, "EOPNOTSUPP", -1)}:
+            raise ProgressStoreError("MD08_PROGRESS_FILE_UNSAFE") from exc
+        if err in {errno.EACCES, errno.EPERM}:
+            raise ProgressStoreError("MD08_PROGRESS_FILE_UNSAFE") from exc
+        raise ProgressStoreError("MD08_PROGRESS_READ_FAILED") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ProgressStoreError("MD08_PROGRESS_FILE_UNSAFE")
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
+            raise ProgressStoreError("MD08_PROGRESS_FILE_UNSAFE")
+        if info.st_size < 0 or info.st_size > MAX_JSON_BYTES:
+            raise ProgressStoreError("MD08_PROGRESS_PAYLOAD_TOO_LARGE")
+        return fd, info
+    except ProgressStoreError:
+        os.close(fd)
+        raise
+    except OSError as exc:
+        os.close(fd)
+        raise ProgressStoreError("MD08_PROGRESS_READ_FAILED") from exc
+
+
+def _read_json_from_fd(fd: int, *, size_hint: int) -> dict[str, Any]:
+    chunks: list[bytes] = []
+    remaining = max(int(size_hint), 0) + 1
+    total = 0
+    while remaining > 0:
+        try:
+            block = os.read(fd, min(65536, remaining))
+        except BlockingIOError as exc:
+            raise ProgressStoreError("MD08_PROGRESS_READ_FAILED") from exc
+        except OSError as exc:
+            raise ProgressStoreError("MD08_PROGRESS_READ_FAILED") from exc
+        if not block:
+            break
+        chunks.append(block)
+        total += len(block)
+        if total > MAX_JSON_BYTES:
+            raise ProgressStoreError("MD08_PROGRESS_PAYLOAD_TOO_LARGE")
+        remaining = MAX_JSON_BYTES + 1 - total
+    raw = b"".join(chunks)
+    if len(raw) > MAX_JSON_BYTES:
+        raise ProgressStoreError("MD08_PROGRESS_PAYLOAD_TOO_LARGE")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT") from exc
+    if type(data) is not dict:
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    return data
+
+
 def read_state_snapshot_readonly(directory: Path) -> StoreState | None:
     """MD08D/status read path: validate existing atomic state without writes.
 
     - Never mkdir, never create ``md08-state.lock``, never rewrite state.
-    - Reuses ``_read_json`` + ``_state_from_dict`` validators.
-    - Optional shared flock on an *existing* lock file only (``O_RDONLY``,
-      no ``O_CREAT``). Writer ``LOCK_EX`` ⇒ ``MD08_PROGRESS_LOCK_BUSY``.
+    - Opens lock/state with ``O_RDONLY|O_NOFOLLOW(|O_NONBLOCK)`` and validates
+      via ``fstat`` on the open FD (regular/0600/owner/size).
+    - Reuses ``_state_from_dict`` after JSON decode (same schema invariants).
+    - Optional shared flock on an *existing* lock FD only. Writer ``LOCK_EX``
+      ⇒ ``MD08_PROGRESS_LOCK_BUSY`` (non-blocking).
     - Missing state file with a valid private directory ⇒ ``None`` (no job).
+    - Dangling symlink / FIFO / permission errors are raised — never NO_JOB.
     Does not change C1/C2/C3 write or exclusive-lock contracts on
     ``Md08ProgressStore``.
     """
@@ -1732,42 +1808,36 @@ def read_state_snapshot_readonly(directory: Path) -> StoreState | None:
 
     lock_path = path / STATE_LOCK_FILE
     lock_fd: int | None = None
-    if lock_path.exists():
+    try:
+        lock_fd, _lock_info = _open_private_readonly_file(lock_path)
+    except FileNotFoundError:
+        lock_fd = None
+    except ProgressStoreError:
+        raise
+
+    if lock_fd is not None:
         try:
-            lock_fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW)
-            try:
-                _private_file(lock_path)
-            except ProgressStoreError:
-                os.close(lock_fd)
-                lock_fd = None
-                raise
-            try:
-                fcntl.flock(lock_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                os.close(lock_fd)
-                lock_fd = None
-                raise ProgressStoreError("MD08_PROGRESS_LOCK_BUSY") from exc
-        except ProgressStoreError:
-            raise
+            fcntl.flock(lock_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            os.close(lock_fd)
+            lock_fd = None
+            raise ProgressStoreError("MD08_PROGRESS_LOCK_BUSY") from exc
         except OSError as exc:
-            if lock_fd is not None:
-                try:
-                    os.close(lock_fd)
-                except OSError:
-                    pass
-                lock_fd = None
+            os.close(lock_fd)
+            lock_fd = None
             raise ProgressStoreError("MD08_PROGRESS_READ_FAILED") from exc
 
     try:
         state_path = path / STATE_FILE
-        if not state_path.exists():
+        try:
+            state_fd, state_info = _open_private_readonly_file(state_path)
+        except FileNotFoundError:
             return None
         try:
-            return _state_from_dict(_read_json(state_path))
-        except ProgressStoreError:
-            raise
-        except OSError as exc:
-            raise ProgressStoreError("MD08_PROGRESS_READ_FAILED") from exc
+            payload = _read_json_from_fd(state_fd, size_hint=state_info.st_size)
+            return _state_from_dict(payload)
+        finally:
+            os.close(state_fd)
     finally:
         if lock_fd is not None:
             try:

@@ -221,4 +221,126 @@ describe("MD08D long history management parsers", () => {
       /상태 형식/,
     );
   });
+
+  it("requires next_window_index to equal windows_done", () => {
+    assert.throws(
+      () => parseLongHistoryStatus({
+        ...statusFixture,
+        instruments: [
+          instrument({ next_window_index: 2, windows_done: 1 }),
+          statusFixture.instruments[1],
+        ],
+      }),
+      /다음 window/,
+    );
+  });
+
+  it("rejects unknown instrument state enum", () => {
+    assert.throws(
+      () => parseLongHistoryStatus({
+        ...statusFixture,
+        instruments: [
+          instrument({ state: "VALID" }),
+          statusFixture.instruments[1],
+        ],
+      }),
+      /진행 상태 값/,
+    );
+    assert.throws(
+      () => parseLongHistoryStatus({
+        ...statusFixture,
+        state: "CURRENT",
+      }),
+      /진행 중 작업/,
+    );
+  });
+
+  it("enforces processing_complete consistency with PROCESSING_COMPLETE", () => {
+    assert.throws(
+      () => parseLongHistoryStatus({
+        ...statusFixture,
+        state: "PROCESSING_COMPLETE",
+        state_label_ko: "처리 완료",
+        processing_complete: false,
+        progress_ratio: "1.000000",
+        instruments: [
+          instrument({
+            state: "PROCESSING_COMPLETE",
+            state_label_ko: "처리 완료",
+            windows_done: 4,
+            next_window_index: 4,
+            progress_ratio: "1.000000",
+            processing_complete: true,
+          }),
+          instrument({
+            instrument_key: "US:AAPL",
+            market: "US",
+            symbol: "AAPL",
+            state: "PROCESSING_COMPLETE",
+            state_label_ko: "처리 완료",
+            windows_done: 4,
+            next_window_index: 4,
+            progress_ratio: "1.000000",
+            processing_complete: true,
+            current_attempt_id: "attempt-2",
+          }),
+        ],
+      }),
+      /처리 완료 플래그/,
+    );
+    assert.throws(
+      () => parseLongHistoryStatus({
+        ...statusFixture,
+        instruments: [
+          instrument({
+            state: "PROCESSING_COMPLETE",
+            state_label_ko: "처리 완료",
+            windows_done: 4,
+            next_window_index: 4,
+            progress_ratio: "1.000000",
+            processing_complete: false,
+          }),
+          statusFixture.instruments[1],
+        ],
+      }),
+      /처리 완료 플래그/,
+    );
+    const complete = parseLongHistoryStatus({
+      ...statusFixture,
+      state: "PROCESSING_COMPLETE",
+      state_label_ko: "처리 완료",
+      pause_reason: null,
+      pause_reason_ko: null,
+      processing_complete: true,
+      progress_ratio: "1.000000",
+      instruments: [
+        instrument({
+          state: "PROCESSING_COMPLETE",
+          state_label_ko: "처리 완료",
+          windows_done: 4,
+          next_window_index: 4,
+          progress_ratio: "1.000000",
+          processing_complete: true,
+          last_pause_reason: null,
+          last_pause_reason_ko: null,
+        }),
+        instrument({
+          instrument_key: "US:AAPL",
+          market: "US",
+          symbol: "AAPL",
+          state: "PROCESSING_COMPLETE",
+          state_label_ko: "처리 완료",
+          windows_done: 4,
+          next_window_index: 4,
+          progress_ratio: "1.000000",
+          processing_complete: true,
+          current_attempt_id: "attempt-2",
+          last_pause_reason: null,
+          last_pause_reason_ko: null,
+        }),
+      ],
+    });
+    assert.equal(complete.processing_complete, true);
+    assert.equal(complete.instruments[0].next_window_index, 4);
+  });
 });

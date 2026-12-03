@@ -107,6 +107,15 @@ export interface LongHistoryStatus {
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const RATIO = /^(0|1)(?:\.\d{1,6})?$/;
 const PILOT_KEYS: PilotInstrumentKey[] = ["KR:005930", "US:AAPL"];
+const JOB_STATES = new Set([
+  "PENDING",
+  "RUNNING",
+  "PAUSED",
+  "FAILED",
+  "CANCELLED",
+  "PROCESSING_COMPLETE",
+  "COVERAGE_UNVERIFIED_STOP",
+]);
 const TERMINAL = new Set([
   "FAILED", "CANCELLED", "PROCESSING_COMPLETE", "COVERAGE_UNVERIFIED_STOP",
 ]);
@@ -303,19 +312,27 @@ function parseInstrumentProgress(raw: unknown): InstrumentProgress {
   if (raw.target_start > raw.target_end) {
     throw new Error("진행 상태 날짜 범위가 올바르지 않습니다.");
   }
+  if (!JOB_STATES.has(raw.state)) {
+    throw new Error("진행 상태 값이 올바르지 않습니다.");
+  }
   if (raw.windows_done > raw.window_count) {
     throw new Error("완료 window 수가 전체 window 수를 초과합니다.");
+  }
+  if (raw.next_window_index !== raw.windows_done) {
+    throw new Error("다음 window 인덱스와 완료 window 수가 일치하지 않습니다.");
   }
   if (raw.next_window_index > raw.window_count) {
     throw new Error("다음 window 인덱스가 올바르지 않습니다.");
   }
-  if (TERMINAL.has(raw.state)) {
-    if (raw.windows_done !== raw.window_count && raw.state === "PROCESSING_COMPLETE") {
-      throw new Error("처리 완료 상태의 window 진행이 일치하지 않습니다.");
-    }
-    if (raw.state === "PROCESSING_COMPLETE" && raw.processing_complete !== true) {
-      throw new Error("처리 완료 플래그가 상태와 일치하지 않습니다.");
-    }
+  if (raw.processing_complete !== (raw.state === "PROCESSING_COMPLETE")) {
+    throw new Error("처리 완료 플래그가 상태와 일치하지 않습니다.");
+  }
+  if (raw.state === "PROCESSING_COMPLETE" &&
+      (raw.windows_done !== raw.window_count || raw.next_window_index !== raw.window_count)) {
+    throw new Error("처리 완료 상태의 window 진행이 일치하지 않습니다.");
+  }
+  if (TERMINAL.has(raw.state) && raw.state !== "PROCESSING_COMPLETE" && raw.processing_complete) {
+    throw new Error("종료 상태의 처리 완료 플래그가 올바르지 않습니다.");
   }
   if (!ratioMatches(raw.windows_done, raw.window_count, raw.progress_ratio)) {
     throw new Error("진행률과 window 수가 일치하지 않습니다.");
@@ -391,8 +408,12 @@ export function parseLongHistoryStatus(raw: unknown): LongHistoryStatus {
       typeof raw.job_id !== "string" ||
       typeof raw.approval_id !== "string" ||
       typeof raw.state !== "string" ||
+      !JOB_STATES.has(raw.state) ||
       raw.instruments.length !== 2) {
     throw new Error("진행 중 작업 응답이 일관되지 않습니다.");
+  }
+  if (raw.processing_complete !== (raw.state === "PROCESSING_COMPLETE")) {
+    throw new Error("작업 처리 완료 플래그가 상태와 일치하지 않습니다.");
   }
   const instruments = raw.instruments.map(parseInstrumentProgress);
   if (new Set(instruments.map((row) => row.instrument_key)).size !== 2) {
@@ -407,11 +428,6 @@ export function parseLongHistoryStatus(raw: unknown): LongHistoryStatus {
   if (typeof raw.progress_ratio !== "string" ||
       !ratioMatches(doneWindows, totalWindows, raw.progress_ratio)) {
     throw new Error("전체 진행률과 window 수가 일치하지 않습니다.");
-  }
-  if (TERMINAL.has(raw.state) &&
-      raw.state === "PROCESSING_COMPLETE" &&
-      raw.processing_complete !== true) {
-    throw new Error("작업 처리 완료 플래그가 상태와 일치하지 않습니다.");
   }
   return {
     ...(raw as unknown as LongHistoryStatus),

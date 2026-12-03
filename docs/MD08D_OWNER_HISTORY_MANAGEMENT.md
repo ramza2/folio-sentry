@@ -1,9 +1,9 @@
 # MD08D — Owner long-history management UI (default OFF)
 
-Status: **Draft owner management UI** (hardened). Reuses MD08B/C1/C2/C3
-planner, progress store validators, and runtime gates. Does **not** unlock
-live KIS HTTPS. `MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED=False` remains
-hard-blocked.
+Status: **Draft owner management UI** (final-close hardened). Reuses
+MD08B/C1/C2/C3 planner, progress store validators, and runtime gates. Does
+**not** unlock live KIS HTTPS. `MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED=False`
+remains hard-blocked.
 
 Base: `main@8fdcc2c460588d9b4efd08b56d3e21697b896889` (MD08C3 PR **#58**).
 Draft PR **#59**.
@@ -58,8 +58,11 @@ Reuses `preview_pilot_plan`. Response includes per-instrument `window_count`,
 Uses `read_state_snapshot_readonly()`:
 
 - Never mkdir, never create `md08-state.lock`, never rewrite state.
-- Reuses `_read_json` + `_state_from_dict` validators.
-- Optional shared flock on an **existing** lock only (`O_RDONLY`, no create).
+- Opens lock/state with `O_RDONLY|O_NOFOLLOW(|O_NONBLOCK)`; validates type /
+  owner / mode / size via **`fstat` on the open FD** (not a second path lookup).
+- Reuses `_state_from_dict` after JSON decode (same schema invariants).
+- Optional shared flock on an **existing** lock FD only (`LOCK_SH|LOCK_NB`).
+- Writer contracts on `Md08ProgressStore` are unchanged.
 
 Success:
 
@@ -69,15 +72,16 @@ Success:
   snapshot exists (progress ratio, inserted/unchanged, Korean labels,
   coverage unverified). `processing_complete` ≠ coverage verified.
 
-Errors (**not** disguised as empty job):
+Errors (**not** disguised as empty job; never hide symlink/FIFO/permission as
+`NO_JOB`; never block forever on FIFO):
 
 | Code | Meaning |
 |------|---------|
 | `MD08D_PROGRESS_PATH_UNCONFIGURED` | empty configured path |
 | `MD08D_PROGRESS_PATH_MISSING` | directory absent |
-| `MD08D_PROGRESS_PERMISSION` | unsafe ownership/mode |
-| `MD08D_PROGRESS_CORRUPT` | JSON/schema validation failed |
-| `MD08D_PROGRESS_LOCK_BUSY` | exclusive writer holds lock |
+| `MD08D_PROGRESS_PERMISSION` | unsafe ownership/mode, dangling symlink, FIFO/non-regular |
+| `MD08D_PROGRESS_CORRUPT` | JSON/schema validation failed / oversized payload |
+| `MD08D_PROGRESS_LOCK_BUSY` | exclusive writer holds lock (recoverable on retry) |
 | `MD08D_PROGRESS_READ_FAILED` | other read failure |
 
 ### Commands (POST + CSRF)
@@ -103,13 +107,16 @@ Env flag (UI only): `FOLIOSENTRY_MD08_OWNER_MANAGEMENT_ENABLED=yes`
 - `LongHistoryManagementPanel` on `RealPortfolioPage` (capability gated).
 - When `execution_allowed=false`: all six mutation buttons `disabled` and
   click handlers refuse to POST (`canRunOwnerCommands` / `postLongHistoryCommand`).
-- Capability/status load failures show an error panel — never silent hide or
-  “작업 없음” mislabel.
-- Plan preview invalidated when approval ID / target end changes.
-- Abort + monotonic request id + mount guard against races.
+- Capability failure and status failure are **separate**: capability error
+  shows retry (“다시 확인”); status error shows “진행 상태 다시 확인” while
+  plan preview remains usable when capability is OK.
+- Transient `LOCK_BUSY` is recoverable via status retry — not shown as empty job.
+- Plan preview invalidated (abort + clear) when approval ID / target end changes.
+- Abort + monotonic request id + mount guard against races / stale results.
 - Strict parsers: exactly two pilot keys, identity, duplicates, date range,
-  non-negative integer counts, window/index/ratio consistency, empty/terminal
-  consistency.
+  non-negative integer counts, `next_window_index === windows_done`, valid
+  state enum, `processing_complete` ↔ `PROCESSING_COMPLETE` consistency,
+  empty/terminal consistency.
 - Korean copy for window / inserted / unchanged / pause reasons; ~8 GET is a
   planning estimate only.
 
@@ -119,11 +126,12 @@ Env flag (UI only): `FOLIOSENTRY_MD08_OWNER_MANAGEMENT_ENABLED=yes`
 
 - Backend: `backend/tests/test_md08d_owner_api.py` — default-off, 401, plan
   no-mutation, empty/job status, path/permission/corrupt/lock-busy
-  discrimination, readonly no lock create, all commands blocked, stale
-  job/attempt, CSRF, no KIS.
+  discrimination, dangling symlink / FIFO / symlink-lock rejection,
+  lock-busy→recover, plan independent of status failure, readonly no lock
+  create, all commands blocked, stale job/attempt, CSRF, no KIS.
 - Frontend: `frontend/src/longHistoryManagement.test.mjs` — parsers,
-  coverage vs completion, race guard, execution helper, empty/terminal
-  invariants.
+  coverage vs completion, race guard, execution helper, empty/terminal /
+  `next_window_index` / state enum / `processing_complete` invariants.
 - Preserve MD05/MD06/SIG01–03/MD08 offline suites (regression).
 
 ---

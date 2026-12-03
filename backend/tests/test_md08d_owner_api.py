@@ -1,6 +1,9 @@
 """MD08D owner long-history management API — synthetic only, no KIS/ops."""
 from __future__ import annotations
 
+import fcntl
+import os
+import stat
 from datetime import date
 from pathlib import Path
 from uuid import uuid4
@@ -208,6 +211,109 @@ def test_readonly_snapshot_rejects_mkdir_and_lock_create(tmp_path):
     ready.mkdir(mode=0o700)
     assert read_state_snapshot_readonly(ready) is None
     assert STATE_LOCK_FILE not in {path.name for path in ready.iterdir()}
+
+
+def test_readonly_snapshot_rejects_dangling_symlink_not_as_no_job(tmp_path):
+    ready = tmp_path / "ready"
+    ready.mkdir(mode=0o700)
+    dangling = ready / STATE_FILE
+    dangling.symlink_to(ready / "missing-target.json")
+    with pytest.raises(ProgressStoreError) as exc:
+        read_state_snapshot_readonly(ready)
+    assert str(exc.value) == "MD08_PROGRESS_FILE_UNSAFE"
+    assert dangling.is_symlink()
+
+
+def test_readonly_snapshot_rejects_fifo_state_file(tmp_path):
+    ready = tmp_path / "ready"
+    ready.mkdir(mode=0o700)
+    fifo = ready / STATE_FILE
+    os.mkfifo(fifo, 0o600)
+    with pytest.raises(ProgressStoreError) as exc:
+        read_state_snapshot_readonly(ready)
+    assert str(exc.value) == "MD08_PROGRESS_FILE_UNSAFE"
+    assert stat.S_ISFIFO(fifo.lstat().st_mode)
+
+
+def test_readonly_snapshot_rejects_symlink_lock_file(tmp_path):
+    ready = tmp_path / "ready"
+    ready.mkdir(mode=0o700)
+    target = ready / "foreign.lock"
+    target.write_bytes(b"")
+    target.chmod(0o600)
+    lock = ready / STATE_LOCK_FILE
+    lock.symlink_to(target)
+    with pytest.raises(ProgressStoreError) as exc:
+        read_state_snapshot_readonly(ready)
+    assert str(exc.value) == "MD08_PROGRESS_FILE_UNSAFE"
+
+
+def test_readonly_lock_busy_then_recovers(tmp_path):
+    ready = tmp_path / "ready"
+    ready.mkdir(mode=0o700)
+    lock = ready / STATE_LOCK_FILE
+    lock.write_bytes(b"")
+    lock.chmod(0o600)
+    holder = os.open(lock, os.O_RDONLY)
+    try:
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(ProgressStoreError) as exc:
+            read_state_snapshot_readonly(ready)
+        assert str(exc.value) == "MD08_PROGRESS_LOCK_BUSY"
+        fcntl.flock(holder, fcntl.LOCK_UN)
+    finally:
+        os.close(holder)
+    assert read_state_snapshot_readonly(ready) is None
+
+
+def test_status_symlink_state_not_hidden_as_no_job(ui_enabled):
+    dangling = ui_enabled / STATE_FILE
+    dangling.symlink_to(ui_enabled / "gone.json")
+    result = client.get("/api/v1/market-data/long-history-status")
+    assert result.status_code == 503
+    assert result.json()["error"]["code"] == "MD08D_PROGRESS_PERMISSION"
+    assert dangling.is_symlink()
+
+
+def test_status_lock_busy_then_recovers_via_api(ui_enabled):
+    store = Md08ProgressStore(ui_enabled)
+    job = create_pilot_job(
+        store,
+        approval=build_pilot_approval(APPROVAL),
+        target_end=date.fromisoformat(TARGET_END),
+    )
+    lock = ui_enabled / STATE_LOCK_FILE
+    holder = os.open(lock, os.O_RDONLY)
+    try:
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        busy = client.get("/api/v1/market-data/long-history-status")
+        assert busy.status_code == 503
+        assert busy.json()["error"]["code"] == "MD08D_PROGRESS_LOCK_BUSY"
+        fcntl.flock(holder, fcntl.LOCK_UN)
+    finally:
+        os.close(holder)
+    recovered = client.get("/api/v1/market-data/long-history-status")
+    assert recovered.status_code == 200
+    body = recovered.json()
+    assert body["progress_availability"] == "READY"
+    assert body["job_id"] == job.job_id
+
+
+def test_plan_preview_independent_of_status_failure(ui_enabled):
+    """Capability/plan stay usable even when status file is corrupt."""
+    (ui_enabled / STATE_FILE).write_text("{broken", encoding="utf-8")
+    (ui_enabled / STATE_FILE).chmod(0o600)
+    status = client.get("/api/v1/market-data/long-history-status")
+    assert status.status_code == 503
+    assert status.json()["error"]["code"] == "MD08D_PROGRESS_CORRUPT"
+    plan = client.get(
+        f"/api/v1/market-data/long-history-plan?approval_id={APPROVAL}&target_end={TARGET_END}"
+    )
+    assert plan.status_code == 200
+    assert plan.json()["durable_job_created"] is False
+    caps = client.get("/api/v1/market-data/long-history-capabilities")
+    assert caps.status_code == 200
+    assert caps.json()["long_history_management_enabled"] is True
 
 
 def test_ui_disabled_blocks_plan_and_status_and_commands(monkeypatch, tmp_path):
