@@ -61,10 +61,12 @@ if not (
     raise SystemExit("MD08C2_ISOLATED_CI_GUARD_REQUIRED")
 
 FETCHED = datetime(2026, 12, 1, 1, 0, tzinfo=timezone.utc)
+# Prior weekdays only (validate_reference_batch rejects weekend/future).
+# 2026-11-19 Thu … 2026-11-16 Mon … 2026-11-13 Fri (same pads MD03 uses).
 DAY = date(2026, 11, 19)
 DAY2 = date(2026, 11, 18)
 DAY3 = date(2026, 11, 17)
-DAY_NEW = date(2026, 11, 14)
+DAY_NEW = date(2026, 11, 16)  # Monday — not 11/14 Saturday
 DAY4 = date(2026, 11, 13)
 # Valid KR 6-digit pads (market_data contract); avoid MD08B2 880001–880003.
 SYM_A = "880010"
