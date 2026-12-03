@@ -1,17 +1,22 @@
 """MD08B1: durable long-history job/progress store (offline, no DB/HTTP).
 
-Atomic temp → fsync → rename → parent-dir fsync. Progress advances only when
-the caller supplies an explicit DB-commit proof for the current window.
-Crash without advance ⇒ same-window idempotent replay under resume limits.
+Single atomic state JSON (job + all instruments). Write path:
+temp → fsync → rename → parent-dir fsync. Progress advances only when the
+caller supplies an explicit DbCommitProof assertion for the current window
+attempt. That proof is a *caller assertion*, not a verified database commit.
+
+Crash without advance ⇒ same-window idempotent replay via explicit
+recover_interrupted_running / resume under MAX_SAME_WINDOW_RESUME.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import stat
 from typing import Any, Literal, Mapping, Sequence
@@ -24,15 +29,30 @@ from app.md08_long_history_planner import (
     PilotApproval,
     POLICY_VERSION as PLANNER_POLICY,
     TargetDepth,
+    assert_fetch_daily_window,
+    plan_contiguous_windows,
+    plan_instrument,
+    target_span_for_depth,
     validate_pilot_approval,
 )
 
-STORE_POLICY_VERSION = "MD08B1_PROGRESS_V1"
-JOB_FILE = "md08-job.json"
-JOB_LOCK_FILE = "md08-job.lock"
-PROGRESS_PREFIX = "md08-progress-"
+STORE_POLICY_VERSION = "MD08B1_PROGRESS_V2"
+STATE_FILE = "md08-state.json"
+STATE_LOCK_FILE = "md08-state.lock"
+# Backward-compatible names referenced by docs/tests.
+JOB_FILE = STATE_FILE
+JOB_LOCK_FILE = STATE_LOCK_FILE
+PROGRESS_PREFIX = "md08-progress-"  # legacy multi-file layout removed
 MAX_SAME_WINDOW_RESUME = 3
 MAX_JSON_BYTES = 65536
+_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+)
+_ISO_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+_ISO_DT_RE = re.compile(
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})$"
+)
 
 JobState = Literal[
     "PENDING",
@@ -43,19 +63,16 @@ JobState = Literal[
     "PROCESSING_COMPLETE",
     "COVERAGE_UNVERIFIED_STOP",
 ]
-InstrumentState = Literal[
-    "PENDING",
-    "RUNNING",
-    "PAUSED",
-    "FAILED",
-    "CANCELLED",
-    "PROCESSING_COMPLETE",
-    "COVERAGE_UNVERIFIED_STOP",
-]
+InstrumentState = JobState
 
 _TERMINAL = frozenset({
     "FAILED", "CANCELLED", "PROCESSING_COMPLETE", "COVERAGE_UNVERIFIED_STOP",
 })
+_JOB_STATES = frozenset({
+    "PENDING", "RUNNING", "PAUSED", "FAILED", "CANCELLED",
+    "PROCESSING_COMPLETE", "COVERAGE_UNVERIFIED_STOP",
+})
+_REASON_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,127}$")
 
 
 class ProgressStoreError(ValueError):
@@ -64,12 +81,19 @@ class ProgressStoreError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class DbCommitProof:
-    """Caller asserts the window's DB transaction committed. Store does not talk to DB."""
+    """Caller *assertion* that a DB transaction committed for this attempt.
 
+    The store does not open a DB connection and cannot verify the commit.
+    Fields bind the assertion to job identity, current window, and attempt.
+    """
+
+    job_id: str
     instrument_key: str
     window_start: date
     window_end: date
+    attempt_id: str
     committed: Literal[True] = True
+    is_verified_database_commit: Literal[False] = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,6 +129,7 @@ class ProgressRecord:
     windows_done: int
     state: InstrumentState
     same_window_resume_count: int
+    current_attempt_id: str
     inserted_count: int
     unchanged_count: int
     conflict_count: int
@@ -117,10 +142,90 @@ class ProgressRecord:
     policy_version: str
 
 
+@dataclass(frozen=True, slots=True)
+class StoreState:
+    job: JobRecord
+    instruments: dict[str, ProgressRecord]
+
+
 def instrument_key(market: str, symbol: str) -> str:
-    if market not in ("KR", "US") or not isinstance(symbol, str) or not symbol:
+    if market not in ("KR", "US") or type(symbol) is not str or not symbol:
+        raise ProgressStoreError("MD08_PROGRESS_INSTRUMENT_KEY_INVALID")
+    if not re.fullmatch(r"[A-Z0-9.]{1,16}", symbol):
         raise ProgressStoreError("MD08_PROGRESS_INSTRUMENT_KEY_INVALID")
     return f"{market}:{symbol}"
+
+
+def _require_exact_str(value: object, code: str = "MD08_PROGRESS_CORRUPT") -> str:
+    if type(value) is not str:
+        raise ProgressStoreError(code)
+    return value
+
+
+def _require_exact_bool(value: object, code: str = "MD08_PROGRESS_CORRUPT") -> bool:
+    if type(value) is not bool:
+        raise ProgressStoreError(code)
+    return value
+
+
+def _require_exact_int(value: object, *, min_value: int = 0,
+                       code: str = "MD08_PROGRESS_CORRUPT") -> int:
+    if type(value) is not int or isinstance(value, bool) or value < min_value:
+        raise ProgressStoreError(code)
+    return value
+
+
+def _require_uuid(value: object) -> str:
+    text = _require_exact_str(value)
+    if _UUID_RE.fullmatch(text) is None:
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    try:
+        UUID(text)
+    except ValueError as exc:
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT") from exc
+    return text
+
+
+def _require_iso_date(value: object) -> str:
+    text = _require_exact_str(value)
+    if _ISO_DATE_RE.fullmatch(text) is None:
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    try:
+        date.fromisoformat(text)
+    except ValueError as exc:
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT") from exc
+    return text
+
+
+def _require_iso_dt(value: object) -> str:
+    text = _require_exact_str(value)
+    if _ISO_DT_RE.fullmatch(text) is None:
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    try:
+        datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT") from exc
+    return text
+
+
+def _require_reason(value: object | None, *, allow_none: bool) -> str | None:
+    if value is None:
+        if allow_none:
+            return None
+        raise ProgressStoreError("MD08_PROGRESS_PAUSE_REASON_INVALID")
+    text = _require_exact_str(value, "MD08_PROGRESS_PAUSE_REASON_INVALID")
+    if _REASON_RE.fullmatch(text) is None:
+        raise ProgressStoreError("MD08_PROGRESS_PAUSE_REASON_INVALID")
+    return text
+
+
+def _parse_date(value: str) -> date:
+    if type(value) is not str or _ISO_DATE_RE.fullmatch(value) is None:
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    try:
+        return date.fromisoformat(value)
+    except ValueError as exc:
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT") from exc
 
 
 def _utc_now_iso(clock) -> str:
@@ -128,6 +233,10 @@ def _utc_now_iso(clock) -> str:
     if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
         raise ProgressStoreError("MD08_PROGRESS_CLOCK_INVALID")
     return now.astimezone(timezone.utc).isoformat()
+
+
+def _new_attempt_id() -> str:
+    return str(UUID(bytes=secrets.token_bytes(16)))
 
 
 def _private_dir(path: Path) -> None:
@@ -189,83 +298,229 @@ def _read_json(path: Path) -> dict[str, Any]:
         data = json.loads(raw.decode("utf-8"))
     except (UnicodeError, json.JSONDecodeError) as exc:
         raise ProgressStoreError("MD08_PROGRESS_CORRUPT") from exc
-    if not isinstance(data, dict):
+    if type(data) is not dict:
         raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
     return data
 
 
-def _parse_date(value: str) -> date:
-    try:
-        return date.fromisoformat(value)
-    except (TypeError, ValueError) as exc:
-        raise ProgressStoreError("MD08_PROGRESS_CORRUPT") from exc
-
-
-def _job_from_dict(data: Mapping[str, Any]) -> JobRecord:
-    try:
-        keys = tuple(data["instrument_keys"])
-        job = JobRecord(
-            job_id=str(data["job_id"]),
-            approval_id=str(data["approval_id"]),
-            approval_scope=data["approval_scope"],  # type: ignore[arg-type]
-            target_depth=data["target_depth"],  # type: ignore[arg-type]
-            instrument_keys=keys,
-            state=data["state"],  # type: ignore[arg-type]
-            created_at=str(data["created_at"]),
-            updated_at=str(data["updated_at"]),
-            pause_reason=data.get("pause_reason"),
-            coverage_verified=False,
-            history_end_proven=False,
-            processing_complete=bool(data["processing_complete"]),
-            policy_version=str(data["policy_version"]),
-            planner_policy_version=str(data["planner_policy_version"]),
-        )
-    except (KeyError, TypeError, ValueError) as exc:
-        raise ProgressStoreError("MD08_PROGRESS_CORRUPT") from exc
-    if job.coverage_verified is not False or job.history_end_proven is not False:
+def _validate_windows(
+    windows_raw: object, target_start: str, target_end: str,
+) -> tuple[tuple[str, str], ...]:
+    if type(windows_raw) is not list or not windows_raw:
         raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
-    if job.policy_version != STORE_POLICY_VERSION:
-        raise ProgressStoreError("MD08_PROGRESS_POLICY_MISMATCH")
-    if job.approval_scope != "PILOT_1Y_005930_AAPL" or job.target_depth != "1Y":
-        raise ProgressStoreError("MD08_PROGRESS_APPROVAL_SCOPE_FIXED")
-    if job.allow_auto_depth_expansion is not False:
-        raise ProgressStoreError("MD08_PROGRESS_APPROVAL_SCOPE_FIXED")
-    return job
-
-
-def _progress_from_dict(data: Mapping[str, Any]) -> ProgressRecord:
-    try:
-        windows = tuple((str(a), str(b)) for a, b in data["windows"])
-        record = ProgressRecord(
-            job_id=str(data["job_id"]),
-            instrument_key=str(data["instrument_key"]),
-            market=str(data["market"]),
-            symbol=str(data["symbol"]),
-            target_start=str(data["target_start"]),
-            target_end=str(data["target_end"]),
-            windows=windows,
-            next_window_index=int(data["next_window_index"]),
-            windows_done=int(data["windows_done"]),
-            state=data["state"],  # type: ignore[arg-type]
-            same_window_resume_count=int(data["same_window_resume_count"]),
-            inserted_count=int(data["inserted_count"]),
-            unchanged_count=int(data["unchanged_count"]),
-            conflict_count=int(data["conflict_count"]),
-            unverified_coverage=bool(data["unverified_coverage"]),
-            last_pause_reason=data.get("last_pause_reason"),
-            coverage_verified=False,
-            history_end_proven=False,
-            processing_complete=bool(data["processing_complete"]),
-            updated_at=str(data["updated_at"]),
-            policy_version=str(data["policy_version"]),
-        )
-    except (KeyError, TypeError, ValueError) as exc:
-        raise ProgressStoreError("MD08_PROGRESS_CORRUPT") from exc
-    if record.policy_version != STORE_POLICY_VERSION:
-        raise ProgressStoreError("MD08_PROGRESS_POLICY_MISMATCH")
-    if record.coverage_verified is not False or record.history_end_proven is not False:
+    windows: list[tuple[str, str]] = []
+    expected = _parse_date(target_start)
+    end = _parse_date(target_end)
+    seen: set[tuple[str, str]] = set()
+    for item in windows_raw:
+        if type(item) is not list or len(item) != 2:
+            raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+        start_s = _require_iso_date(item[0])
+        end_s = _require_iso_date(item[1])
+        key = (start_s, end_s)
+        if key in seen:
+            raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+        seen.add(key)
+        window = assert_fetch_daily_window(_parse_date(start_s), _parse_date(end_s))
+        if window.start != expected:
+            raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+        expected = window.end + timedelta(days=1)
+        windows.append(key)
+    if windows[0][0] != target_start or windows[-1][1] != target_end:
         raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
-    return record
+    if expected != end + timedelta(days=1):
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    return tuple(windows)
+
+
+def _job_from_mapping(data: Mapping[str, Any]) -> JobRecord:
+    required = {
+        "job_id", "approval_id", "approval_scope", "target_depth",
+        "instrument_keys", "state", "created_at", "updated_at", "pause_reason",
+        "coverage_verified", "history_end_proven", "processing_complete",
+        "policy_version", "planner_policy_version", "fixed_approval_scope",
+        "allow_auto_depth_expansion",
+    }
+    if set(data) != required:
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    keys_raw = data["instrument_keys"]
+    if type(keys_raw) is not list or len(keys_raw) != 2:
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    keys = tuple(_require_exact_str(k) for k in keys_raw)
+    if len(set(keys)) != 2:
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    state = data["state"]
+    if state not in _JOB_STATES:
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    scope = data["approval_scope"]
+    depth = data["target_depth"]
+    if scope != "PILOT_1Y_005930_AAPL" or depth != "1Y":
+        raise ProgressStoreError("MD08_PROGRESS_APPROVAL_SCOPE_FIXED")
+    if data["fixed_approval_scope"] is not True:
+        raise ProgressStoreError("MD08_PROGRESS_APPROVAL_SCOPE_FIXED")
+    if data["allow_auto_depth_expansion"] is not False:
+        raise ProgressStoreError("MD08_PROGRESS_APPROVAL_SCOPE_FIXED")
+    if data["coverage_verified"] is not False or data["history_end_proven"] is not False:
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    policy = _require_exact_str(data["policy_version"])
+    if policy != STORE_POLICY_VERSION:
+        raise ProgressStoreError("MD08_PROGRESS_POLICY_MISMATCH")
+    planner_policy = _require_exact_str(data["planner_policy_version"])
+    if planner_policy != PLANNER_POLICY:
+        raise ProgressStoreError("MD08_PROGRESS_POLICY_MISMATCH")
+    processing_complete = _require_exact_bool(data["processing_complete"])
+    if processing_complete is not (state == "PROCESSING_COMPLETE"):
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    pause_reason = _require_reason(
+        data["pause_reason"],
+        allow_none=state not in ("PAUSED", "FAILED", "CANCELLED", "COVERAGE_UNVERIFIED_STOP"),
+    )
+    if state in ("PENDING", "RUNNING", "PROCESSING_COMPLETE") and pause_reason is not None:
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    return JobRecord(
+        job_id=_require_uuid(data["job_id"]),
+        approval_id=_require_exact_str(data["approval_id"]),
+        approval_scope="PILOT_1Y_005930_AAPL",
+        target_depth="1Y",
+        instrument_keys=keys,
+        state=state,  # type: ignore[arg-type]
+        created_at=_require_iso_dt(data["created_at"]),
+        updated_at=_require_iso_dt(data["updated_at"]),
+        pause_reason=pause_reason,
+        coverage_verified=False,
+        history_end_proven=False,
+        processing_complete=processing_complete,
+        policy_version=policy,
+        planner_policy_version=planner_policy,
+    )
+
+
+def _progress_from_mapping(data: Mapping[str, Any], *, job_id: str) -> ProgressRecord:
+    required = {
+        "job_id", "instrument_key", "market", "symbol", "target_start", "target_end",
+        "windows", "next_window_index", "windows_done", "state",
+        "same_window_resume_count", "current_attempt_id", "inserted_count",
+        "unchanged_count", "conflict_count", "unverified_coverage",
+        "last_pause_reason", "coverage_verified", "history_end_proven",
+        "processing_complete", "updated_at", "policy_version",
+    }
+    if set(data) != required:
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    if _require_uuid(data["job_id"]) != job_id:
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    market = _require_exact_str(data["market"])
+    symbol = _require_exact_str(data["symbol"])
+    key = instrument_key(market, symbol)
+    if _require_exact_str(data["instrument_key"]) != key:
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    target_start = _require_iso_date(data["target_start"])
+    target_end = _require_iso_date(data["target_end"])
+    windows = _validate_windows(data["windows"], target_start, target_end)
+    next_index = _require_exact_int(data["next_window_index"])
+    windows_done = _require_exact_int(data["windows_done"])
+    if next_index > len(windows) or windows_done > len(windows):
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    if windows_done != next_index:
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    state = data["state"]
+    if state not in _JOB_STATES:
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    resume_count = _require_exact_int(data["same_window_resume_count"])
+    if resume_count > MAX_SAME_WINDOW_RESUME:
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    inserted = _require_exact_int(data["inserted_count"])
+    unchanged = _require_exact_int(data["unchanged_count"])
+    conflict = _require_exact_int(data["conflict_count"])
+    unverified = _require_exact_bool(data["unverified_coverage"])
+    if data["coverage_verified"] is not False or data["history_end_proven"] is not False:
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    processing_complete = _require_exact_bool(data["processing_complete"])
+    if processing_complete is not (state == "PROCESSING_COMPLETE"):
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    if processing_complete and (
+        next_index != len(windows) or windows_done != len(windows) or conflict > 0
+    ):
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    if state == "COVERAGE_UNVERIFIED_STOP" and unverified is not True:
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    policy = _require_exact_str(data["policy_version"])
+    if policy != STORE_POLICY_VERSION:
+        raise ProgressStoreError("MD08_PROGRESS_POLICY_MISMATCH")
+    last_reason = _require_reason(
+        data["last_pause_reason"],
+        allow_none=state not in ("PAUSED", "FAILED", "CANCELLED", "COVERAGE_UNVERIFIED_STOP"),
+    )
+    return ProgressRecord(
+        job_id=job_id,
+        instrument_key=key,
+        market=market,
+        symbol=symbol,
+        target_start=target_start,
+        target_end=target_end,
+        windows=windows,
+        next_window_index=next_index,
+        windows_done=windows_done,
+        state=state,  # type: ignore[arg-type]
+        same_window_resume_count=resume_count,
+        current_attempt_id=_require_uuid(data["current_attempt_id"]),
+        inserted_count=inserted,
+        unchanged_count=unchanged,
+        conflict_count=conflict,
+        unverified_coverage=unverified,
+        last_pause_reason=last_reason,
+        coverage_verified=False,
+        history_end_proven=False,
+        processing_complete=processing_complete,
+        updated_at=_require_iso_dt(data["updated_at"]),
+        policy_version=policy,
+    )
+
+
+def _state_from_dict(data: Mapping[str, Any]) -> StoreState:
+    if set(data) != {"schema", "job", "instruments"}:
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    if data["schema"] != STORE_POLICY_VERSION:
+        raise ProgressStoreError("MD08_PROGRESS_POLICY_MISMATCH")
+    job_raw = data["job"]
+    instruments_raw = data["instruments"]
+    if type(job_raw) is not dict or type(instruments_raw) is not dict:
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    job = _job_from_mapping(job_raw)
+    if set(instruments_raw) != set(job.instrument_keys):
+        raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    instruments: dict[str, ProgressRecord] = {}
+    for key in job.instrument_keys:
+        item = instruments_raw[key]
+        if type(item) is not dict:
+            raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+        progress = _progress_from_mapping(item, job_id=job.job_id)
+        if progress.instrument_key != key:
+            raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+        instruments[key] = progress
+    _assert_cross_state_invariants(job, instruments)
+    return StoreState(job=job, instruments=instruments)
+
+
+def _assert_cross_state_invariants(
+    job: JobRecord, instruments: Mapping[str, ProgressRecord],
+) -> None:
+    if job.state == "PROCESSING_COMPLETE":
+        if not all(p.processing_complete for p in instruments.values()):
+            raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    if job.state == "FAILED":
+        if not any(p.state == "FAILED" for p in instruments.values()):
+            raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    if job.state == "CANCELLED":
+        if any(p.state not in _TERMINAL and p.state != "CANCELLED" for p in instruments.values()):
+            # Open instruments must also be cancelled.
+            if any(p.state not in _TERMINAL for p in instruments.values()):
+                raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    if job.state == "RUNNING":
+        if any(p.state == "PENDING" for p in instruments.values()):
+            raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+    if job.state == "PENDING":
+        if any(p.state != "PENDING" for p in instruments.values()):
+            raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
 
 
 def _job_to_dict(job: JobRecord) -> dict[str, Any]:
@@ -302,6 +557,7 @@ def _progress_to_dict(record: ProgressRecord) -> dict[str, Any]:
         "windows_done": record.windows_done,
         "state": record.state,
         "same_window_resume_count": record.same_window_resume_count,
+        "current_attempt_id": record.current_attempt_id,
         "inserted_count": record.inserted_count,
         "unchanged_count": record.unchanged_count,
         "conflict_count": record.conflict_count,
@@ -315,8 +571,123 @@ def _progress_to_dict(record: ProgressRecord) -> dict[str, Any]:
     }
 
 
+def _state_to_dict(state: StoreState) -> dict[str, Any]:
+    return {
+        "schema": STORE_POLICY_VERSION,
+        "job": _job_to_dict(state.job),
+        "instruments": {
+            key: _progress_to_dict(state.instruments[key])
+            for key in state.job.instrument_keys
+        },
+    }
+
+
+def _replace_job(job: JobRecord, **fields) -> JobRecord:
+    values = {
+        "job_id": job.job_id,
+        "approval_id": job.approval_id,
+        "approval_scope": job.approval_scope,
+        "target_depth": job.target_depth,
+        "instrument_keys": job.instrument_keys,
+        "state": job.state,
+        "created_at": job.created_at,
+        "updated_at": job.updated_at,
+        "pause_reason": job.pause_reason,
+        "coverage_verified": False,
+        "history_end_proven": False,
+        "processing_complete": job.processing_complete,
+        "policy_version": job.policy_version,
+        "planner_policy_version": job.planner_policy_version,
+    }
+    values.update(fields)
+    values["coverage_verified"] = False
+    values["history_end_proven"] = False
+    return JobRecord(**values)  # type: ignore[arg-type]
+
+
+def _replace_progress(progress: ProgressRecord, **fields) -> ProgressRecord:
+    values = {
+        "job_id": progress.job_id,
+        "instrument_key": progress.instrument_key,
+        "market": progress.market,
+        "symbol": progress.symbol,
+        "target_start": progress.target_start,
+        "target_end": progress.target_end,
+        "windows": progress.windows,
+        "next_window_index": progress.next_window_index,
+        "windows_done": progress.windows_done,
+        "state": progress.state,
+        "same_window_resume_count": progress.same_window_resume_count,
+        "current_attempt_id": progress.current_attempt_id,
+        "inserted_count": progress.inserted_count,
+        "unchanged_count": progress.unchanged_count,
+        "conflict_count": progress.conflict_count,
+        "unverified_coverage": progress.unverified_coverage,
+        "last_pause_reason": progress.last_pause_reason,
+        "coverage_verified": False,
+        "history_end_proven": False,
+        "processing_complete": progress.processing_complete,
+        "updated_at": progress.updated_at,
+        "policy_version": progress.policy_version,
+    }
+    values.update(fields)
+    values["coverage_verified"] = False
+    values["history_end_proven"] = False
+    return ProgressRecord(**values)  # type: ignore[arg-type]
+
+
+def _revalidate_plan_against_approval(
+    plan: InstrumentPlan, approval: PilotApproval,
+) -> None:
+    """Reject arbitrary plans that bypass the fixed 1Y pilot span/instruments."""
+    validate_pilot_approval(approval)
+    if not isinstance(plan, InstrumentPlan):
+        raise ProgressStoreError("MD08_PROGRESS_PLAN_INVALID")
+    if plan.coverage_verified is not False or plan.history_end_proven is not False:
+        raise ProgressStoreError("MD08_PROGRESS_PLAN_INVALID")
+    if plan.kr_calendar_days_are_not_trading_bar_counts is not True:
+        raise ProgressStoreError("MD08_PROGRESS_PLAN_INVALID")
+    expected = plan_instrument(
+        plan.market, plan.symbol,
+        target_end=plan.target_end, depth="1Y", approval=approval,
+    )
+    if (
+        plan.market != expected.market
+        or plan.symbol != expected.symbol
+        or plan.target_depth != "1Y"
+        or plan.target_start != expected.target_start
+        or plan.target_end != expected.target_end
+        or plan.windows != expected.windows
+        or plan.planning_window_estimate != expected.planning_window_estimate
+    ):
+        raise ProgressStoreError("MD08_PROGRESS_PLAN_APPROVAL_MISMATCH")
+    # Also reject span tampering via alternate constructors.
+    start, end = target_span_for_depth("1Y", plan.target_end)
+    if plan.target_start != start or plan.target_end != end:
+        raise ProgressStoreError("MD08_PROGRESS_PLAN_APPROVAL_MISMATCH")
+    if plan.windows != plan_contiguous_windows(start, end):
+        raise ProgressStoreError("MD08_PROGRESS_PLAN_APPROVAL_MISMATCH")
+
+
+def _require_nonterminal_job(job: JobRecord) -> None:
+    if job.state in _TERMINAL:
+        raise ProgressStoreError("MD08_PROGRESS_TERMINAL_MUTATION_BLOCKED")
+
+
+def _require_counts(*, inserted: int, unchanged: int, conflict: int) -> None:
+    for name, value in (
+        ("inserted", inserted), ("unchanged", unchanged), ("conflict", conflict),
+    ):
+        if type(value) is not int or isinstance(value, bool) or value < 0:
+            raise ProgressStoreError("MD08_PROGRESS_COUNT_INVALID")
+    if conflict > 0 and (inserted > 0 or unchanged > 0):
+        raise ProgressStoreError("MD08_PROGRESS_CONFLICT_COUNTS_INVALID")
+    if conflict > 1:
+        raise ProgressStoreError("MD08_PROGRESS_COUNT_INVALID")
+
+
 class Md08ProgressStore:
-    """Private per-directory job/progress files with exclusive flock guard."""
+    """Private directory with one atomic md08-state.json + exclusive flock."""
 
     def __init__(self, directory: Path, *, clock=None):
         self._dir = Path(directory)
@@ -326,7 +697,7 @@ class Md08ProgressStore:
         _private_dir(self._dir)
 
     def _lock_fd(self):
-        path = self._dir / JOB_LOCK_FILE
+        path = self._dir / STATE_LOCK_FILE
         fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
             _private_file(path)
@@ -349,12 +720,17 @@ class Md08ProgressStore:
             finally:
                 os.close(fd)
 
-    def _progress_name(self, key: str) -> str:
-        # Keep filename opaque-safe: market:symbol → market_symbol
-        safe = key.replace(":", "_")
-        if not safe.replace("_", "").isalnum():
-            raise ProgressStoreError("MD08_PROGRESS_INSTRUMENT_KEY_INVALID")
-        return f"{PROGRESS_PREFIX}{safe}.json"
+    def _load(self) -> StoreState:
+        path = self._dir / STATE_FILE
+        if not path.exists():
+            raise ProgressStoreError("MD08_PROGRESS_JOB_MISSING")
+        return _state_from_dict(_read_json(path))
+
+    def _save(self, state: StoreState) -> None:
+        _assert_cross_state_invariants(state.job, state.instruments)
+        # Round-trip validate before durable write (fail closed).
+        _state_from_dict(_state_to_dict(state))
+        _atomic_write(self._dir, STATE_FILE, _state_to_dict(state))
 
     def create_job(
         self,
@@ -364,48 +740,33 @@ class Md08ProgressStore:
         job_id: str | None = None,
     ) -> JobRecord:
         validate_pilot_approval(approval)
-        if len(plans) != 2:
+        if type(plans) not in (tuple, list) or len(plans) != 2:
             raise ProgressStoreError("MD08_PROGRESS_PILOT_REQUIRES_TWO_PLANS")
-        keys = []
         for plan in plans:
-            if not isinstance(plan, InstrumentPlan):
-                raise ProgressStoreError("MD08_PROGRESS_PLAN_INVALID")
-            if plan.target_depth != "1Y" or plan.coverage_verified is not False:
-                raise ProgressStoreError("MD08_PROGRESS_PLAN_INVALID")
-            keys.append(instrument_key(plan.market, plan.symbol))
-        if tuple(sorted(keys)) != tuple(sorted(
+            _revalidate_plan_against_approval(plan, approval)
+        keys = tuple(sorted(instrument_key(p.market, p.symbol) for p in plans))
+        expected = tuple(sorted(
             instrument_key(m, s) for m, s in approval.approved_instruments
-        )):
+        ))
+        if keys != expected:
             raise ProgressStoreError("MD08_PROGRESS_PLAN_APPROVAL_MISMATCH")
+        if job_id is not None:
+            job_id = _require_uuid(job_id)
 
         def body():
-            if (self._dir / JOB_FILE).exists():
+            if (self._dir / STATE_FILE).exists():
                 raise ProgressStoreError("MD08_PROGRESS_JOB_EXISTS")
             now = _utc_now_iso(self._clock)
-            jid = job_id or str(UUID(bytes=secrets.token_bytes(16)))
-            job = JobRecord(
-                job_id=jid,
-                approval_id=approval.approval_id,
-                approval_scope=approval.scope,
-                target_depth="1Y",
-                instrument_keys=tuple(keys),
-                state="PENDING",
-                created_at=now,
-                updated_at=now,
-                pause_reason=None,
-                coverage_verified=False,
-                history_end_proven=False,
-                processing_complete=False,
-                policy_version=STORE_POLICY_VERSION,
-                planner_policy_version=PLANNER_POLICY,
-            )
-            _atomic_write(self._dir, JOB_FILE, _job_to_dict(job))
+            jid = job_id or _new_attempt_id()
+            instruments: dict[str, ProgressRecord] = {}
+            ordered_keys: list[str] = []
             for plan in plans:
                 key = instrument_key(plan.market, plan.symbol)
+                ordered_keys.append(key)
                 windows = tuple(
                     (w.start.isoformat(), w.end.isoformat()) for w in plan.windows
                 )
-                progress = ProgressRecord(
+                instruments[key] = ProgressRecord(
                     job_id=jid,
                     instrument_key=key,
                     market=plan.market,
@@ -417,6 +778,7 @@ class Md08ProgressStore:
                     windows_done=0,
                     state="PENDING",
                     same_window_resume_count=0,
+                    current_attempt_id=_new_attempt_id(),
                     inserted_count=0,
                     unchanged_count=0,
                     conflict_count=0,
@@ -428,17 +790,40 @@ class Md08ProgressStore:
                     updated_at=now,
                     policy_version=STORE_POLICY_VERSION,
                 )
-                _atomic_write(self._dir, self._progress_name(key), _progress_to_dict(progress))
+            job = JobRecord(
+                job_id=jid,
+                approval_id=approval.approval_id,
+                approval_scope=approval.scope,
+                target_depth="1Y",
+                instrument_keys=tuple(ordered_keys),
+                state="PENDING",
+                created_at=now,
+                updated_at=now,
+                pause_reason=None,
+                coverage_verified=False,
+                history_end_proven=False,
+                processing_complete=False,
+                policy_version=STORE_POLICY_VERSION,
+                planner_policy_version=PLANNER_POLICY,
+            )
+            self._save(StoreState(job=job, instruments=instruments))
             return job
 
         return self._with_lock(body)
 
     def load_job(self) -> JobRecord:
-        return self._with_lock(lambda: _job_from_dict(_read_json(self._dir / JOB_FILE)))
+        return self._with_lock(lambda: self._load().job)
 
     def load_progress(self, key: str) -> ProgressRecord:
-        name = self._progress_name(key)
-        return self._with_lock(lambda: _progress_from_dict(_read_json(self._dir / name)))
+        def body():
+            state = self._load()
+            if key not in state.instruments:
+                raise ProgressStoreError("MD08_PROGRESS_INSTRUMENT_KEY_INVALID")
+            return state.instruments[key]
+        return self._with_lock(body)
+
+    def load_state(self) -> StoreState:
+        return self._with_lock(self._load)
 
     def current_window(self, key: str) -> CalendarWindow | None:
         progress = self.load_progress(key)
@@ -447,262 +832,237 @@ class Md08ProgressStore:
         start_s, end_s = progress.windows[progress.next_window_index]
         return CalendarWindow(_parse_date(start_s), _parse_date(end_s))
 
-    def _update_job(self, mutate) -> JobRecord:
-        job = _job_from_dict(_read_json(self._dir / JOB_FILE))
-        job = mutate(job)
-        _atomic_write(self._dir, JOB_FILE, _job_to_dict(job))
-        return job
+    def current_attempt_id(self, key: str) -> str:
+        return self.load_progress(key).current_attempt_id
 
-    def _update_progress(self, key: str, mutate) -> ProgressRecord:
-        name = self._progress_name(key)
-        progress = _progress_from_dict(_read_json(self._dir / name))
-        progress = mutate(progress)
-        _atomic_write(self._dir, name, _progress_to_dict(progress))
-        return progress
-
-    def _sync_open_instruments(self, job: JobRecord, instrument_state: InstrumentState,
-                               *, pause_reason: str | None = None) -> None:
-        now = _utc_now_iso(self._clock)
-        for key in job.instrument_keys:
-            prog = _progress_from_dict(_read_json(self._dir / self._progress_name(key)))
-            if prog.state in _TERMINAL or prog.processing_complete:
-                continue
-
-            def mutate(p: ProgressRecord, _state=instrument_state,
-                       _reason=pause_reason) -> ProgressRecord:
-                return ProgressRecord(
-                    job_id=p.job_id,
-                    instrument_key=p.instrument_key,
-                    market=p.market,
-                    symbol=p.symbol,
-                    target_start=p.target_start,
-                    target_end=p.target_end,
-                    windows=p.windows,
-                    next_window_index=p.next_window_index,
-                    windows_done=p.windows_done,
-                    state=_state,
-                    same_window_resume_count=p.same_window_resume_count,
-                    inserted_count=p.inserted_count,
-                    unchanged_count=p.unchanged_count,
-                    conflict_count=p.conflict_count,
-                    unverified_coverage=p.unverified_coverage,
-                    last_pause_reason=_reason if _state == "PAUSED" else p.last_pause_reason,
-                    coverage_verified=False,
-                    history_end_proven=False,
-                    processing_complete=False,
-                    updated_at=now,
-                    policy_version=p.policy_version,
+    def start(self) -> JobRecord:
+        """PENDING → RUNNING. First start only; does not increment resume count."""
+        def body():
+            state = self._load()
+            job = state.job
+            if job.state != "PENDING":
+                raise ProgressStoreError("MD08_PROGRESS_INVALID_TRANSITION")
+            now = _utc_now_iso(self._clock)
+            instruments = {
+                key: _replace_progress(
+                    progress, state="RUNNING", updated_at=now, last_pause_reason=None,
                 )
-
-            self._update_progress(key, mutate)
+                for key, progress in state.instruments.items()
+            }
+            new_job = _replace_job(
+                job, state="RUNNING", updated_at=now, pause_reason=None,
+                processing_complete=False,
+            )
+            self._save(StoreState(job=new_job, instruments=instruments))
+            return new_job
+        return self._with_lock(body)
 
     def transition_job(self, new_state: JobState, *, reason: str | None = None) -> JobRecord:
+        """Limited transitions. RUNNING may not be entered here (use start/resume/recover)."""
+        if new_state == "RUNNING":
+            raise ProgressStoreError("MD08_PROGRESS_RESUME_BYPASS_FORBIDDEN")
+        if new_state == "PAUSED":
+            return self.pause(reason=_require_reason(reason, allow_none=False) or "MD08_PAUSED")
+        if new_state == "CANCELLED":
+            return self.cancel(reason=_require_reason(reason, allow_none=False) or "MD08_CANCELLED_BY_OWNER")
+        if new_state == "FAILED":
+            raise ProgressStoreError("MD08_PROGRESS_USE_FAIL_INSTRUMENT")
+        if new_state == "COVERAGE_UNVERIFIED_STOP":
+            raise ProgressStoreError("MD08_PROGRESS_USE_COVERAGE_STOP")
+        if new_state == "PROCESSING_COMPLETE":
+            raise ProgressStoreError("MD08_PROGRESS_USE_COMMIT_ADVANCE")
+        raise ProgressStoreError("MD08_PROGRESS_INVALID_TRANSITION")
+
+    def pause(self, *, reason: str) -> JobRecord:
+        reason = _require_reason(reason, allow_none=False)  # type: ignore[assignment]
+
         def body():
-            job = _job_from_dict(_read_json(self._dir / JOB_FILE))
-            allowed = _allowed_job_transition(job.state, new_state)
-            if not allowed:
+            state = self._load()
+            job = state.job
+            _require_nonterminal_job(job)
+            if job.state not in ("PENDING", "RUNNING"):
                 raise ProgressStoreError("MD08_PROGRESS_INVALID_TRANSITION")
-            if new_state == "PROCESSING_COMPLETE":
-                for key in job.instrument_keys:
-                    prog = _progress_from_dict(
-                        _read_json(self._dir / self._progress_name(key))
-                    )
-                    if not prog.processing_complete:
-                        raise ProgressStoreError("MD08_PROGRESS_INSTRUMENTS_INCOMPLETE")
-            if new_state == "RUNNING" and job.state in ("PENDING", "PAUSED"):
-                self._sync_open_instruments(job, "RUNNING")
-            elif new_state == "PAUSED":
-                self._sync_open_instruments(job, "PAUSED", pause_reason=reason)
-            elif new_state == "CANCELLED":
-                self._sync_open_instruments(job, "CANCELLED", pause_reason=reason)
-
-            def mutate(current: JobRecord) -> JobRecord:
-                now = _utc_now_iso(self._clock)
-                return JobRecord(
-                    job_id=current.job_id,
-                    approval_id=current.approval_id,
-                    approval_scope=current.approval_scope,
-                    target_depth=current.target_depth,
-                    instrument_keys=current.instrument_keys,
-                    state=new_state,
-                    created_at=current.created_at,
-                    updated_at=now,
-                    pause_reason=reason if new_state in ("PAUSED", "CANCELLED", "FAILED") else None,
-                    coverage_verified=False,
-                    history_end_proven=False,
-                    processing_complete=(new_state == "PROCESSING_COMPLETE"),
-                    policy_version=current.policy_version,
-                    planner_policy_version=current.planner_policy_version,
+            now = _utc_now_iso(self._clock)
+            instruments = {}
+            for key, progress in state.instruments.items():
+                if progress.state in _TERMINAL or progress.processing_complete:
+                    instruments[key] = progress
+                    continue
+                instruments[key] = _replace_progress(
+                    progress, state="PAUSED", updated_at=now, last_pause_reason=reason,
                 )
+            new_job = _replace_job(
+                job, state="PAUSED", updated_at=now, pause_reason=reason,
+                processing_complete=False,
+            )
+            self._save(StoreState(job=new_job, instruments=instruments))
+            return new_job
+        return self._with_lock(body)
 
-            return self._update_job(mutate)
+    def resume(self) -> JobRecord:
+        """PAUSED → RUNNING only. Increments same-window resume count + new attempt id."""
+        def body():
+            state = self._load()
+            job = state.job
+            if job.state != "PAUSED":
+                raise ProgressStoreError("MD08_PROGRESS_INVALID_TRANSITION")
+            now = _utc_now_iso(self._clock)
+            instruments = {}
+            for key, progress in state.instruments.items():
+                if progress.state in _TERMINAL or progress.processing_complete:
+                    instruments[key] = progress
+                    continue
+                if progress.state != "PAUSED":
+                    raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+                if progress.same_window_resume_count >= MAX_SAME_WINDOW_RESUME:
+                    raise ProgressStoreError("MD08_PROGRESS_RESUME_LIMIT")
+                instruments[key] = _replace_progress(
+                    progress,
+                    state="RUNNING",
+                    same_window_resume_count=progress.same_window_resume_count + 1,
+                    current_attempt_id=_new_attempt_id(),
+                    last_pause_reason=None,
+                    updated_at=now,
+                )
+            new_job = _replace_job(
+                job, state="RUNNING", updated_at=now, pause_reason=None,
+                processing_complete=False,
+            )
+            self._save(StoreState(job=new_job, instruments=instruments))
+            return new_job
+        return self._with_lock(body)
+
+    def recover_interrupted_running(self, *, reason: str = "MD08_CRASH_RECOVERY") -> JobRecord:
+        """Explicit recovery when durable state is RUNNING after a crash.
+
+        Increments resume count / rotates attempt id. Not a silent transition_job bypass.
+        """
+        reason = _require_reason(reason, allow_none=False)  # type: ignore[assignment]
+
+        def body():
+            state = self._load()
+            job = state.job
+            if job.state != "RUNNING":
+                raise ProgressStoreError("MD08_PROGRESS_INVALID_TRANSITION")
+            now = _utc_now_iso(self._clock)
+            instruments = {}
+            for key, progress in state.instruments.items():
+                if progress.state in _TERMINAL or progress.processing_complete:
+                    instruments[key] = progress
+                    continue
+                if progress.state != "RUNNING":
+                    raise ProgressStoreError("MD08_PROGRESS_CORRUPT")
+                if progress.same_window_resume_count >= MAX_SAME_WINDOW_RESUME:
+                    raise ProgressStoreError("MD08_PROGRESS_RESUME_LIMIT")
+                instruments[key] = _replace_progress(
+                    progress,
+                    state="RUNNING",
+                    same_window_resume_count=progress.same_window_resume_count + 1,
+                    current_attempt_id=_new_attempt_id(),
+                    last_pause_reason=reason,
+                    updated_at=now,
+                )
+            new_job = _replace_job(
+                job, state="RUNNING", updated_at=now, pause_reason=None,
+                processing_complete=False,
+            )
+            self._save(StoreState(job=new_job, instruments=instruments))
+            return new_job
         return self._with_lock(body)
 
     def cancel(self, *, reason: str = "MD08_CANCELLED_BY_OWNER") -> JobRecord:
-        return self.transition_job("CANCELLED", reason=reason)
+        reason = _require_reason(reason, allow_none=False)  # type: ignore[assignment]
 
-    def pause(self, *, reason: str) -> JobRecord:
-        if not isinstance(reason, str) or not reason:
-            raise ProgressStoreError("MD08_PROGRESS_PAUSE_REASON_INVALID")
-        return self.transition_job("PAUSED", reason=reason)
-
-    def resume(self) -> JobRecord:
-        """Resume a paused/pending job. Same-window replay when progress not advanced."""
         def body():
-            job = _job_from_dict(_read_json(self._dir / JOB_FILE))
-            if job.state not in ("PENDING", "PAUSED"):
-                raise ProgressStoreError("MD08_PROGRESS_INVALID_TRANSITION")
-            # Same-window resume limits: every PAUSED→RUNNING replay of an
-            # unfinished window increments; first PENDING start does not.
-            for key in job.instrument_keys:
-                prog = _progress_from_dict(_read_json(self._dir / self._progress_name(key)))
-                if prog.state in _TERMINAL or prog.processing_complete:
+            state = self._load()
+            job = state.job
+            _require_nonterminal_job(job)
+            now = _utc_now_iso(self._clock)
+            instruments = {}
+            for key, progress in state.instruments.items():
+                if progress.state in _TERMINAL:
+                    instruments[key] = progress
                     continue
-                replay = prog.state == "PAUSED" or (
-                    prog.state == "RUNNING" and job.state == "PAUSED"
+                instruments[key] = _replace_progress(
+                    progress, state="CANCELLED", updated_at=now, last_pause_reason=reason,
+                    processing_complete=False,
                 )
-                if replay and prog.same_window_resume_count >= MAX_SAME_WINDOW_RESUME:
-                    raise ProgressStoreError("MD08_PROGRESS_RESUME_LIMIT")
-
-                def bump(p: ProgressRecord, _replay=replay) -> ProgressRecord:
-                    return ProgressRecord(
-                        job_id=p.job_id,
-                        instrument_key=p.instrument_key,
-                        market=p.market,
-                        symbol=p.symbol,
-                        target_start=p.target_start,
-                        target_end=p.target_end,
-                        windows=p.windows,
-                        next_window_index=p.next_window_index,
-                        windows_done=p.windows_done,
-                        state="RUNNING",
-                        same_window_resume_count=(
-                            p.same_window_resume_count + 1 if _replay else p.same_window_resume_count
-                        ),
-                        inserted_count=p.inserted_count,
-                        unchanged_count=p.unchanged_count,
-                        conflict_count=p.conflict_count,
-                        unverified_coverage=p.unverified_coverage,
-                        last_pause_reason=None,
-                        coverage_verified=False,
-                        history_end_proven=False,
-                        processing_complete=False,
-                        updated_at=_utc_now_iso(self._clock),
-                        policy_version=p.policy_version,
-                    )
-
-                self._update_progress(key, bump)
-            return self._update_job(lambda j: JobRecord(
-                job_id=j.job_id,
-                approval_id=j.approval_id,
-                approval_scope=j.approval_scope,
-                target_depth=j.target_depth,
-                instrument_keys=j.instrument_keys,
-                state="RUNNING",
-                created_at=j.created_at,
-                updated_at=_utc_now_iso(self._clock),
-                pause_reason=None,
-                coverage_verified=False,
-                history_end_proven=False,
+            new_job = _replace_job(
+                job, state="CANCELLED", updated_at=now, pause_reason=reason,
                 processing_complete=False,
-                policy_version=j.policy_version,
-                planner_policy_version=j.planner_policy_version,
-            ))
+            )
+            self._save(StoreState(job=new_job, instruments=instruments))
+            return new_job
         return self._with_lock(body)
 
     def mark_unverified_coverage_stop(self, key: str, *, reason: str) -> ProgressRecord:
+        reason = _require_reason(reason, allow_none=False)  # type: ignore[assignment]
+
         def body():
-            def mutate(p: ProgressRecord) -> ProgressRecord:
-                if p.state in _TERMINAL and p.state != "COVERAGE_UNVERIFIED_STOP":
-                    raise ProgressStoreError("MD08_PROGRESS_INVALID_TRANSITION")
-                return ProgressRecord(
-                    job_id=p.job_id,
-                    instrument_key=p.instrument_key,
-                    market=p.market,
-                    symbol=p.symbol,
-                    target_start=p.target_start,
-                    target_end=p.target_end,
-                    windows=p.windows,
-                    next_window_index=p.next_window_index,
-                    windows_done=p.windows_done,
-                    state="COVERAGE_UNVERIFIED_STOP",
-                    same_window_resume_count=p.same_window_resume_count,
-                    inserted_count=p.inserted_count,
-                    unchanged_count=p.unchanged_count,
-                    conflict_count=p.conflict_count,
-                    unverified_coverage=True,
-                    last_pause_reason=reason,
-                    coverage_verified=False,
-                    history_end_proven=False,
-                    processing_complete=False,
-                    updated_at=_utc_now_iso(self._clock),
-                    policy_version=p.policy_version,
-                )
-            progress = self._update_progress(key, mutate)
-            self._update_job(lambda j: JobRecord(
-                job_id=j.job_id,
-                approval_id=j.approval_id,
-                approval_scope=j.approval_scope,
-                target_depth=j.target_depth,
-                instrument_keys=j.instrument_keys,
+            state = self._load()
+            job = state.job
+            _require_nonterminal_job(job)
+            if job.state != "RUNNING":
+                raise ProgressStoreError("MD08_PROGRESS_INVALID_TRANSITION")
+            if key not in state.instruments:
+                raise ProgressStoreError("MD08_PROGRESS_INSTRUMENT_KEY_INVALID")
+            progress = state.instruments[key]
+            if progress.state in _TERMINAL:
+                raise ProgressStoreError("MD08_PROGRESS_TERMINAL_MUTATION_BLOCKED")
+            if progress.state != "RUNNING":
+                raise ProgressStoreError("MD08_PROGRESS_INVALID_TRANSITION")
+            now = _utc_now_iso(self._clock)
+            updated = _replace_progress(
+                progress,
                 state="COVERAGE_UNVERIFIED_STOP",
-                created_at=j.created_at,
-                updated_at=_utc_now_iso(self._clock),
-                pause_reason=reason,
-                coverage_verified=False,
-                history_end_proven=False,
+                unverified_coverage=True,
+                last_pause_reason=reason,
                 processing_complete=False,
-                policy_version=j.policy_version,
-                planner_policy_version=j.planner_policy_version,
-            ))
-            return progress
+                updated_at=now,
+            )
+            instruments = dict(state.instruments)
+            instruments[key] = updated
+            new_job = _replace_job(
+                job, state="COVERAGE_UNVERIFIED_STOP", updated_at=now, pause_reason=reason,
+                processing_complete=False,
+            )
+            self._save(StoreState(job=new_job, instruments=instruments))
+            return updated
         return self._with_lock(body)
 
     def fail_instrument(self, key: str, *, reason: str) -> ProgressRecord:
+        reason = _require_reason(reason, allow_none=False)  # type: ignore[assignment]
+
         def body():
-            def mutate(p: ProgressRecord) -> ProgressRecord:
-                return ProgressRecord(
-                    job_id=p.job_id,
-                    instrument_key=p.instrument_key,
-                    market=p.market,
-                    symbol=p.symbol,
-                    target_start=p.target_start,
-                    target_end=p.target_end,
-                    windows=p.windows,
-                    next_window_index=p.next_window_index,
-                    windows_done=p.windows_done,
-                    state="FAILED",
-                    same_window_resume_count=p.same_window_resume_count,
-                    inserted_count=p.inserted_count,
-                    unchanged_count=p.unchanged_count,
-                    conflict_count=p.conflict_count,
-                    unverified_coverage=p.unverified_coverage,
-                    last_pause_reason=reason,
-                    coverage_verified=False,
-                    history_end_proven=False,
-                    processing_complete=False,
-                    updated_at=_utc_now_iso(self._clock),
-                    policy_version=p.policy_version,
-                )
-            progress = self._update_progress(key, mutate)
-            self._update_job(lambda j: JobRecord(
-                job_id=j.job_id,
-                approval_id=j.approval_id,
-                approval_scope=j.approval_scope,
-                target_depth=j.target_depth,
-                instrument_keys=j.instrument_keys,
+            state = self._load()
+            job = state.job
+            _require_nonterminal_job(job)
+            if key not in state.instruments:
+                raise ProgressStoreError("MD08_PROGRESS_INSTRUMENT_KEY_INVALID")
+            progress = state.instruments[key]
+            if progress.state in _TERMINAL:
+                raise ProgressStoreError("MD08_PROGRESS_TERMINAL_MUTATION_BLOCKED")
+            now = _utc_now_iso(self._clock)
+            updated = _replace_progress(
+                progress,
                 state="FAILED",
-                created_at=j.created_at,
-                updated_at=_utc_now_iso(self._clock),
-                pause_reason=reason,
-                coverage_verified=False,
-                history_end_proven=False,
+                last_pause_reason=reason,
                 processing_complete=False,
-                policy_version=j.policy_version,
-                planner_policy_version=j.planner_policy_version,
-            ))
-            return progress
+                updated_at=now,
+            )
+            instruments = dict(state.instruments)
+            instruments[key] = updated
+            new_job = _replace_job(
+                job, state="FAILED", updated_at=now, pause_reason=reason,
+                processing_complete=False,
+            )
+            self._save(StoreState(job=new_job, instruments=instruments))
+            return updated
         return self._with_lock(body)
+
+    def mark_conflict_failure(self, key: str, proof: DbCommitProof) -> ProgressRecord:
+        """Separate conflict failure path; does not advance the window cursor."""
+        return self.advance_after_db_commit(key, proof, conflict=1)
 
     def advance_after_db_commit(
         self,
@@ -714,149 +1074,104 @@ class Md08ProgressStore:
         conflict: int = 0,
         unverified_coverage: bool = False,
     ) -> ProgressRecord:
-        """Advance next window ONLY after caller asserts DB commit for current window."""
-        if not isinstance(proof, DbCommitProof) or proof.committed is not True:
+        """Advance only while job+instrument are RUNNING, after caller commit assertion."""
+        if not isinstance(proof, DbCommitProof):
             raise ProgressStoreError("MD08_PROGRESS_COMMIT_PROOF_REQUIRED")
-        if proof.instrument_key != key:
-            raise ProgressStoreError("MD08_PROGRESS_COMMIT_PROOF_MISMATCH")
-        if conflict and (inserted or unchanged):
-            raise ProgressStoreError("MD08_PROGRESS_CONFLICT_COUNTS_INVALID")
+        if proof.committed is not True or proof.is_verified_database_commit is not False:
+            raise ProgressStoreError("MD08_PROGRESS_COMMIT_PROOF_REQUIRED")
+        if type(unverified_coverage) is not bool:
+            raise ProgressStoreError("MD08_PROGRESS_COUNT_INVALID")
+        _require_counts(inserted=inserted, unchanged=unchanged, conflict=conflict)
 
         def body():
-            def mutate(p: ProgressRecord) -> ProgressRecord:
-                if p.state in ("CANCELLED", "FAILED", "COVERAGE_UNVERIFIED_STOP"):
-                    raise ProgressStoreError("MD08_PROGRESS_INVALID_TRANSITION")
-                if p.next_window_index >= len(p.windows):
-                    raise ProgressStoreError("MD08_PROGRESS_NO_CURRENT_WINDOW")
-                start_s, end_s = p.windows[p.next_window_index]
-                if proof.window_start != _parse_date(start_s) \
-                        or proof.window_end != _parse_date(end_s):
-                    raise ProgressStoreError("MD08_PROGRESS_COMMIT_PROOF_MISMATCH")
-                if conflict:
-                    # Conflict stops the instrument; do not advance the cursor.
-                    return ProgressRecord(
-                        job_id=p.job_id,
-                        instrument_key=p.instrument_key,
-                        market=p.market,
-                        symbol=p.symbol,
-                        target_start=p.target_start,
-                        target_end=p.target_end,
-                        windows=p.windows,
-                        next_window_index=p.next_window_index,
-                        windows_done=p.windows_done,
-                        state="FAILED",
-                        same_window_resume_count=p.same_window_resume_count,
-                        inserted_count=p.inserted_count,
-                        unchanged_count=p.unchanged_count,
-                        conflict_count=p.conflict_count + conflict,
-                        unverified_coverage=p.unverified_coverage or unverified_coverage,
-                        last_pause_reason="MD08_PRICE_BAR_CONFLICT_NEEDS_REVIEW",
-                        coverage_verified=False,
-                        history_end_proven=False,
-                        processing_complete=False,
-                        updated_at=_utc_now_iso(self._clock),
-                        policy_version=p.policy_version,
-                    )
-                next_index = p.next_window_index + 1
-                done = p.windows_done + 1
-                complete = next_index >= len(p.windows)
-                return ProgressRecord(
-                    job_id=p.job_id,
-                    instrument_key=p.instrument_key,
-                    market=p.market,
-                    symbol=p.symbol,
-                    target_start=p.target_start,
-                    target_end=p.target_end,
-                    windows=p.windows,
-                    next_window_index=next_index,
-                    windows_done=done,
-                    state="PROCESSING_COMPLETE" if complete else "RUNNING",
-                    same_window_resume_count=0,
-                    inserted_count=p.inserted_count + inserted,
-                    unchanged_count=p.unchanged_count + unchanged,
-                    conflict_count=p.conflict_count,
-                    unverified_coverage=p.unverified_coverage or unverified_coverage,
-                    last_pause_reason=None,
-                    coverage_verified=False,
-                    history_end_proven=False,
-                    processing_complete=complete,
-                    updated_at=_utc_now_iso(self._clock),
-                    policy_version=p.policy_version,
-                )
-            progress = self._update_progress(key, mutate)
-            if progress.state == "FAILED":
-                self._update_job(lambda j: JobRecord(
-                    job_id=j.job_id,
-                    approval_id=j.approval_id,
-                    approval_scope=j.approval_scope,
-                    target_depth=j.target_depth,
-                    instrument_keys=j.instrument_keys,
+            state = self._load()
+            job = state.job
+            _require_nonterminal_job(job)
+            if job.state != "RUNNING":
+                raise ProgressStoreError("MD08_PROGRESS_COMMIT_REQUIRES_RUNNING")
+            if key not in state.instruments:
+                raise ProgressStoreError("MD08_PROGRESS_INSTRUMENT_KEY_INVALID")
+            progress = state.instruments[key]
+            if progress.state in _TERMINAL:
+                raise ProgressStoreError("MD08_PROGRESS_TERMINAL_MUTATION_BLOCKED")
+            if progress.state != "RUNNING":
+                raise ProgressStoreError("MD08_PROGRESS_COMMIT_REQUIRES_RUNNING")
+            if proof.job_id != job.job_id or proof.instrument_key != key:
+                raise ProgressStoreError("MD08_PROGRESS_COMMIT_PROOF_MISMATCH")
+            if proof.attempt_id != progress.current_attempt_id:
+                raise ProgressStoreError("MD08_PROGRESS_COMMIT_PROOF_MISMATCH")
+            if progress.next_window_index >= len(progress.windows):
+                raise ProgressStoreError("MD08_PROGRESS_NO_CURRENT_WINDOW")
+            start_s, end_s = progress.windows[progress.next_window_index]
+            if proof.window_start != _parse_date(start_s) \
+                    or proof.window_end != _parse_date(end_s):
+                raise ProgressStoreError("MD08_PROGRESS_COMMIT_PROOF_MISMATCH")
+
+            now = _utc_now_iso(self._clock)
+            instruments = dict(state.instruments)
+            if conflict:
+                updated = _replace_progress(
+                    progress,
                     state="FAILED",
-                    created_at=j.created_at,
-                    updated_at=_utc_now_iso(self._clock),
-                    pause_reason="MD08_PRICE_BAR_CONFLICT_NEEDS_REVIEW",
-                    coverage_verified=False,
-                    history_end_proven=False,
+                    conflict_count=progress.conflict_count + conflict,
+                    unverified_coverage=progress.unverified_coverage or unverified_coverage,
+                    last_pause_reason="MD08_PRICE_BAR_CONFLICT_NEEDS_REVIEW",
                     processing_complete=False,
-                    policy_version=j.policy_version,
-                    planner_policy_version=j.planner_policy_version,
-                ))
-            elif progress.processing_complete:
-                # Promote job only when all instruments finished processing.
-                all_done = True
-                for other in _job_from_dict(_read_json(self._dir / JOB_FILE)).instrument_keys:
-                    prog = _progress_from_dict(
-                        _read_json(self._dir / self._progress_name(other))
-                    )
-                    if not prog.processing_complete:
-                        all_done = False
-                        break
-                if all_done:
-                    self._update_job(lambda j: JobRecord(
-                        job_id=j.job_id,
-                        approval_id=j.approval_id,
-                        approval_scope=j.approval_scope,
-                        target_depth=j.target_depth,
-                        instrument_keys=j.instrument_keys,
-                        state="PROCESSING_COMPLETE",
-                        created_at=j.created_at,
-                        updated_at=_utc_now_iso(self._clock),
-                        pause_reason=None,
-                        coverage_verified=False,
-                        history_end_proven=False,
-                        processing_complete=True,
-                        policy_version=j.policy_version,
-                        planner_policy_version=j.planner_policy_version,
-                    ))
-            return progress
+                    updated_at=now,
+                )
+                instruments[key] = updated
+                new_job = _replace_job(
+                    job, state="FAILED", updated_at=now,
+                    pause_reason="MD08_PRICE_BAR_CONFLICT_NEEDS_REVIEW",
+                    processing_complete=False,
+                )
+                self._save(StoreState(job=new_job, instruments=instruments))
+                return updated
+
+            next_index = progress.next_window_index + 1
+            done = progress.windows_done + 1
+            complete = next_index >= len(progress.windows)
+            updated = _replace_progress(
+                progress,
+                next_window_index=next_index,
+                windows_done=done,
+                state="PROCESSING_COMPLETE" if complete else "RUNNING",
+                same_window_resume_count=0,
+                current_attempt_id=_new_attempt_id() if not complete else progress.current_attempt_id,
+                inserted_count=progress.inserted_count + inserted,
+                unchanged_count=progress.unchanged_count + unchanged,
+                unverified_coverage=progress.unverified_coverage or unverified_coverage,
+                last_pause_reason=None,
+                processing_complete=complete,
+                updated_at=now,
+            )
+            instruments[key] = updated
+            all_done = all(p.processing_complete for p in instruments.values())
+            if all_done:
+                new_job = _replace_job(
+                    job, state="PROCESSING_COMPLETE", updated_at=now, pause_reason=None,
+                    processing_complete=True,
+                )
+            else:
+                new_job = _replace_job(job, updated_at=now)
+            self._save(StoreState(job=new_job, instruments=instruments))
+            return updated
         return self._with_lock(body)
 
 
-def _allowed_job_transition(current: JobState, new: JobState) -> bool:
-    if current == new:
-        return True
-    graph = {
-        "PENDING": {"RUNNING", "PAUSED", "CANCELLED", "FAILED"},
-        "RUNNING": {"PAUSED", "FAILED", "CANCELLED", "PROCESSING_COMPLETE",
-                    "COVERAGE_UNVERIFIED_STOP"},
-        "PAUSED": {"RUNNING", "CANCELLED", "FAILED", "COVERAGE_UNVERIFIED_STOP"},
-        "FAILED": set(),
-        "CANCELLED": set(),
-        "PROCESSING_COMPLETE": set(),
-        "COVERAGE_UNVERIFIED_STOP": set(),
-    }
-    return new in graph.get(current, set())
-
-
-# Re-export planner validation error for callers that only import the store.
 __all__ = (
     "DbCommitProof",
+    "JOB_FILE",
+    "JOB_LOCK_FILE",
     "JobRecord",
     "MAX_SAME_WINDOW_RESUME",
     "Md08ProgressStore",
     "PROGRESS_PREFIX",
     "ProgressRecord",
     "ProgressStoreError",
+    "STATE_FILE",
+    "STATE_LOCK_FILE",
     "STORE_POLICY_VERSION",
+    "StoreState",
     "instrument_key",
 )

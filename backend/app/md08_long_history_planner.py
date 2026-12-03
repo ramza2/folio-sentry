@@ -19,6 +19,9 @@ MAX_SPAN_DELTA_DAYS = MAX_INCLUSIVE_CALENDAR_DAYS - 1  # 99
 
 AUTO_REQUEST_CAP = 40
 MANUAL_REQUEST_CAP = 60
+# MD08 itself never spends above the auto cap, even when the shared ledger
+# is observed under the manual 60 ceiling.
+MD08_SPEND_CAP = AUTO_REQUEST_CAP
 MD06_MAX_TARGETS = 15
 MIN_TOKEN_ISSUE_GAP_SECONDS = 24 * 3600
 
@@ -90,15 +93,24 @@ class PilotApproval:
     allow_additional_instruments: Literal[False] = False
 
 
+ScheduleClarity = Literal["KNOWN", "UNCLEAR"]
+
+
 @dataclass(frozen=True, slots=True)
 class Md06ScheduleInput:
-    """Caller-supplied schedule facts. Planner never reads systemd itself."""
+    """Caller-supplied schedule facts. Planner never reads systemd itself.
+
+    Both markets must be KNOWN before MD08 may reserve/spend. Active
+    collection window, collector lock, or collect service/timer always beat
+    MD08. Planner allow-to-run is not execution approval for MD08C.
+    """
 
     market: Market
     in_collection_window: bool
     timer_active: bool
     collector_lock_held: bool
     active_target_count: int
+    schedule_clarity: ScheduleClarity = "KNOWN"
     next_timer_fire_at: datetime | None = None
 
 
@@ -107,11 +119,12 @@ class BudgetLedgerInput:
     """Rolling 24h ledger + dynamic MD06/token reservation inputs."""
 
     used_requests_24h: int
-    request_cap: int  # AUTO 40 or MANUAL 60
+    request_cap: int  # AUTO 40 or MANUAL 60 (shared ledger)
     md06_kr: Md06ScheduleInput
     md06_us: Md06ScheduleInput
     token_may_need_new_issue: bool
     token_usable_cached: bool
+    token_new_issue_approved: bool = False  # default deny for MD08
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,18 +140,24 @@ class BudgetReservation:
     pause_reason: str | None
     auto_cap: Literal[40] = AUTO_REQUEST_CAP
     manual_cap: Literal[60] = MANUAL_REQUEST_CAP
+    md08_spend_cap: Literal[40] = MD08_SPEND_CAP
     min_token_issue_gap_seconds: Literal[86400] = MIN_TOKEN_ISSUE_GAP_SECONDS
 
 
 @dataclass(frozen=True, slots=True)
 class AllowToRunDecision:
-    """Whether MD08 may start/continue for one market right now."""
+    """Whether MD08 may *plan* to start/continue for one market right now.
+
+    allowed=True is planner gating only — not MD08C execution approval.
+    """
 
     market: Market
     allowed: bool
     reason_code: str | None
     md06_priority: Literal[True] = True
     both_markets_md06_reserved_first: Literal[True] = True
+    planner_allow_is_not_execution_approval: Literal[True] = True
+    bounded_slice_required: Literal[True] = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,13 +165,16 @@ class Md08cCollectorContract:
     """Explicit contracts MD08C must satisfy. Lock-check alone ≠ safety."""
 
     real_md06_mutual_exclusion_required: Literal[True] = True
+    both_markets_md06_active_window_lock_service_priority: Literal[True] = True
     bounded_slice_required: Literal[True] = True
     pre_http_revalidation_required: Literal[True] = True
     lock_check_alone_insufficient: Literal[True] = True
     planner_output_is_not_live_safety_proof: Literal[True] = True
+    planner_allow_is_not_execution_approval: Literal[True] = True
     progress_advance_only_after_db_commit: Literal[True] = True
     empty_short_never_proves_coverage_or_history_end: Literal[True] = True
     keep_auto_cap_40_manual_cap_60: Literal[True] = True
+    md08_spend_cap_le_40: Literal[True] = True
     keep_24h_token_issue_gap: Literal[True] = True
     default_deny_new_token_for_md08: Literal[True] = True
     no_trade_signals_or_alerts: Literal[True] = True
@@ -325,7 +347,16 @@ def md06_timer_fire_at(market: str, local_day: date) -> datetime:
 def _validate_schedule(item: Md06ScheduleInput, expected: Market) -> None:
     if not isinstance(item, Md06ScheduleInput) or item.market != expected:
         raise PlannerError("MD08_SCHEDULE_INPUT_INVALID")
-    if type(item.active_target_count) is not int or item.active_target_count < 0:
+    if item.schedule_clarity not in ("KNOWN", "UNCLEAR"):
+        raise PlannerError("MD08_SCHEDULE_INPUT_INVALID")
+    if item.schedule_clarity == "UNCLEAR":
+        raise PlannerError("MD08_MD06_SCHEDULE_UNCLEAR")
+    if type(item.in_collection_window) is not bool \
+            or type(item.timer_active) is not bool \
+            or type(item.collector_lock_held) is not bool:
+        raise PlannerError("MD08_SCHEDULE_INPUT_INVALID")
+    if type(item.active_target_count) is not int or isinstance(item.active_target_count, bool) \
+            or item.active_target_count < 0:
         raise PlannerError("MD08_MD06_TARGET_COUNT_INVALID")
     if item.active_target_count > MD06_MAX_TARGETS:
         raise PlannerError("MD08_MD06_TARGET_COUNT_EXCEEDS_MAX")
@@ -334,15 +365,24 @@ def _validate_schedule(item: Md06ScheduleInput, expected: Market) -> None:
 
 
 def reserve_md08_budget(ledger: BudgetLedgerInput) -> BudgetReservation:
-    """Dynamic reservation: ledger + both markets' MD06 + token headroom."""
+    """Dynamic reservation: ledger + both markets' MD06 + token headroom.
+
+    MD08 spendable is capped at MD08_SPEND_CAP (40) even when request_cap is
+    the manual shared ledger ceiling of 60.
+    """
     if not isinstance(ledger, BudgetLedgerInput):
         raise PlannerError("MD08_BUDGET_INPUT_INVALID")
     if ledger.request_cap not in (AUTO_REQUEST_CAP, MANUAL_REQUEST_CAP):
         raise PlannerError("MD08_REQUEST_CAP_INVALID")
-    if type(ledger.used_requests_24h) is not int or ledger.used_requests_24h < 0:
+    if type(ledger.used_requests_24h) is not int or isinstance(ledger.used_requests_24h, bool) \
+            or ledger.used_requests_24h < 0:
         raise PlannerError("MD08_LEDGER_USED_INVALID")
     if ledger.used_requests_24h > ledger.request_cap:
         raise PlannerError("MD08_LEDGER_USED_EXCEEDS_CAP")
+    if type(ledger.token_may_need_new_issue) is not bool \
+            or type(ledger.token_usable_cached) is not bool \
+            or type(ledger.token_new_issue_approved) is not bool:
+        raise PlannerError("MD08_BUDGET_INPUT_INVALID")
     _validate_schedule(ledger.md06_kr, "KR")
     _validate_schedule(ledger.md06_us, "US")
 
@@ -351,24 +391,33 @@ def reserve_md08_budget(ledger: BudgetLedgerInput) -> BudgetReservation:
         if sched.in_collection_window or sched.timer_active or sched.collector_lock_held:
             reserved_md06 += sched.active_target_count
         elif sched.next_timer_fire_at is not None and sched.active_target_count > 0:
-            # Upcoming scheduled job in the rolling concern horizon: reserve targets.
             reserved_md06 += sched.active_target_count
 
-    if ledger.token_may_need_new_issue:
+    pause = None
+    if not ledger.token_usable_cached and not ledger.token_new_issue_approved:
+        # Unusable token + unapproved new issue → pause before spending.
         reserved_token = 2
+        pause = "MD08_TOKEN_UNUSABLE_NEW_ISSUE_UNAPPROVED"
+    elif ledger.token_may_need_new_issue or not ledger.token_usable_cached:
+        if not ledger.token_new_issue_approved:
+            reserved_token = 2
+            pause = "MD08_TOKEN_UNUSABLE_NEW_ISSUE_UNAPPROVED"
+        else:
+            reserved_token = 2
     elif ledger.token_usable_cached and reserved_md06 > 0:
-        reserved_token = 0  # quote slots already in MD06 target reservation
-    elif ledger.token_usable_cached:
-        reserved_token = 1  # MD08 itself needs ≥1 quote slot with usable token
+        reserved_token = 0
     else:
-        reserved_token = 2  # cannot assume usable token without issue path
+        reserved_token = 1
 
     reserved_total = reserved_md06 + reserved_token
-    spendable = ledger.request_cap - ledger.used_requests_24h - reserved_total
-    pause = None
-    if spendable <= 0:
+    remaining = ledger.request_cap - ledger.used_requests_24h - reserved_total
+    # Hard MD08 ceiling ≤40 regardless of manual ledger cap 60.
+    spendable = min(max(remaining, 0), MD08_SPEND_CAP)
+    if pause is None and (remaining <= 0 or spendable <= 0):
         spendable = 0
         pause = "MD08_BUDGET_RESERVATION_SHORTFALL"
+    elif pause is not None:
+        spendable = 0
     return BudgetReservation(
         request_cap=ledger.request_cap,
         used_requests_24h=ledger.used_requests_24h,
@@ -387,7 +436,10 @@ def allow_md08_for_market(
     schedule: Md06ScheduleInput,
     budget: BudgetReservation,
 ) -> AllowToRunDecision:
-    """MD06 always wins for that market; both markets already reserved in budget."""
+    """MD06 always wins for that market; both markets already reserved in budget.
+
+    Planner allowed=True is not MD08C execution approval.
+    """
     mkt = _require_market(market)
     _require_aware(now)
     _validate_schedule(schedule, mkt)
@@ -399,7 +451,8 @@ def allow_md08_for_market(
         return AllowToRunDecision(market=mkt, allowed=False, reason_code="MD08_MD06_WINDOW_OPEN")
     if budget.pause_reason is not None or budget.spendable_for_md08 <= 0:
         return AllowToRunDecision(
-            market=mkt, allowed=False, reason_code="MD08_BUDGET_RESERVATION_SHORTFALL",
+            market=mkt, allowed=False,
+            reason_code=budget.pause_reason or "MD08_BUDGET_RESERVATION_SHORTFALL",
         )
     return AllowToRunDecision(market=mkt, allowed=True, reason_code=None)
 
