@@ -73,7 +73,7 @@ Related: `docs/MD08A_LONG_HISTORY_ACQUISITION.md`,
 
 | Gate | Owner | Status in C1 |
 |------|-------|--------------|
-| Finite **in-flight** transport timeout + cancel/worker termination | MD08C2 adapter | **Implemented in MD08C2** (synthetic + local mock HTTP; see `docs/MD08C2_COLLECTOR_PERSISTENCE.md`) |
+| Finite **in-flight** overall-deadline timeout + cancel + wait-until-worker-exit (never return while alive; C3 process isolation for stuck workers) | MD08C2 adapter | **Implemented in MD08C2** (synthetic + local mock HTTP; see `docs/MD08C2_COLLECTOR_PERSISTENCE.md`) |
 | Process **hard timeout** around collector invocation | MD08C3 CLI/systemd | **Required, not implemented** |
 | Live `KisHttpsTransport` / MiniPC enablement | C3 + ops approval | **Blocked in C2** until C3 |
 | C1 `_TimeoutTransport` pre-call deadline check | C1 | Synthetic only; **not** mid-request enforcement |
