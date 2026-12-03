@@ -41,10 +41,17 @@ assert FORWARD_HORIZONS == (1, 5, 10, 20)
 # Caution threshold only — never a significance or validation gate.
 MIN_SAMPLE_THRESHOLD = 20
 
+# Inherited SIG03B markers that contradict a completed SIG03C OK result.
+COMPLETED_CONTRADICTIONS = frozenset({
+    "FORWARD_RETURNS_NOT_COMPUTED",
+    "FORWARD_RETURNS_DEFERRED_TO_SIG03C",
+})
+
 BiasStatus = Literal["UPWARD_BIAS", "DOWNWARD_BIAS", "MIXED"]
 StatsGroup = Literal["UPWARD_BIAS", "DOWNWARD_BIAS", "MIXED", "ALL_SCORED"]
 OutcomeDirection = Literal["UP", "DOWN", "FLAT"]
 BacktestStatus = Literal["REFERENCE_BACKTEST_STATS_OK", "INVALID_SERIES"]
+SampleStatus = Literal["NO_SAMPLES", "LOW_SAMPLE", "THRESHOLD_MET"]
 
 QUALITY_BLOCKERS = (
     "REFERENCE_ONLY",
@@ -112,6 +119,8 @@ class BiasHorizonStats:
     flat_count: int
     # UP/DOWN only; flat in denominator; MIXED / ALL_SCORED / zero → null.
     directional_hit_rate: Decimal | None
+    # Explicit status; ``low_sample`` remains True iff status == LOW_SAMPLE.
+    sample_status: SampleStatus
     low_sample: bool
     trading_day_completeness_verified: Literal[False] = False
 
@@ -150,6 +159,14 @@ def _unique(codes: Sequence[str]) -> tuple[str, ...]:
         if code not in ordered:
             ordered.append(code)
     return tuple(ordered)
+
+
+def _sample_status(sample_count: int) -> SampleStatus:
+    if sample_count <= 0:
+        return "NO_SAMPLES"
+    if sample_count < MIN_SAMPLE_THRESHOLD:
+        return "LOW_SAMPLE"
+    return "THRESHOLD_MET"
 
 
 def _median(values: Sequence[Decimal]) -> Decimal | None:
@@ -237,6 +254,7 @@ def _aggregate_group(
             # Flat is not a hit but stays in the directional denominator.
             hit_rate = +Decimal(hits) / Decimal(sample_count)
 
+    status = _sample_status(sample_count)
     return BiasHorizonStats(
         group=group,
         horizon=horizon,
@@ -248,7 +266,8 @@ def _aggregate_group(
         down_count=down,
         flat_count=flat,
         directional_hit_rate=hit_rate,
-        low_sample=0 < sample_count < MIN_SAMPLE_THRESHOLD,
+        sample_status=status,
+        low_sample=(status == "LOW_SAMPLE"),
     )
 
 
@@ -347,6 +366,44 @@ def _chronological_series_from_replay_points(
     return series
 
 
+def _strip_completed_contradictions(
+    codes: Sequence[str],
+) -> tuple[str, ...]:
+    return tuple(code for code in codes if code not in COMPLETED_CONTRADICTIONS)
+
+
+def _contract_findings(
+    *,
+    input_count: int,
+    scored_count: int,
+    stats: Sequence[BiasHorizonStats],
+    base: Sequence[str],
+) -> tuple[str, ...]:
+    findings = list(base)
+    for code in (
+        "RAW_CLOSE_CHANGE_RESEARCH_ONLY",
+        "TRADING_DAY_COMPLETENESS_UNVERIFIED",
+        "OVERLAPPING_SAMPLES_NON_INDEPENDENT",
+        "NO_FILLS_PNL_OR_STRATEGY_RETURN",
+        "NO_DIVIDENDS_FEES_SLIPPAGE",
+        "STATISTICAL_SIGNIFICANCE_NOT_CLAIMED",
+        "STRATEGY_VALIDATION_SUCCESS_NOT_CLAIMED",
+        "FORWARD_OUTCOMES_SEPARATED_FROM_EVALUATION",
+    ):
+        if code not in findings:
+            findings.append(code)
+    if input_count == 0 and "EMPTY_INPUT" not in findings:
+        findings.append("EMPTY_INPUT")
+    if scored_count == 0 and "NO_SCORED_CUTOFFS" not in findings:
+        findings.append("NO_SCORED_CUTOFFS")
+    if any(s.incomplete_count > 0 for s in stats):
+        if "INCOMPLETE_FORWARD_SAMPLES_PRESENT" not in findings:
+            findings.append("INCOMPLETE_FORWARD_SAMPLES_PRESENT")
+    if any(s.low_sample for s in stats) and "LOW_SAMPLE" not in findings:
+        findings.append("LOW_SAMPLE")
+    return tuple(findings)
+
+
 def compute_reference_backtest_stats(
     bars: Sequence[UnverifiedPriceBar],
     *,
@@ -383,30 +440,24 @@ def compute_reference_backtest_stats(
         # the same guard already fired above; otherwise re-raise.
         raise BacktestStatsError(str(exc)) from exc
 
-    findings = list(replay.findings)
-    for code in (
-        "RAW_CLOSE_CHANGE_RESEARCH_ONLY",
-        "TRADING_DAY_COMPLETENESS_UNVERIFIED",
-        "OVERLAPPING_SAMPLES_NON_INDEPENDENT",
-        "NO_FILLS_PNL_OR_STRATEGY_RETURN",
-        "NO_DIVIDENDS_FEES_SLIPPAGE",
-        "STATISTICAL_SIGNIFICANCE_NOT_CLAIMED",
-        "STRATEGY_VALIDATION_SUCCESS_NOT_CLAIMED",
-        "FORWARD_OUTCOMES_SEPARATED_FROM_EVALUATION",
-    ):
-        if code not in findings:
-            findings.append(code)
-
     blockers = _unique(tuple(QUALITY_BLOCKERS) + replay.blockers)
 
     if replay.status == "INVALID_SERIES":
+        # Keep inherited SIG03B forward-defer markers on structural failure.
+        empty_stats = _build_stats(())
+        findings = _contract_findings(
+            input_count=len(rows),
+            scored_count=0,
+            stats=empty_stats,
+            base=replay.findings,
+        )
         return BacktestResearchResult(
             status="INVALID_SERIES",
             replay_status=replay.status,
             successful_scored_cutoff_count=0,
             scored_cutoffs=(),
-            stats=_build_stats(()),
-            findings=tuple(findings),
+            stats=empty_stats,
+            findings=findings,
             blockers=blockers,
         )
 
@@ -416,9 +467,17 @@ def compute_reference_backtest_stats(
         raise BacktestStatsError("SIG03C_SCORED_COUNT_MISMATCH")
 
     stats = _build_stats(scored)
-    if any(s.low_sample for s in stats):
-        if "LOW_SAMPLE" not in findings:
-            findings.append("LOW_SAMPLE")
+    # Completed SIG03C OK results must not keep contradictory "not computed /
+    # deferred to SIG03C" inheritance from the SIG03B replay envelope.
+    findings = _strip_completed_contradictions(
+        _contract_findings(
+            input_count=len(rows),
+            scored_count=len(scored),
+            stats=stats,
+            base=replay.findings,
+        )
+    )
+    blockers = _strip_completed_contradictions(blockers)
 
     return BacktestResearchResult(
         status="REFERENCE_BACKTEST_STATS_OK",
@@ -426,7 +485,7 @@ def compute_reference_backtest_stats(
         successful_scored_cutoff_count=len(scored),
         scored_cutoffs=scored,
         stats=stats,
-        findings=tuple(findings),
+        findings=findings,
         blockers=blockers,
     )
 

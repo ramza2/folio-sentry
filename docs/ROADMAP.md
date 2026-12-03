@@ -531,6 +531,8 @@ Figma Make 시안 승인 이후에만 `AGENTS.md`와 `docs/API_CONTRACT.md`를 �
 - [ ] Any live promotion / notification policy remains a separate approval.
 
 ## SIG03C reference backtest research stats — 2026-12-02
-- [x] Pure offline research stats on recomputed SIG03B cutoffs: Decimal close-change at 1/5/10/20 observation steps; per-bias + ALL_SCORED aggregates; directional hit rate (UP/DOWN only, flat in denominator); incomplete/zero-sample nulls; `MIN_SAMPLE_THRESHOLD=20` / `LOW_SAMPLE`; no significance or validation claims; evaluation/outcome separation; RAW close-change caveats.
-- [ ] SIG03C Draft PR CI/review; merge remains separate approval. No API/UI, DB migration, KIS, deploy, trade signals, or alerts in this step.
-- [ ] Optional later research API/UI exposure (separate approval; still reference-only unless redesigned).
+- [x] Pure offline research stats on recomputed SIG03B cutoffs: Decimal close-change at 1/5/10/20 observation steps; per-bias + ALL_SCORED aggregates; directional hit rate (UP/DOWN only, flat in denominator); incomplete/zero-sample nulls; explicit `sample_status` `NO_SAMPLES` / `LOW_SAMPLE` / `THRESHOLD_MET`; `MIN_SAMPLE_THRESHOLD=20`; completed OK strips contradictory forward-defer markers; no significance or validation claims; evaluation/outcome separation; RAW close-change caveats.
+- [ ] SIG03C Draft PR #51 CI/review; merge remains separate approval. No API/UI, DB migration, KIS, deploy, trade signals, or alerts in this step.
+
+## SIG03D owner-only research API/UI — next
+- [ ] SIG03D owner-only research API/UI exposure of SIG03C stats (separate approval; still reference-only unless redesigned). No live trade signals or alerts unless separately approved.
