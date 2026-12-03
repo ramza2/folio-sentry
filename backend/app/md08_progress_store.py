@@ -26,6 +26,7 @@ from pathlib import Path
 import re
 import secrets
 import stat
+import threading
 from typing import Any, Literal, Mapping, Sequence
 from uuid import UUID
 
@@ -916,6 +917,18 @@ class Md08ProgressStore:
         if not self._dir.exists():
             self._dir.mkdir(mode=0o700)
         _private_dir(self._dir)
+        self._held_lock_fd: int | None = None
+        self._held_lock_owner: int | None = None
+        # Process-local: intents recorded under this process's hold_lock that may
+        # still be aborted pre-debit. Crash clears memory → abort forbidden.
+        self._abortable_intents: set[tuple[str, str]] = set()
+
+    def _require_held_lock_owner(self) -> None:
+        owner = self._held_lock_owner
+        if self._held_lock_fd is None or owner is None:
+            raise ProgressStoreError("MD08_PROGRESS_LOCK_OWNER_MISMATCH")
+        if threading.get_ident() != owner:
+            raise ProgressStoreError("MD08_PROGRESS_LOCK_OWNER_MISMATCH")
 
     def _lock_fd(self):
         path = self._dir / STATE_LOCK_FILE
@@ -932,7 +945,8 @@ class Md08ProgressStore:
         return fd
 
     def _with_lock(self, fn):
-        if getattr(self, "_held_lock_fd", None) is not None:
+        if self._held_lock_fd is not None:
+            self._require_held_lock_owner()
             return fn()
         fd = self._lock_fd()
         try:
@@ -947,16 +961,21 @@ class Md08ProgressStore:
     def hold_lock(self):
         """Hold progress flock across nested ops (md06 → md08 → kis order).
 
+        Thread-owned: only the acquiring thread may use nested `_with_lock`.
         Prevents taking md08 lock while already under KIS flock (deadlock).
         Caller must already hold MD06 collector lock before this.
         """
-        if getattr(self, "_held_lock_fd", None) is not None:
+        if self._held_lock_fd is not None:
             raise ProgressStoreError("MD08_PROGRESS_LOCK_REENTRY")
         fd = self._lock_fd()
         self._held_lock_fd = fd
+        self._held_lock_owner = threading.get_ident()
+        self._abortable_intents.clear()
         try:
             yield
         finally:
+            self._abortable_intents.clear()
+            self._held_lock_owner = None
             self._held_lock_fd = None
             try:
                 fcntl.flock(fd, fcntl.LOCK_UN)
@@ -1246,9 +1265,10 @@ class Md08ProgressStore:
     ) -> JobRecord:
         """Explicit recovery when durable state is RUNNING after a crash.
 
-        Burns replay only for instruments with durable HTTP intent (unclear
-        whether HTTP completed). Instruments without intent are not charged.
-        Peer active intents are never silently cleared.
+        Burns replay **only** for instruments with durable HTTP intent (unclear
+        whether HTTP completed). Stale RUNNING + intent NONE rotates attempt id
+        with **no** replay charge. Peer active intents are never silently cleared.
+        ``key`` selects which instrument must exist; burn still follows intent.
         """
         reason = _require_reason(reason, allow_none=False)  # type: ignore[assignment]
         if key is not None and ":" not in key:
@@ -1261,19 +1281,6 @@ class Md08ProgressStore:
                 raise ProgressStoreError("MD08_PROGRESS_INVALID_TRANSITION")
             if key is not None and key not in state.instruments:
                 raise ProgressStoreError("MD08_PROGRESS_INSTRUMENT_KEY_INVALID")
-            if key is not None:
-                target = state.instruments[key]
-                if target.state not in _TERMINAL and not target.processing_complete:
-                    if target.http_intent_phase not in _HTTP_INTENT_ACTIVE:
-                        raise ProgressStoreError("MD08_PROGRESS_HTTP_INTENT_REQUIRED")
-            active_intent_keys = {
-                item_key for item_key, progress in state.instruments.items()
-                if progress.state not in _TERMINAL
-                and not progress.processing_complete
-                and progress.http_intent_phase in _HTTP_INTENT_ACTIVE
-            }
-            if key is None and not active_intent_keys:
-                raise ProgressStoreError("MD08_PROGRESS_HTTP_INTENT_REQUIRED")
             now = _utc_now_iso(self._clock)
             instruments = {}
             for item_key, progress in state.instruments.items():
@@ -1299,6 +1306,8 @@ class Md08ProgressStore:
                 processing_complete=False,
             )
             self._save(StoreState(job=new_job, instruments=instruments))
+            # Crash recovery never inherits prior abort allowances.
+            self._abortable_intents.clear()
             return new_job
         return self._with_lock(body)
 
@@ -1551,7 +1560,11 @@ class Md08ProgressStore:
         return self._with_lock(body)
 
     def record_http_intent(self, key: str) -> ProgressRecord:
-        """Durable INTENT_RECORDED before outbound HTTP. Fail closed if cancelled."""
+        """Durable INTENT_RECORDED before outbound HTTP. Fail closed if cancelled.
+
+        When recorded under a held progress lock, the (key, attempt_id) is marked
+        abortable for this process only until debit/HTTP begins or hold_lock ends.
+        """
         if ":" not in key:
             raise ProgressStoreError("MD08_PROGRESS_INSTRUMENT_KEY_INVALID")
 
@@ -1583,6 +1596,8 @@ class Md08ProgressStore:
             instruments = dict(state.instruments)
             instruments[key] = updated
             self._save(StoreState(job=_replace_job(job, updated_at=now), instruments=instruments))
+            if self._held_lock_fd is not None:
+                self._abortable_intents.add((key, progress.current_attempt_id))
             return updated
         return self._with_lock(body)
 
@@ -1618,6 +1633,8 @@ class Md08ProgressStore:
             instruments = dict(state.instruments)
             instruments[key] = updated
             self._save(StoreState(job=_replace_job(job, updated_at=now), instruments=instruments))
+            # Debit/HTTP began — abort no longer allowed for this intent.
+            self._abortable_intents.discard((key, progress.current_attempt_id))
             return updated
         return self._with_lock(body)
 
@@ -1645,7 +1662,12 @@ class Md08ProgressStore:
         return self._with_lock(body)
 
     def abort_intent_before_http(self, key: str, *, attempt_id: str) -> ProgressRecord:
-        """Clear INTENT_RECORDED only when same attempt had no HTTP/debit yet."""
+        """Clear INTENT_RECORDED only for this process's pre-debit invocation intent.
+
+        Requires ``(key, attempt_id)`` in the process-local abort allowance set when
+        ``record_http_intent`` ran under the current ``hold_lock``. Crash leftovers
+        (no allowance) and REQUEST_ATTEMPTED intents cannot be cleared here.
+        """
         if ":" not in key:
             raise ProgressStoreError("MD08_PROGRESS_INSTRUMENT_KEY_INVALID")
         attempt_id = _require_uuid(attempt_id)
@@ -1668,11 +1690,15 @@ class Md08ProgressStore:
                 or progress.current_attempt_id != attempt_id
             ):
                 raise ProgressStoreError("MD08_PROGRESS_HTTP_INTENT_MISMATCH")
+            if (key, attempt_id) not in self._abortable_intents:
+                # Crash / foreign intent — must recover/replay, never delete.
+                raise ProgressStoreError("MD08_PROGRESS_HTTP_INTENT_ABORT_FORBIDDEN")
             now = _utc_now_iso(self._clock)
             updated = _replace_progress(progress, updated_at=now, **_clear_http_intent_fields())
             instruments = dict(state.instruments)
             instruments[key] = updated
             self._save(StoreState(job=_replace_job(job, updated_at=now), instruments=instruments))
+            self._abortable_intents.discard((key, attempt_id))
             return updated
         return self._with_lock(body)
 

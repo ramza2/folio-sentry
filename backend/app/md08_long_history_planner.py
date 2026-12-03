@@ -192,6 +192,8 @@ class Md08cCollectorContract:
     peer_instrument_replay_isolation: Literal[True] = True
     stale_running_recovery_requires_execution_lock: Literal[True] = True
     collector_cli_wiring_deferred_to_c2_c3: Literal[True] = True
+    c2_finite_transport_timeout_required_before_live: Literal[True] = True
+    c3_process_hard_timeout_required_before_live: Literal[True] = True
 
 
 MD08C_CONTRACT = Md08cCollectorContract()

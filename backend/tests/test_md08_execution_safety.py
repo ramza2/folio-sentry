@@ -316,14 +316,142 @@ def test_abort_intent_only_before_http_same_attempt(tmp_path: Path):
     ctrl, store, shared, md06, wall = _controller(tmp_path)
     with ctrl.execution_lock():
         ctrl.start_or_resume_wait()
+        # Abort only for intents recorded under this process hold_lock (invocation).
+        with store.hold_lock():
+            store.record_http_intent(KR_KEY)
+            attempt = store.current_attempt_id(KR_KEY)
+            store.abort_intent_before_http(KR_KEY, attempt_id=attempt)
+        assert store.load_progress(KR_KEY).http_intent_phase == "NONE"
+        with store.hold_lock():
+            store.record_http_intent(KR_KEY)
+            store.mark_http_request_attempted(KR_KEY)
+            with pytest.raises(ProgressStoreError, match="MD08_PROGRESS_HTTP_INTENT"):
+                store.abort_intent_before_http(
+                    KR_KEY, attempt_id=store.current_attempt_id(KR_KEY),
+                )
+
+
+def test_crash_intent_abort_forbidden_and_reentry_blocked(tmp_path: Path):
+    """Leftover crash intent cannot be aborted; external re-call must recover."""
+    ctrl, store, shared, md06, wall = _controller(tmp_path)
+    with ctrl.execution_lock():
+        ctrl.start_or_resume_wait()
+        # Simulate crash leftover: durable intent without process abort allowance.
         store.record_http_intent(KR_KEY)
         attempt = store.current_attempt_id(KR_KEY)
-        store.abort_intent_before_http(KR_KEY, attempt_id=attempt)
+        with pytest.raises(ProgressStoreError, match="MD08_PROGRESS_HTTP_INTENT_ABORT_FORBIDDEN"):
+            store.abort_intent_before_http(KR_KEY, attempt_id=attempt)
+        with pytest.raises(ExecutionSafetyError, match="MD08_EXEC_ACTIVE_INTENT_REQUIRES_RECOVERY"):
+            ctrl.authorized_http_get(
+                key=KR_KEY, credentials=KEY, transport=StubTransport(),
+                exchange_mic="XKRX", schedule_provider=_provider(), live_enabled=True,
+            )
+        # Recovery burns replay and mints a new attempt id.
+        before = store.load_progress(KR_KEY).same_window_resume_count
+        ctrl.recover_stale_running(KR_KEY)
         assert store.load_progress(KR_KEY).http_intent_phase == "NONE"
-        store.record_http_intent(KR_KEY)
-        store.mark_http_request_attempted(KR_KEY)
-        with pytest.raises(ProgressStoreError, match="MD08_PROGRESS_HTTP_INTENT"):
-            store.abort_intent_before_http(KR_KEY, attempt_id=store.current_attempt_id(KR_KEY))
+        assert store.load_progress(KR_KEY).same_window_resume_count == before + 1
+
+
+def test_no_intent_running_recovery_without_replay_burn(tmp_path: Path):
+    ctrl, store, shared, md06, wall = _controller(tmp_path)
+    with ctrl.execution_lock():
+        ctrl.start_or_resume_wait()
+        before_kr = store.load_progress(KR_KEY)
+        before_us = store.load_progress(US_KEY)
+        assert before_kr.http_intent_phase == "NONE"
+        ctrl.recover_stale_running(KR_KEY)
+        after_kr = store.load_progress(KR_KEY)
+        after_us = store.load_progress(US_KEY)
+        assert after_kr.same_window_resume_count == 0
+        assert after_us.same_window_resume_count == 0
+        assert after_kr.current_attempt_id != before_kr.current_attempt_id
+        assert after_us.current_attempt_id != before_us.current_attempt_id
+
+
+def test_progress_store_hold_lock_thread_ownership(tmp_path: Path):
+    ctrl, store, shared, md06, wall = _controller(tmp_path)
+    with ctrl.execution_lock():
+        ctrl.start_or_resume_wait()
+        started = Event()
+        err: list[str] = []
+
+        def other():
+            try:
+                store.record_http_intent(KR_KEY)
+            except ProgressStoreError as exc:
+                err.append(str(exc))
+            started.set()
+
+        with store.hold_lock():
+            t = Thread(target=other)
+            t.start()
+            assert started.wait(1.0)
+            t.join(1.0)
+        assert err == ["MD08_PROGRESS_LOCK_OWNER_MISMATCH"]
+
+
+def test_failed_http_charges_slice_and_blocks_retry(tmp_path: Path):
+    ctrl, store, shared, md06, wall = _controller(tmp_path, max_windows=1, slice_wall=600.0)
+    with ctrl.execution_lock():
+        ctrl.start_or_resume_wait()
+        with pytest.raises(
+            ExecutionSafetyError,
+            match="MD08_EXEC_TRANSPORT_FAILED|KIS_SHARED_QUOTE_REQUEST_FAILED",
+        ):
+            ctrl.authorized_http_get(
+                key=KR_KEY, credentials=KEY, transport=StubTransport(fail_quote=True),
+                exchange_mic="XKRX", schedule_provider=_provider(), live_enabled=True,
+            )
+        assert store.load_progress(KR_KEY).http_intent_phase == "REQUEST_ATTEMPTED"
+        # Must recover before any retry.
+        ctrl.recover_stale_running(KR_KEY)
+        wall.advance(MIN_QUOTE_GAP + 0.01)
+        with pytest.raises(ExecutionSafetyError, match="MD08_SLICE_BUDGET_EXHAUSTED"):
+            ctrl.authorized_http_get(
+                key=KR_KEY, credentials=KEY, transport=StubTransport(),
+                exchange_mic="XKRX", schedule_provider=_provider(), live_enabled=True,
+            )
+
+
+def test_critical_gate_rechecks_monotonic_deadline(tmp_path: Path):
+    class Mono:
+        def __init__(self, value: float = 1000.0):
+            self.value = value
+
+        def __call__(self) -> float:
+            return self.value
+
+        def advance(self, seconds: float) -> None:
+            self.value += seconds
+
+    mono = Mono()
+    md06, md08 = _private_dirs(tmp_path)
+    wall = Clock(QUIET)
+    shared = KisSharedState(md06, clock=lambda: wall().timestamp())
+    store = Md08ProgressStore(md08, clock=wall)
+    store.create_job(approval=APPROVAL, plans=_plans())
+    ctrl = Md08ExecutionSafetyController(
+        md06_state_dir=md06,
+        progress_store=store,
+        shared_state=shared,
+        enabled=True,
+        allow_new_token=True,
+        approval=APPROVAL,
+        clock=wall,
+        mono_clock=mono,
+        max_windows_per_slice=2,
+        slice_wall_seconds=5.0,
+        sleeper=lambda _s: None,
+    )
+    with ctrl.execution_lock():
+        ctrl.start_or_resume_wait()
+        mono.advance(6.0)
+        with pytest.raises(ExecutionSafetyError, match="MD08_EXEC_SLICE_DEADLINE"):
+            ctrl.authorized_http_get(
+                key=KR_KEY, credentials=KEY, transport=StubTransport(),
+                exchange_mic="XKRX", schedule_provider=_provider(), live_enabled=True,
+            )
 
 
 def test_peer_replay_isolation_and_legacy_none_bypass_blocked(tmp_path: Path):

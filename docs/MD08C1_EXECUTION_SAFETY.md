@@ -21,12 +21,14 @@ Related: `docs/MD08A_LONG_HISTORY_ACQUISITION.md`,
 | Shared `md06-collector.lock` **without** creating MD06 attempt markers | Actual collector CLI / owner POST (C2/C3) |
 | `HttpCriticalGate` inside `call_quote` + MD05 concurrency under flock | Live KIS / new token / production shared-state mount |
 | Atomic `md08-state.json` schema `MD08C1_PROGRESS_V1` + B1/B2 regressions | DB inserts, reference storage, coverage promotion |
+| Active-intent re-entry block; invocation-only pre-debit abort; slice charge at attempt start; hold_lock thread ownership; no-intent RUNNING recovery without replay burn | **C2 finite in-flight transport timeout** and **C3 process hard timeout** (required before any live activation) |
 
 **Verified execution-safety control ≠ verified ops wiring.**
+**`_TimeoutTransport` is a pre-call monotonic deadline check only — it does not interrupt an in-flight HTTP body.**
 
 ---
 
-## Safety follow-up (review)
+## Safety boundaries (final)
 
 1. **TOCTOU closed:** `inspect_http_preflight` is **advisory only**. Authoritative
    MD08 cap40 / reservation / schedule / token / approval / attempt checks run
@@ -37,22 +39,47 @@ Related: `docs/MD08A_LONG_HISTORY_ACQUISITION.md`,
 2. Concurrent MD05 spend after advisory preflight cannot authorize MD08; under
    flock MD05 hits `KIS_SHARED_LOCK_BUSY`.
 3. **INTENT_RECORDED** means request outcome may be unclear — `pause_wait` /
-   `clear_http_intent` cannot delete it. `abort_intent_before_http` only when the
-   same attempt is proven to have had **no** debit/HTTP yet. Crash ⇒ replay.
-4. `resume_http_window_replay` / `recover_interrupted_running` burn **only**
-   instruments with active intent (incl. `key=None`); no legacy burn-all bypass;
-   peer active intents are not silently wiped. Max 3 real replays.
-5. **Bounded slice:** default max 1 window per execution lock; cumulative window
-   count + wall-clock deadline; finite transport timeout; MD06 headroom before
-   next window/timer; schedule provider re-query; stale/missing fail-closed.
-6. Path/TR/params built from approved market/symbol/current window/RAW +
+   `clear_http_intent` cannot delete it. `abort_intent_before_http` only for
+   intents this process recorded under the current `hold_lock` **and** still
+   pre-debit (process-local abort allowance). Crash leftovers ⇒ abort forbidden ⇒
+   recovery/replay required.
+4. **`authorized_http_get` entry** under held progress flock rejects any active
+   durable intent (`MD08_EXEC_ACTIVE_INTENT_REQUIRES_RECOVERY`). External re-call
+   must recover/replay to mint a new attempt id. Within one `call_quote`,
+   token POST → quote GET may reuse the same invocation intent.
+5. `resume_http_window_replay` / `recover_interrupted_running` burn **only**
+   instruments with active intent; **stale RUNNING + intent NONE** recovers with
+   attempt-id rotation and **no** replay charge. Peer active intents are not
+   silently wiped. Max 3 real replays. `resume_http_window_replay` still requires
+   intent (no legacy burn-all).
+6. **Bounded slice:** default max 1 window per execution lock; usage is charged at
+   **HTTP attempt start** (not only on success) so failed retries cannot bypass
+   the limit; wall-clock + **monotonic** deadline re-checked in the critical gate;
+   finite timeout value validation; MD06 headroom; schedule provider re-query;
+   stale/missing fail-closed.
+7. Path/TR/params built from approved market/symbol/current window/RAW +
    `exchange_mic` (`bind_raw_daily_request`). Arbitrary caller params forbidden.
    Invalid US/KR exchange identity ⇒ `MD08_EXEC_C2_EXCHANGE_IDENTITY_REQUIRED`.
-7. Execution lock ownership is thread-bound; MD06 dir must match
+8. Execution lock ownership is thread-bound; progress `hold_lock` / nested
+   `_with_lock` require the same owning thread. MD06 dir must match
    `KisSharedState.directory`.
-8. State schema `MD08C1_PROGRESS_V1`; prior `MD08B1_PROGRESS_V2` rejected
+9. State schema `MD08C1_PROGRESS_V1`; prior `MD08B1_PROGRESS_V2` rejected
    (`MD08_PROGRESS_SCHEMA_UPGRADE_REQUIRED`). Approval/cancel/attempt validated
    under held progress lock during the critical gate.
+
+---
+
+## C2 / C3 required gates before live activation
+
+| Gate | Owner | Status in C1 |
+|------|-------|--------------|
+| Finite **in-flight** transport timeout (cancel/abort mid-body) | MD08C2 adapter | **Required, not implemented** |
+| Process **hard timeout** around collector invocation | MD08C3 CLI/systemd | **Required, not implemented** |
+| C1 `_TimeoutTransport` pre-call deadline check | C1 | Synthetic only; **not** mid-request enforcement |
+
+`LIVE_ACTIVATION_REQUIRES_C2_C3_TIMEOUTS=True` documents the policy.
+Do **not** enable MiniPC live long-history collection until C2+C3 timeout gates
+are implemented and separately approved.
 
 ---
 
@@ -73,8 +100,11 @@ Flags (default off / forbidden):
 
 ## Out of scope (C2/C3+)
 Collector CLI/API, Compose overlays, MiniPC deploy, live KIS, DB migration /
-reference inserts, coverage→COMPLETE, trade signals/alerts, new dependencies.
+reference inserts, coverage→COMPLETE, trade signals/alerts, new dependencies,
+real in-flight transport timeout, process hard timeout.
 
 ## Next
-- **MD08C2/C3**: gated collector wiring behind this controller (still default OFF)
-  + synthetic then separately approved live pilot.
+- **MD08C2**: transport adapter with real finite timeout + exchange identity wiring
+  (still default OFF).
+- **MD08C3**: collector CLI/process hard timeout + gated wiring on top of C1/C2;
+  synthetic then separately approved live pilot.

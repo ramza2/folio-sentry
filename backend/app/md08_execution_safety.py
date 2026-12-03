@@ -234,17 +234,33 @@ def bind_raw_daily_request(
 
 
 class _TimeoutTransport:
-    """Finite wall-clock bound around a synthetic/real transport call."""
+    """Pre-call monotonic deadline check only — NOT a mid-request hard timeout.
+
+    This wrapper refuses to *start* a transport call after ``deadline``.
+    It does **not** interrupt an in-flight HTTP body. Real live activation
+    therefore requires MD08C2 finite transport timeouts and MD08C3 process
+    hard timeout before any ops enablement.
+    """
 
     def __init__(self, inner: Transport, *, deadline: float, clock: Callable[[], float]):
+        if type(deadline) not in (int, float) or deadline != deadline:  # NaN guard
+            raise ExecutionSafetyError("MD08_EXEC_TRANSPORT_TIMEOUT_INVALID")
+        if deadline == float("inf") or deadline == float("-inf"):
+            raise ExecutionSafetyError("MD08_EXEC_TRANSPORT_TIMEOUT_INVALID")
         self._inner = inner
-        self._deadline = deadline
+        self._deadline = float(deadline)
         self._clock = clock
 
     def __call__(self, method, path, headers, params=None, body=None):
         if self._clock() > self._deadline:
             raise ExecutionSafetyError("MD08_EXEC_TRANSPORT_TIMEOUT")
         return self._inner(method, path, headers, params=params, body=body)
+
+
+# Live activation remains blocked until C2/C3 supply real timeouts (docs + gate).
+C2_FINITE_TRANSPORT_TIMEOUT_REQUIRED = True
+C3_PROCESS_HARD_TIMEOUT_REQUIRED = True
+LIVE_ACTIVATION_REQUIRES_C2_C3_TIMEOUTS = True
 
 
 @contextmanager
@@ -341,6 +357,7 @@ class Md08ExecutionSafetyController:
         self._windows_used = 0
         self._http_calls = 0
         self._slice_deadline: datetime | None = None
+        self._slice_mono_deadline: float | None = None
         self._progress_lock_held = False
 
     @property
@@ -554,11 +571,13 @@ class Md08ExecutionSafetyController:
             self._windows_used = 0
             self._http_calls = 0
             self._slice_deadline = self._now() + timedelta(seconds=self._slice_wall)
+            self._slice_mono_deadline = self._mono() + self._slice_wall
             try:
                 yield
             finally:
                 self._owner_thread_id = None
                 self._slice_deadline = None
+                self._slice_mono_deadline = None
                 self._windows_used = 0
                 self._http_calls = 0
 
@@ -615,11 +634,21 @@ class Md08ExecutionSafetyController:
         return self._store.pause(reason=reason)
 
     def _enforce_slice_budget(self) -> None:
-        if self._slice_deadline is None:
+        if self._slice_deadline is None or self._slice_mono_deadline is None:
             raise ExecutionSafetyError("MD08_EXEC_LOCK_REQUIRED")
         if self._now() > self._slice_deadline:
             raise ExecutionSafetyError("MD08_EXEC_SLICE_DEADLINE")
+        if self._mono() > self._slice_mono_deadline:
+            raise ExecutionSafetyError("MD08_EXEC_SLICE_DEADLINE")
         if self._windows_used >= self._max_windows:
+            raise ExecutionSafetyError("MD08_SLICE_BUDGET_EXHAUSTED")
+
+    def _charge_slice_attempt(self) -> None:
+        """Deduct slice/window budget at real HTTP attempt start (not on success)."""
+        self._enforce_slice_budget()
+        self._windows_used += 1
+        self._http_calls += 1
+        if self._windows_used > self._max_windows:
             raise ExecutionSafetyError("MD08_SLICE_BUDGET_EXHAUSTED")
 
     def _live_gate_checks(
@@ -630,8 +659,14 @@ class Md08ExecutionSafetyController:
         bound: BoundDailyRequest,
         attempt_id: str,
         job_id: str,
+        allow_existing_same_intent: bool,
     ) -> None:
         """Authoritative checks under KIS flock (progress flock already held)."""
+        # Monotonic slice deadline must hold inside the critical gate too.
+        if self._slice_mono_deadline is None or self._mono() > self._slice_mono_deadline:
+            raise ExecutionSafetyError("MD08_EXEC_SLICE_DEADLINE")
+        if self._slice_deadline is None or self._now() > self._slice_deadline:
+            raise ExecutionSafetyError("MD08_EXEC_SLICE_DEADLINE")
         if not snap.quote_spacing_ok:
             raise ExecutionSafetyError("MD08_PREFLIGHT_SPACING")
         readiness = snap.token_readiness.code
@@ -674,10 +709,13 @@ class Md08ExecutionSafetyController:
         window = self._store.current_window(bound.key)
         if window is None or window.start != bound.window.start or window.end != bound.window.end:
             raise ExecutionSafetyError("MD08_EXEC_WINDOW_MISMATCH")
-        # Force durable intent before any debit/HTTP in this critical section.
+        # Same call_quote token→quote may reuse the intent created for this attempt.
+        # External re-entry is blocked at authorized_http_get entry when intent≠NONE.
         if progress.http_intent_phase == "NONE":
             self._store.record_http_intent(bound.key)
             progress = self._store.load_progress(bound.key)
+        elif not allow_existing_same_intent:
+            raise ExecutionSafetyError("MD08_EXEC_ACTIVE_INTENT_REQUIRES_RECOVERY")
         if progress.http_intent_phase not in ("INTENT_RECORDED", "REQUEST_ATTEMPTED"):
             raise ExecutionSafetyError("MD08_PROGRESS_HTTP_INTENT_REQUIRED")
         if progress.http_intent_attempt_id != attempt_id:
@@ -697,11 +735,23 @@ class Md08ExecutionSafetyController:
 
         Caller must not pass free path/TR/params — bound from approval identity
         + current window. Default live_enabled=False ⇒ zero outbound calls.
+
+        Active durable HTTP intent at entry is rejected — external re-call must
+        recover/replay to mint a new attempt id. Within one ``call_quote``,
+        token POST → quote GET may reuse the same invocation intent.
         """
         self._require_enabled()
         self._require_owner()
         if not live_enabled:
             raise ExecutionSafetyError("MD08_EXEC_LIVE_DISABLED")
+        # Synthetic/controller live_enabled still does not satisfy C2/C3 hard
+        # timeout gates required before real MiniPC activation.
+        if not (
+            C2_FINITE_TRANSPORT_TIMEOUT_REQUIRED
+            and C3_PROCESS_HARD_TIMEOUT_REQUIRED
+            and LIVE_ACTIVATION_REQUIRES_C2_C3_TIMEOUTS
+        ):
+            raise ExecutionSafetyError("MD08_EXEC_LIVE_TIMEOUT_GATES_INCOMPLETE")
         self._enforce_slice_budget()
 
         job = self._store.load_job()
@@ -729,6 +779,8 @@ class Md08ExecutionSafetyController:
             self._store.pause(reason=gate.reason_code or "MD08_BUDGET_RESERVATION_SHORTFALL")
             raise ExecutionSafetyError(gate.reason_code or "MD08_BUDGET_RESERVATION_SHORTFALL")
         slice_budget = self.bound_slice(gate.budget)
+        if self._windows_used >= slice_budget.windows_authorized:
+            raise ExecutionSafetyError("MD08_SLICE_BUDGET_EXHAUSTED")
 
         window = self._store.current_window(key)
         if window is None:
@@ -741,52 +793,72 @@ class Md08ExecutionSafetyController:
             def __init__(gate_self, controller: Md08ExecutionSafetyController):
                 gate_self._c = controller
                 gate_self.http_started = False
+                gate_self.intent_owned = False
+
+            def _abort_if_pre_debit(gate_self) -> None:
+                if gate_self.http_started:
+                    return
+                try:
+                    gate_self._c._store.abort_intent_before_http(
+                        key, attempt_id=attempt_id,
+                    )
+                except ProgressStoreError:
+                    pass
 
             def before_token_http(gate_self, snap: HttpCriticalSnapshot) -> None:
                 try:
                     gate_self._c._live_gate_checks(
                         snap, schedule_provider=schedule_provider, bound=bound,
                         attempt_id=attempt_id, job_id=job_id,
+                        allow_existing_same_intent=False,
                     )
+                    gate_self.intent_owned = True
+                    # Charge slice at first real HTTP attempt start (token POST).
+                    gate_self._c._charge_slice_attempt()
                 except ExecutionSafetyError:
-                    # Proven no debit yet for this attempt → safe abort intent.
-                    try:
-                        gate_self._c._store.abort_intent_before_http(
-                            key, attempt_id=attempt_id,
-                        )
-                    except ProgressStoreError:
-                        pass
+                    gate_self._abort_if_pre_debit()
                     raise
-                gate_self.http_started = True  # reserve/POST follows immediately
+                gate_self.http_started = True
 
             def before_quote_http(gate_self, snap: HttpCriticalSnapshot) -> None:
                 try:
                     gate_self._c._live_gate_checks(
                         snap, schedule_provider=schedule_provider, bound=bound,
                         attempt_id=attempt_id, job_id=job_id,
+                        # Same call_quote: token already created intent for this attempt.
+                        allow_existing_same_intent=gate_self.intent_owned
+                        or gate_self.http_started,
                     )
-                except ExecutionSafetyError:
+                    gate_self.intent_owned = True
                     if not gate_self.http_started:
-                        try:
-                            gate_self._c._store.abort_intent_before_http(
-                                key, attempt_id=attempt_id,
-                            )
-                        except ProgressStoreError:
-                            pass
+                        # Cached-token path: first HTTP is the quote GET.
+                        gate_self._c._charge_slice_attempt()
+                except ExecutionSafetyError:
+                    gate_self._abort_if_pre_debit()
                     raise
                 gate_self.http_started = True
 
         critical = _Gate(self)
-        deadline = self._mono() + min(
-            self._transport_timeout,
-            max((self._slice_deadline - self._now()).total_seconds(), 0.1)
-            if self._slice_deadline else self._transport_timeout,
-        )
+        if self._slice_mono_deadline is None:
+            raise ExecutionSafetyError("MD08_EXEC_LOCK_REQUIRED")
+        remaining = max(self._slice_mono_deadline - self._mono(), 0.0)
+        if remaining <= 0:
+            raise ExecutionSafetyError("MD08_EXEC_SLICE_DEADLINE")
+        timeout = min(self._transport_timeout, remaining)
+        if type(timeout) not in (int, float) or timeout <= 0 or timeout != timeout:
+            raise ExecutionSafetyError("MD08_EXEC_TRANSPORT_TIMEOUT_INVALID")
+        if timeout == float("inf"):
+            raise ExecutionSafetyError("MD08_EXEC_TRANSPORT_TIMEOUT_INVALID")
+        deadline = self._mono() + float(timeout)
         wrapped = _TimeoutTransport(transport, deadline=deadline, clock=self._mono)
 
         # Hold progress flock across call_quote so gate can mutate intent
         # without taking md08 lock under KIS flock (deadlock-safe).
         with self._store.hold_lock():
+            # Block external re-entry while durable intent is still active.
+            entry = self._store.load_progress(key)
+            if entry.http_intent_phase in ("INTENT_RECORDED", "REQUEST_ATTEMPTED"):
+                raise ExecutionSafetyError("MD08_EXEC_ACTIVE_INTENT_REQUIRES_RECOVERY")
             try:
                 result = self._shared.call_quote(
                     credentials,
@@ -833,10 +905,6 @@ class Md08ExecutionSafetyController:
             if after.http_intent_phase != "REQUEST_ATTEMPTED":
                 raise ExecutionSafetyError("MD08_EXEC_HTTP_PHASE_CORRUPT")
 
-        self._windows_used += 1
-        self._http_calls += 1
-        if self._windows_used > slice_budget.windows_authorized:
-            raise ExecutionSafetyError("MD08_SLICE_BUDGET_EXHAUSTED")
         return result
 
 
@@ -845,6 +913,8 @@ def is_md08_execution_enabled() -> bool:
 
 
 __all__ = (
+    "C2_FINITE_TRANSPORT_TIMEOUT_REQUIRED",
+    "C3_PROCESS_HARD_TIMEOUT_REQUIRED",
     "DEFAULT_LOCK_TIMEOUT_SECONDS",
     "DEFAULT_MAX_WINDOWS_PER_SLICE",
     "DEFAULT_SLICE_WALL_SECONDS",
@@ -854,6 +924,7 @@ __all__ = (
     "BoundDailyRequest",
     "ExecutionGateDecision",
     "ExecutionSafetyError",
+    "LIVE_ACTIVATION_REQUIRES_C2_C3_TIMEOUTS",
     "MD06_COLLECTOR_LOCK",
     "MD06_HEADROOM_SECONDS",
     "Md08ExecutionSafetyController",
