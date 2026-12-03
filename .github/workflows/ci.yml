@@ -265,6 +265,17 @@ jobs:
           else
             echo "FOLIOSENTRY_MD04C4_NOT_PRESENT_PRE_MERGE"
           fi
+      - name: MD08B2 SIG03 read-snapshot consistency (isolated PostgreSQL)
+        env:
+          FOLIOSENTRY_MD08B2_ISOLATED_DB_TEST: "yes"
+        run: |
+          if test -f scripts/test_md08b2_snapshot_isolated_ci.py; then
+            test -f migrations/versions/20261120_pricebar01.py
+            test -f app/md07_reference_history.py
+            python scripts/test_md08b2_snapshot_isolated_ci.py
+          else
+            echo "FOLIOSENTRY_MD08B2_NOT_PRESENT_PRE_MERGE"
+          fi
 
   deploy01-production-config:
     needs: changes

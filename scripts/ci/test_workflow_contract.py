@@ -110,6 +110,18 @@ class WorkflowCostAndSafetyContract(unittest.TestCase):
         ) + "\n"
         compile(source, "<offline-ci-migration-heredoc>", "exec")
 
+    def test_md08b2_snapshot_isolated_ci_step_present(self):
+        block = self.jobs["auth-db-migration"]
+        for value in (
+            "FOLIOSENTRY_MD08B2_ISOLATED_DB_TEST:",
+            "python scripts/test_md08b2_snapshot_isolated_ci.py",
+            "test -f migrations/versions/20261120_pricebar01.py",
+            "FOLIOSENTRY_MD08B2_NOT_PRESENT_PRE_MERGE",
+        ):
+            self.assertIn(value, block)
+        script = ROOT / "backend/scripts/test_md08b2_snapshot_isolated_ci.py"
+        self.assertTrue(script.is_file())
+
     def test_existing_tests_and_guards_still_present(self):
         for job, check in (
             ("backend", "python -m pytest -q"),

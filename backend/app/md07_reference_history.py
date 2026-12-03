@@ -299,6 +299,23 @@ def _raw_partial_filters(instrument_id, latest_allowed: date):
     )
 
 
+def _snapshot_stmt(filters):
+    """One statement: matching-row total via COUNT(*) OVER() + latest ≤120 bars.
+
+    Window aggregate runs over the filtered set before LIMIT, so
+    ``stored_before_truncation`` and the selected rows share one SQL snapshot
+    (MD08B2 / MD08A §7). Empty filters yield zero rows → caller maps to
+    total=0, truncated=false, empty bars.
+    """
+    snapshot_total = func.count().over().label("snapshot_total")
+    return (
+        select(PriceBar, snapshot_total)
+        .where(*filters)
+        .order_by(PriceBar.session_date.desc())
+        .limit(SIG03_MAX_INPUT_BARS)
+    )
+
+
 def _load_backtest_snapshot(tracked_id: UUID):
     """Load latest RAW/PARTIAL/nonfinal bars (≤120) for one tracked instrument.
 
@@ -317,12 +334,18 @@ def _load_backtest_snapshot(tracked_id: UUID):
         now = datetime.now(timezone.utc)
         latest_allowed = now.astimezone(identity.exchange_timezone).date() - timedelta(days=1)
         filters = _raw_partial_filters(row.id, latest_allowed)
-        total_available = int(db.scalar(select(func.count()).select_from(PriceBar).where(*filters)) or 0)
+        # Single-statement snapshot: do not split COUNT and SELECT (MD08B2).
+        rows = db.execute(_snapshot_stmt(filters)).all()
+        if not rows:
+            return identity, latest_allowed, tuple(), False, 0
+        total_available = int(rows[0].snapshot_total)
         truncated = total_available > SIG03_MAX_INPUT_BARS
-        desc = db.scalars(select(PriceBar).where(*filters)
-                          .order_by(PriceBar.session_date.desc())
-                          .limit(SIG03_MAX_INPUT_BARS)).all()
-        selected = list(reversed(desc))
+        # Query returns newest-first; reverse to chronological ascending.
+        selected = [item[0] for item in reversed(rows)]
+        if len(selected) != min(total_available, SIG03_MAX_INPUT_BARS):
+            raise ValueError("SIG03D_SNAPSHOT_INCONSISTENT")
+        if truncated and len(selected) != SIG03_MAX_INPUT_BARS:
+            raise ValueError("SIG03D_SNAPSHOT_INCONSISTENT")
         bars: list[UnverifiedPriceBar] = []
         for bar in selected:
             fetched = bar.fetched_at
