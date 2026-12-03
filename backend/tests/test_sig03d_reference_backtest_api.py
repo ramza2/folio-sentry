@@ -230,6 +230,8 @@ def test_backtest_120_and_truncation(enabled, frozen_history_clock):
     assert trunc["input_truncated"] is True
     assert trunc["replay_input_rows"] == MAX_INPUT_BARS
     assert trunc["stored_before_truncation"] == MAX_INPUT_BARS + 1
+    assert trunc["readiness"]["total_stored_count"] == MAX_INPUT_BARS
+    assert trunc["stored_before_truncation"] > trunc["replay_input_rows"]
     assert trunc["replay_input_start_date"] == days_120[0].isoformat()
     assert trunc["replay_input_end_date"] == days_120[-1].isoformat()
     assert trunc["evaluation_window_start"] == FIXED_START.isoformat()
@@ -312,3 +314,45 @@ def test_sig01_sig02_unaffected(enabled, frozen_history_clock, monkeypatch):
     back = client.get(path(id))
     assert back.status_code == 200
     assert back.json()["policy_version"] == "SIG03D_REFERENCE_BACKTEST_API_V1"
+
+
+def test_completed_ok_strips_precompletion_from_readiness_and_backtest(
+        enabled, frozen_history_clock):
+    inst, id = tracked()
+    _seed_count(inst, 60)
+    data = client.get(path(id)).json()
+    assert data["backtest"]["status"] == "REFERENCE_BACKTEST_STATS_OK"
+    assert data["readiness"]["status"] == "REFERENCE_DIAGNOSTIC_OK"
+    deny = COMPLETED_CONTRADICTIONS | API_PRECOMPLETION
+    assert deny.isdisjoint(data["backtest"]["findings"])
+    assert deny.isdisjoint(data["backtest"]["blockers"])
+    assert deny.isdisjoint(data["readiness"]["findings"])
+    assert deny.isdisjoint(data["readiness"]["blockers"])
+    # Quality/safety blockers remain.
+    assert "REFERENCE_ONLY" in data["backtest"]["blockers"]
+    assert "BACKTEST_PERMISSION_NOT_GRANTED" in data["readiness"]["blockers"]
+    assert data["readiness"]["total_stored_count"] == data["replay_input_rows"]
+    assert data["stored_before_truncation"] == data["replay_input_rows"]
+
+
+def test_invalid_series_keeps_forward_defer_markers(enabled, frozen_history_clock):
+    inst, id = tracked()
+    _seed_count(inst, 5)
+    sunday = FIXED_END
+    while sunday.weekday() != 6:
+        sunday -= timedelta(days=1)
+    with Session(portfolio_api.get_engine()) as db, db.begin():
+        db.add(PriceBar(
+            instrument_id=inst, timeframe="1d", session_date=sunday,
+            price_basis="RAW", open=Decimal("100"), high=Decimal("101"),
+            low=Decimal("99"), close=Decimal("100"), volume=100, source="KIS",
+            fetched_at=FIXED_NOW, source_observed_at=None, is_final=False,
+            quality_status="PARTIAL",
+        ))
+    data = client.get(path(id)).json()
+    assert data["backtest"]["status"] == "INVALID_SERIES"
+    assert data["readiness"]["status"] == "INVALID_SERIES"
+    assert "FORWARD_RETURNS_DEFERRED_TO_SIG03C" in data["backtest"]["findings"]
+    assert "FORWARD_RETURNS_NOT_COMPUTED" in data["backtest"]["blockers"]
+    assert data["backtest"]["successful_scored_cutoff_count"] == 0
+    assert data["readiness"]["total_stored_count"] == data["replay_input_rows"]

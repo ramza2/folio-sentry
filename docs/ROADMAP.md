@@ -493,7 +493,7 @@ Figma Make 시안 승인 이후에만 `AGENTS.md`와 `docs/API_CONTRACT.md`를 �
 - [x] Option A design: readiness before marker, bounded in-window defer, under-lock re-check, `TOKEN_NOT_READY_*`, TimeoutStartSec aligned with MAX_DEFER.
 - [x] Review follow-up: usable-token ≥1-slot quota, under-lock noon/window re-check, timeout budget + in-container `timeout` leftover mitigation, residual MD05/KIS TOCTOU documented with `call_quote` fail-closed.
 - [x] PR #48 merge to `main@c84e230` and MiniPC pin/rollout with SIG02B (`FOLIOSENTRY_SIG02B_MD06D_DEPLOY_ACTIVATE_PASS`).
-- [ ] MD06D live repeat collection acceptance after the 2026-12-02 KR gap (markers preserved; no forced token issue).
+- [x] MD06D live repeat collection ops verification: `FOLIOSENTRY_MD06D_LIVE_REPEAT_COLLECTION_PASS` (ops `c84e230`; US 12/02 COMPLETE I=1/U=61; KR 12/03 COMPLETE I=2/U=58; backup/retention PASS; 005930=62 / AAPL=63 RAW/PARTIAL/nonfinal; 12/02 failed marker preserved; live token-gap defer N/A).
 
 ## SIG01B reference chart integration
 - [x] SIG01A merged and postmerge CI #46359291310 passed.
@@ -535,6 +535,6 @@ Figma Make 시안 승인 이후에만 `AGENTS.md`와 `docs/API_CONTRACT.md`를 �
 - [x] SIG03C PR #51 merge + hosted CI PASS (`main@3fd3bc5`). Still reference-only; no API/UI, trade signals, or alerts in that step.
 
 ## SIG03D owner-only research API/UI — 2026-12-03
-- [x] Owner-only default-off capability + GET readiness/backtest research from stored RAW snapshot (≤120, truncation flag); compose.sig03.yml; MD07 prerequisite; single SIG03C compute; optional evaluations; contradiction cleanup; Decimal FRACTION rates.
-- [x] Real-instrument chart panel: counts/windows/horizon selector/group stats/sample-status Korean copy; null→—; instrument-switch clear+abort; SIG01/SIG02/30/90d preserved; strict FE validation of reference-only and trade/alert blocks.
-- [ ] SIG03D Draft PR CI/review; merge, MiniPC rollout, and display activation remain separate approvals. No live trade signals or alerts unless separately approved.
+- [x] Owner-only default-off capability + GET readiness/backtest research from stored RAW snapshot (exact total vs ≤120 analysis input); compose.sig03.yml; **MD07 required**; SIG01/SIG02 display independent; single SIG03C compute; optional evaluations; completed-OK strips readiness+backtest pre-completion contradictions; INVALID keeps forward-defer; Decimal FRACTION rates.
+- [x] Real-instrument chart panel: stored vs truncated counts, observation-day selector, ALL_SCORED/corporate-action/no-dividend Korean copy; null→— / 2dp %; instrument-switch clear+abort; SIG01/SIG02/30/90d preserved; strict FE aggregate/hit-rate/DTO validation + backend fixture contract tests.
+- [ ] SIG03D Draft PR CI/review follow-up; merge, MiniPC rollout, and display activation remain separate approvals. No live trade signals or alerts unless separately approved.

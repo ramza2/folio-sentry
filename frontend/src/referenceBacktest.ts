@@ -75,8 +75,9 @@ export interface ReferenceBacktest {
 }
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
-const HORIZONS = new Set<BacktestHorizon>([1, 5, 10, 20]);
-const GROUPS = new Set<StatsGroup>(["UPWARD_BIAS", "DOWNWARD_BIAS", "MIXED", "ALL_SCORED"]);
+const HORIZONS: BacktestHorizon[] = [1, 5, 10, 20];
+const GROUPS: StatsGroup[] = ["UPWARD_BIAS", "DOWNWARD_BIAS", "MIXED", "ALL_SCORED"];
+const PARTIAL_GROUPS: StatsGroup[] = ["UPWARD_BIAS", "DOWNWARD_BIAS", "MIXED"];
 const SAMPLE = new Set<SampleStatus>(["NO_SAMPLES", "LOW_SAMPLE", "THRESHOLD_MET"]);
 const READINESS = new Set<ReadinessStatus>([
   "REFERENCE_DIAGNOSTIC_OK", "INSUFFICIENT_DATA", "STALE_REFERENCE", "INVALID_SERIES",
@@ -112,17 +113,38 @@ function strings(values: unknown[]): string[] {
     return value;
   });
 }
+
+/** Accept finite decimal strings; reject negative-zero forms. */
 function decimalOrNull(v: unknown): string | null {
   if (v === null) return null;
   if (typeof v !== "string" || !DECIMAL.test(v)) throw new Error("fail");
+  if (/^-0(\.0+)?$/.test(v)) throw new Error("fail");
   return v;
+}
+
+function scale8(value: string): bigint {
+  const negative = value.startsWith("-");
+  const body = negative ? value.slice(1) : value;
+  const [whole, fraction = ""] = body.split(".");
+  const digits = whole + fraction.padEnd(8, "0").slice(0, 8);
+  const scaled = BigInt(digits);
+  return negative ? -scaled : scaled;
+}
+
+function hitMatches(hit: string, hits: number, sample: number): boolean {
+  if (sample <= 0) return false;
+  // Compare at 8dp: hit ≈ hits/sample within 1e-8 absolute.
+  const expected = (BigInt(hits) * 100000000n) / BigInt(sample);
+  const actual = scale8(hit);
+  const diff = actual > expected ? actual - expected : expected - actual;
+  return diff <= 1n;
 }
 
 export function sampleStatusLabel(status: SampleStatus): string {
   switch (status) {
     case "NO_SAMPLES": return "표본 없음";
     case "LOW_SAMPLE": return "표본 부족(참고)";
-    case "THRESHOLD_MET": return "표본 임계 충족(참고)";
+    case "THRESHOLD_MET": return "최소 표본 임계 충족(참고)";
   }
 }
 
@@ -131,7 +153,7 @@ export function groupLabel(group: StatsGroup): string {
     case "UPWARD_BIAS": return "상승 편향";
     case "DOWNWARD_BIAS": return "하락 편향";
     case "MIXED": return "혼재";
-    case "ALL_SCORED": return "전체 점수";
+    case "ALL_SCORED": return "전체 채점 표본";
   }
 }
 
@@ -144,18 +166,24 @@ export function readinessStatusLabel(status: ReadinessStatus): string {
   }
 }
 
-/** Fraction → display percent text, or em dash when null. Never invent 0%. */
+/**
+ * Fraction → display percent text rounded to 2dp, or em dash when null.
+ * Never invents 0% for null. Suppresses negative-zero display.
+ */
 export function formatRate(value: string | null): string {
   if (value === null) return "—";
-  const [whole, fraction = ""] = value.split(".");
-  const negative = whole.startsWith("-");
-  const digits = (negative ? whole.slice(1) : whole) + fraction.padEnd(8, "0").slice(0, 8);
-  const scaled = BigInt(digits) * 100n;
-  const asStr = scaled.toString().padStart(9, "0");
+  const scaled = scale8(value) * 100n; // percent * 1e8
+  // Round half away from zero to 2 decimal places (percent * 100 units).
+  const sign = scaled < 0n ? -1n : 1n;
+  const abs = scaled < 0n ? -scaled : scaled;
+  const unit = 1000000n; // 1e8 / 100 = 1e6 → one hundredth of a percent
+  const rounded = ((abs + unit / 2n) / unit) * unit;
+  const asStr = rounded.toString().padStart(9, "0");
   const intPart = asStr.slice(0, -8) || "0";
-  const fracPart = asStr.slice(-8).replace(/0+$/, "");
-  const body = intPart + (fracPart ? "." + fracPart : "");
-  return (negative ? "-" : "") + body + "%";
+  const fracPart = asStr.slice(-8, -6); // exactly 2dp
+  const body = intPart + "." + fracPart;
+  if (rounded === 0n) return "0.00%";
+  return (sign < 0n ? "-" : "") + body + "%";
 }
 
 export function statsForHorizon(
@@ -164,10 +192,17 @@ export function statsForHorizon(
   return stats.find((row) => row.horizon === horizon && row.group === group) ?? null;
 }
 
+/** Request-identity / abort guard used by the chart panel. */
+export function shouldApplyBacktestResult(
+  requestId: string, result: ReferenceBacktest, aborted: boolean,
+): boolean {
+  return !aborted && result.tracked_id === requestId;
+}
+
 function parseStatsRow(raw: unknown): BacktestHorizonStats {
   if (!record(raw) || Object.keys(raw).length !== 12 ||
-      typeof raw.group !== "string" || !GROUPS.has(raw.group as StatsGroup) ||
-      typeof raw.horizon !== "number" || !HORIZONS.has(raw.horizon as BacktestHorizon) ||
+      typeof raw.group !== "string" || !(GROUPS as string[]).includes(raw.group) ||
+      typeof raw.horizon !== "number" || !(HORIZONS as number[]).includes(raw.horizon) ||
       !nonNegInt(raw.sample_count, 120) || !nonNegInt(raw.incomplete_count, 120) ||
       !nonNegInt(raw.up_count, 120) || !nonNegInt(raw.down_count, 120) ||
       !nonNegInt(raw.flat_count, 120) ||
@@ -186,10 +221,20 @@ function parseStatsRow(raw: unknown): BacktestHorizonStats {
   const mean = decimalOrNull(raw.mean_return);
   const median = decimalOrNull(raw.median_return);
   const hit = decimalOrNull(raw.directional_hit_rate);
-  if (raw.sample_count === 0 && (mean !== null || median !== null || hit !== null)) {
+  if (raw.sample_count === 0) {
+    if (mean !== null || median !== null || hit !== null) throw new Error("fail");
+  } else if (mean === null || median === null) {
     throw new Error("fail");
   }
-  if ((raw.group === "MIXED" || raw.group === "ALL_SCORED") && hit !== null) {
+  if (raw.group === "MIXED" || raw.group === "ALL_SCORED") {
+    if (hit !== null) throw new Error("fail");
+  } else if (raw.sample_count > 0) {
+    if (hit === null) throw new Error("fail");
+    const rate = scale8(hit);
+    if (rate < 0n || rate > 100000000n) throw new Error("fail");
+    const expectedHits = raw.group === "UPWARD_BIAS" ? raw.up_count : raw.down_count;
+    if (!hitMatches(hit, expectedHits, raw.sample_count)) throw new Error("fail");
+  } else if (hit !== null) {
     throw new Error("fail");
   }
   return {
@@ -206,6 +251,34 @@ function parseStatsRow(raw: unknown): BacktestHorizonStats {
     sample_status,
     low_sample: raw.low_sample,
   };
+}
+
+function assertGroupHorizonConsistency(
+  stats: BacktestHorizonStats[], evalCount: number,
+): void {
+  for (const horizon of HORIZONS) {
+    const byGroup = new Map<StatsGroup, BacktestHorizonStats>();
+    for (const group of GROUPS) {
+      const row = stats.find((item) => item.horizon === horizon && item.group === group);
+      if (!row) throw new Error("fail");
+      byGroup.set(group, row);
+    }
+    const all = byGroup.get("ALL_SCORED")!;
+    let sampleSum = 0, incompleteSum = 0, upSum = 0, downSum = 0, flatSum = 0;
+    for (const group of PARTIAL_GROUPS) {
+      const row = byGroup.get(group)!;
+      sampleSum += row.sample_count;
+      incompleteSum += row.incomplete_count;
+      upSum += row.up_count;
+      downSum += row.down_count;
+      flatSum += row.flat_count;
+    }
+    if (sampleSum !== all.sample_count || incompleteSum !== all.incomplete_count ||
+        upSum !== all.up_count || downSum !== all.down_count || flatSum !== all.flat_count) {
+      throw new Error("fail");
+    }
+    if (all.sample_count + all.incomplete_count !== evalCount) throw new Error("fail");
+  }
 }
 
 export function parseReferenceBacktest(raw: unknown, id: string): ReferenceBacktest {
@@ -252,8 +325,12 @@ export function parseReferenceBacktest(raw: unknown, id: string): ReferenceBackt
              raw.replay_input_start_date > raw.replay_input_end_date) {
     return fail();
   }
-  if (raw.input_truncated && raw.stored_before_truncation <= raw.replay_input_rows) return fail();
-  if (!raw.input_truncated && raw.stored_before_truncation !== raw.replay_input_rows) return fail();
+  if (raw.input_truncated) {
+    if (raw.stored_before_truncation <= raw.replay_input_rows) return fail();
+    if (raw.replay_input_rows !== 120) return fail();
+  } else if (raw.stored_before_truncation !== raw.replay_input_rows) {
+    return fail();
+  }
 
   const readinessRaw = raw.readiness;
   if (typeof readinessRaw.status !== "string" ||
@@ -261,6 +338,9 @@ export function parseReferenceBacktest(raw: unknown, id: string): ReferenceBackt
       !nonNegInt(readinessRaw.total_stored_count, 120) ||
       !nonNegInt(readinessRaw.valid_observation_count, 120) ||
       !nonNegInt(readinessRaw.out_of_window_excluded_count, 120) ||
+      readinessRaw.total_stored_count !== raw.replay_input_rows ||
+      readinessRaw.valid_observation_count + readinessRaw.out_of_window_excluded_count >
+        readinessRaw.total_stored_count ||
       !(readinessRaw.observation_span_start === null || isoDate(readinessRaw.observation_span_start)) ||
       !(readinessRaw.observation_span_end === null || isoDate(readinessRaw.observation_span_end)) ||
       !(readinessRaw.latest_session_date === null || isoDate(readinessRaw.latest_session_date)) ||
@@ -273,14 +353,26 @@ export function parseReferenceBacktest(raw: unknown, id: string): ReferenceBackt
       !Array.isArray(readinessRaw.findings) || !Array.isArray(readinessRaw.blockers)) {
     return fail();
   }
+  if (readinessRaw.observation_span_start !== null && readinessRaw.observation_span_end !== null &&
+      readinessRaw.observation_span_start > readinessRaw.observation_span_end) {
+    return fail();
+  }
+  if ((readinessRaw.observation_span_start === null) !==
+      (readinessRaw.observation_span_end === null)) {
+    return fail();
+  }
 
   const backtestRaw = raw.backtest;
   if (typeof backtestRaw.status !== "string" ||
       !BACKTEST.has(backtestRaw.status as BacktestStatus) ||
-      typeof backtestRaw.replay_status !== "string" ||
+      typeof backtestRaw.replay_status !== "string" || backtestRaw.replay_status.length === 0 ||
       !nonNegInt(backtestRaw.successful_scored_cutoff_count, 120) ||
       !Array.isArray(backtestRaw.findings) || !Array.isArray(backtestRaw.blockers) ||
       !Array.isArray(backtestRaw.stats) || backtestRaw.stats.length !== 16) {
+    return fail();
+  }
+  if (backtestRaw.status === "INVALID_SERIES" &&
+      backtestRaw.successful_scored_cutoff_count !== 0) {
     return fail();
   }
 
@@ -309,6 +401,7 @@ export function parseReferenceBacktest(raw: unknown, id: string): ReferenceBackt
   let stats: BacktestHorizonStats[];
   try {
     stats = backtestRaw.stats.map(parseStatsRow);
+    assertGroupHorizonConsistency(stats, backtestRaw.successful_scored_cutoff_count);
   } catch {
     return fail();
   }
@@ -317,11 +410,6 @@ export function parseReferenceBacktest(raw: unknown, id: string): ReferenceBackt
     const key = row.group + ":" + row.horizon;
     if (seen.has(key)) return fail();
     seen.add(key);
-  }
-  for (const horizon of HORIZONS) {
-    for (const group of GROUPS) {
-      if (!seen.has(group + ":" + horizon)) return fail();
-    }
   }
 
   let evaluations: BacktestEvaluation[] | null = null;

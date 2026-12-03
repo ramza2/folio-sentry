@@ -8,7 +8,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Query
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -278,15 +278,31 @@ def _decimal_str(value: Decimal | None) -> str | None:
 
 
 def _strip_precompletion(codes: list[str] | tuple[str, ...], *, completed: bool) -> list[str]:
-    """Drop inherited pre-completion markers that contradict completed research."""
-    deny = COMPLETED_CONTRADICTIONS | (READINESS_PRECOMPLETION if completed else frozenset())
+    """On completed OK, drop pre-completion markers from readiness and backtest.
+
+    INVALID_SERIES keeps inherited FORWARD_RETURNS_* markers (SIG03C contract).
+    Quality/safety blockers are never stripped here.
+    """
+    if not completed:
+        return list(codes)
+    deny = COMPLETED_CONTRADICTIONS | READINESS_PRECOMPLETION
     return [code for code in codes if code not in deny]
+
+
+def _raw_partial_filters(instrument_id, latest_allowed: date):
+    return (
+        PriceBar.instrument_id == instrument_id,
+        PriceBar.timeframe == "1d", PriceBar.price_basis == "RAW",
+        PriceBar.source == "KIS", PriceBar.quality_status == "PARTIAL",
+        PriceBar.is_final.is_(False), PriceBar.source_observed_at.is_(None),
+        PriceBar.session_date <= latest_allowed,
+    )
 
 
 def _load_backtest_snapshot(tracked_id: UUID):
     """Load latest RAW/PARTIAL/nonfinal bars (≤120) for one tracked instrument.
 
-    Returns (identity, latest_allowed_date, bars, truncated, stored_before_truncation)
+    Returns (identity, latest_allowed_date, bars, truncated, total_stored_available)
     or a JSONResponse error. Read-only SELECT; never writes or calls KIS.
     """
     with Session(get_engine()) as db:
@@ -300,20 +316,13 @@ def _load_backtest_snapshot(tracked_id: UUID):
                                       row.normalized_symbol, row.currency)
         now = datetime.now(timezone.utc)
         latest_allowed = now.astimezone(identity.exchange_timezone).date() - timedelta(days=1)
-        # Fetch one extra row so truncation is explicit without a separate COUNT.
-        desc = db.scalars(select(PriceBar).where(
-            PriceBar.instrument_id == row.id,
-            PriceBar.timeframe == "1d", PriceBar.price_basis == "RAW",
-            PriceBar.source == "KIS", PriceBar.quality_status == "PARTIAL",
-            PriceBar.is_final.is_(False), PriceBar.source_observed_at.is_(None),
-            PriceBar.session_date <= latest_allowed,
-        ).order_by(PriceBar.session_date.desc()).limit(SIG03_MAX_INPUT_BARS + 1)).all()
-        truncated = len(desc) > SIG03_MAX_INPUT_BARS
-        selected = list(reversed(desc[:SIG03_MAX_INPUT_BARS]))
-        stored_before = len(desc) if not truncated else None
-        # When truncated we only know "more than MAX"; report MAX+detected excess.
-        if truncated:
-            stored_before = SIG03_MAX_INPUT_BARS + 1
+        filters = _raw_partial_filters(row.id, latest_allowed)
+        total_available = int(db.scalar(select(func.count()).select_from(PriceBar).where(*filters)) or 0)
+        truncated = total_available > SIG03_MAX_INPUT_BARS
+        desc = db.scalars(select(PriceBar).where(*filters)
+                          .order_by(PriceBar.session_date.desc())
+                          .limit(SIG03_MAX_INPUT_BARS)).all()
+        selected = list(reversed(desc))
         bars: list[UnverifiedPriceBar] = []
         for bar in selected:
             fetched = bar.fetched_at
@@ -330,7 +339,7 @@ def _load_backtest_snapshot(tracked_id: UUID):
                 open=bar.open, high=bar.high, low=bar.low, close=bar.close,
                 volume=int(bar.volume), fetched_at=fetched,
             ))
-        return identity, latest_allowed, tuple(bars), truncated, stored_before
+        return identity, latest_allowed, tuple(bars), truncated, total_available
 
 
 @router.get("/market-data/backtest-capabilities")
@@ -355,7 +364,7 @@ def reference_backtest(
         loaded = _load_backtest_snapshot(tracked_id)
         if not isinstance(loaded, tuple):
             return loaded
-        identity, latest_allowed, bars, truncated, stored_before = loaded
+        identity, latest_allowed, bars, truncated, total_available = loaded
         readiness = diagnose_reference_data_readiness(
             bars, identity=identity, latest_allowed_date=latest_allowed,
         )
@@ -366,6 +375,8 @@ def reference_backtest(
         completed = stats.status == "REFERENCE_BACKTEST_STATS_OK"
         readiness_findings = _strip_precompletion(readiness.findings, completed=completed)
         readiness_blockers = _strip_precompletion(readiness.blockers, completed=completed)
+        backtest_findings = _strip_precompletion(stats.findings, completed=completed)
+        backtest_blockers = _strip_precompletion(stats.blockers, completed=completed)
         # SIG03A actual sample fields stay 0 by contract; research samples live in stats.
         if readiness.actual_backtest_eligible_evaluation_points != 0:
             raise BacktestStatsError("SIG03D_READINESS_ACTUAL_SAMPLES_NONZERO")
@@ -405,7 +416,8 @@ def reference_backtest(
             "corporate_actions_verified": False,
             "latest_allowed_date": latest_allowed,
             "input_truncated": truncated,
-            "stored_before_truncation": stored_before if truncated else len(bars),
+            # Exact DB matching-row count vs analysis input after ≤120 truncation.
+            "stored_before_truncation": total_available,
             "replay_input_rows": len(bars),
             "replay_input_start_date": replay_start,
             "replay_input_end_date": replay_end,
@@ -438,8 +450,8 @@ def reference_backtest(
                 "status": stats.status,
                 "replay_status": stats.replay_status,
                 "successful_scored_cutoff_count": stats.successful_scored_cutoff_count,
-                "findings": list(stats.findings),
-                "blockers": list(stats.blockers),
+                "findings": backtest_findings,
+                "blockers": backtest_blockers,
                 "stats": [
                     {
                         "group": s.group,

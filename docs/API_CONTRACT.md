@@ -147,7 +147,7 @@
 - 운영 승인 전 신규 플래그 미설정, 배포/실 KIS 호출/토큰 및 실제 가격·손익 표시 별도 승인.
 
 ## SIG03D — 참고 백테스트 연구 (2026-12-03)
-- 신규 owner-auth no-store `GET /api/v1/market-data/backtest-capabilities` → `{"reference_backtest_enabled":false}` 기본. `FOLIOSENTRY_MD07_REFERENCE_HISTORY_DISPLAY_ENABLED=yes` 및 `FOLIOSENTRY_SIG03_REFERENCE_BACKTEST_ENABLED=yes`일 때만 true. DB 쓰기/KIS/토큰 접근 없음.
-- `GET /api/v1/tracked/{tracked_id}/reference-backtest?include_evaluations=false|true`: 해당 등록 종목의 저장 RAW/PARTIAL/nonfinal 일봉만 SELECT. 최신 120건 초과 시 절단(`input_truncated=true`). 동일 스냅샷으로 SIG03A readiness + SIG03C stats(내부 1회 SIG03B replay) 계산.
-- 응답은 `reference_only=true`, `analysis_eligible/signal_eligible=false`, `trade_signal=null`, `alert_allowed=false`, 연구 한계 플래그, `change_rate_unit=FRACTION`, Decimal 문자열 변화율, `sample_status` triad, 90일 평가 창 vs 재생 입력 구간 구분. 완료 OK 시 선행 미완료 코드와 모순되는 findings/blockers 제거. SIG03A actual sample 필드는 0 유지.
+- 신규 owner-auth no-store `GET /api/v1/market-data/backtest-capabilities` → `{"reference_backtest_enabled":false}` 기본. **MD07 필수**(`FOLIOSENTRY_MD07_REFERENCE_HISTORY_DISPLAY_ENABLED=yes`) + `FOLIOSENTRY_SIG03_REFERENCE_BACKTEST_ENABLED=yes`일 때만 true. SIG01/SIG02 표시 플래그는 독립. DB 쓰기/KIS/토큰 접근 없음.
+- `GET /api/v1/tracked/{tracked_id}/reference-backtest?include_evaluations=false|true`: 해당 등록 종목의 저장 RAW/PARTIAL/nonfinal 일봉만 SELECT. `stored_before_truncation`=전체 일치 행 수, `replay_input_rows`=분석 입력(≤120, 초과 시 `input_truncated=true`). 동일 스냅샷으로 SIG03A readiness + SIG03C stats(내부 1회 SIG03B replay) 계산.
+- 응답은 `reference_only=true`, `analysis_eligible/signal_eligible=false`, `trade_signal=null`, `alert_allowed=false`, 연구 한계 플래그, `change_rate_unit=FRACTION`, Decimal 문자열 변화율, `sample_status` triad, 90일 평가 창 vs 재생 입력 구간 구분. 완료 OK 시 readiness·backtest 모두에서 선행 미완료 모순 코드 제거(품질/안전 blocker 유지). `INVALID_SERIES`는 forward-defer 마커 유지. SIG03A actual sample 필드는 0 유지.
 - 기존 MD07 30/90 차트, SIG01 지표, SIG02 추세 평가 계약 불변. 매매 신호·알림·운영 배포·DB migration·실 KIS 호출은 별도 승인. 상세: `docs/SIG03D_REFERENCE_BACKTEST_UI.md`.

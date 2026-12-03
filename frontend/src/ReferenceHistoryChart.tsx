@@ -9,7 +9,7 @@ import {
 } from "./referenceAssessment";
 import {
   formatRate, groupLabel, loadBacktestCapability, loadReferenceBacktest,
-  readinessStatusLabel, sampleStatusLabel, statsForHorizon,
+  readinessStatusLabel, sampleStatusLabel, shouldApplyBacktestResult, statsForHorizon,
   type BacktestHorizon, type ReferenceBacktest, type StatsGroup,
 } from "./referenceBacktest";
 
@@ -257,7 +257,7 @@ export default function ReferenceHistoryChart({ item, close }: {
     return () => controller.abort();
   }, [item.id, assessmentMode, assessmentCapability, refresh]);
   useEffect(() => {
-    // Instrument switch / mode off: clear prior research result immediately.
+    // Instrument switch / mode off / refresh: clear prior research result immediately.
     setBacktest(null);
     setBacktestError("");
     if (!backtestMode || !backtestCapability) {
@@ -269,7 +269,7 @@ export default function ReferenceHistoryChart({ item, close }: {
     setBacktestLoading(true);
     void loadReferenceBacktest(requestId, controller.signal)
       .then(result => {
-        if (controller.signal.aborted || result.tracked_id !== requestId) return;
+        if (!shouldApplyBacktestResult(requestId, result, controller.signal.aborted)) return;
         setBacktest(result);
       })
       .catch(reason => {
@@ -352,38 +352,40 @@ export default function ReferenceHistoryChart({ item, close }: {
           <p className="real-muted">백테스트 연구 결과가 없습니다.</p>}
         {!backtestLoading && activeBacktest && <div aria-label="참고 백테스트 연구">
           <p className="real-muted">
-            참고 연구 전용 · 실제 체결 수익률 아님 · 비확정 RAW 종가 변화율 · 기업행사·거래일 완전성·당시 가용성 미검증 ·
-            수수료/슬리피지 미포함 · 매매 신호/알림 아님. 관측 스텝 변화율 단위는 분수(FRACTION)이며 표시만 %로 환산합니다.
-            표본 임계 {activeBacktest.min_sample_threshold}건은 통계적 유의성이 아닙니다.
+            참고 연구 전용 · 실제 체결 수익률 아님 · 비확정 RAW 종가 변화율 · 기업행동(배당·분할 등) 미검증 ·
+            거래일 완전성·당시 가용성 미검증 · 배당·수수료·슬리피지 미포함 · 매매 신호/알림 아님.
+            관측일(observation-step) 변화율 단위는 분수(FRACTION)이며 화면만 소수 2자리 %로 반올림합니다.
+            최소 표본 임계 {activeBacktest.min_sample_threshold}건 충족은 통계적 유의성이 아닙니다.
           </p>
           {activeBacktest.backtest.status === "INVALID_SERIES" &&
             <p className="real-error" role="alert">시계열 구조 오류로 연구 통계를 표시하지 않습니다.</p>}
           {activeBacktest.replay_input_rows === 0 &&
             <p className="real-muted">저장된 참고 일봉이 없어 표본이 없습니다.</p>}
           <div className="real-item-values">
-            <span>저장 행 <b>{activeBacktest.readiness.total_stored_count}건</b></span>
+            <span>전체 저장 행 <b>{activeBacktest.stored_before_truncation}건</b></span>
+            <span>분석 입력 행 <b>{activeBacktest.replay_input_rows}건</b></span>
+            <span>스냅샷 내 저장 <b>{activeBacktest.readiness.total_stored_count}건</b></span>
             <span>유효 관측 <b>{activeBacktest.readiness.valid_observation_count}건</b></span>
             <span>창 밖 제외 <b>{activeBacktest.readiness.out_of_window_excluded_count}건</b></span>
             <span>진단 상태 <b>{readinessStatusLabel(activeBacktest.readiness.status)}</b></span>
             <span>분석 기간(90일) <b>{activeBacktest.evaluation_window_start} ~ {activeBacktest.evaluation_window_end}</b></span>
             <span>재생 입력 구간 <b>{activeBacktest.replay_input_start_date ?? "—"} ~ {activeBacktest.replay_input_end_date ?? "—"}</b></span>
-            <span>재생 입력 수 <b>{activeBacktest.replay_input_rows}건</b></span>
             <span>최근 관측일 <b>{activeBacktest.readiness.latest_session_date ?? "—"}</b></span>
             <span>성공 평가 수 <b>{activeBacktest.backtest.successful_scored_cutoff_count}건</b></span>
             {activeBacktest.input_truncated &&
-              <span>입력 절단 <b>최신 120건만 사용 (원본 ≥{activeBacktest.stored_before_truncation})</b></span>}
+              <span>입력 절단 <b>전체 {activeBacktest.stored_before_truncation}건 중 최신 120건만 분석</b></span>}
           </div>
-          <div className="real-filter" role="group" aria-label="관측 스텝 선택">
+          <div className="real-filter" role="group" aria-label="관측일 선택">
             {BACKTEST_HORIZONS.map(horizon =>
               <button type="button" key={horizon} aria-pressed={backtestHorizon === horizon}
                 className={backtestHorizon === horizon ? "active" : ""}
-                onClick={() => setBacktestHorizon(horizon)}>{horizon}스텝</button>)}
+                onClick={() => setBacktestHorizon(horizon)}>{horizon}관측일</button>)}
           </div>
           {BACKTEST_GROUPS.map(group => {
             const row = statsForHorizon(activeBacktest.backtest.stats, backtestHorizon, group);
             if (!row) return null;
             return <div key={group} className="real-item-values" aria-label={groupLabel(group) + " 통계"}>
-              <span>{groupLabel(group)} · {backtestHorizon}스텝</span>
+              <span>{groupLabel(group)} · {backtestHorizon}관측일</span>
               <span>표본 상태 <b>{sampleStatusLabel(row.sample_status)}</b></span>
               <span>완전 표본 <b>{row.sample_count}건</b></span>
               <span>미완 표본 <b>{row.incomplete_count}건</b></span>
