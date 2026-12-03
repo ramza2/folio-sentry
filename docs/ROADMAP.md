@@ -564,5 +564,8 @@ Figma Make 시안 승인 이후에만 `AGENTS.md`와 `docs/API_CONTRACT.md`를 �
 ## MD08C2 long-history collector adapter + persistence (2026-12-03)
 - [x] Default-OFF collector engine on C1: overall-deadline in-flight timeout with cancel + **wait-until-worker-exit** (no flock release while alive); phase budgets declared-only; live HTTPS blocked until C3; continuous progress `hold_lock` across persist+advance; pilot 365d; US BYMD/after-end fail-closed; PriceBar RAW/PARTIAL; `DbCommitProof`/`ConflictFailureRef` — `backend/app/md08_long_history_collector.py`, `docs/MD08C2_COLLECTOR_PERSISTENCE.md`.
 - [x] Synthetic + mock HTTP + cancel-unresponsive/cancel-exception tests; FakeStore ≠ PG; folio_ci PG script (mid-batch new-row rollback, concurrent same-key, collector session_factory replay). Prior Hosted CI green on `8f3b86c`/`d97215e`; re-verify after boundary push.
-- [ ] MD08C3: process hard timeout + real HTTPS adapter + collector CLI/API/ops wiring (C2 alone must not authorize live).
-- [ ] MiniPC 1Y pilot collect; 3Y/5Y / more instruments; SIG03 input-bound extension — each separate explicit approval. No cap relaxation or trade/alert enablement by default.
+- [x] **MD08C2** PR #57 merged `main@e87d8b7` (reported hosted CI success on that lineage).
+
+## MD08C3 collector CLI + HTTPS adapter + process safety (2026-12-03)
+- [x] Default-OFF owner CLI; real KIS HTTPS adapter (allowlist/RAW/pilot/no-redirect/size + phase+overall deadlines); process hard timeout TERM→KILL; MD06 observation (TZ/DST/freshness/own-lock≠MD06); session_factory pilot resolve; runtime env gates; `compose.md08.yml` + host wrapper runbook only — `docs/MD08C3_COLLECTOR_RUNTIME.md`.
+- [ ] Separate owner approval for MiniPC ops wiring / live 1Y pilot; 3Y/5Y / more instruments; SIG03 input-bound extension — each separate. No cap relaxation or trade/alert enablement by default.
