@@ -28,6 +28,8 @@ from app.md08_md06_fs_contract import (
 )
 from app.md08_md06_observation_writer import (
     BackupGuardSnapshot,
+    ObservationWriterError,
+    assert_backup_observation_allows,
     backup_blocks_md08,
 )
 from app.md08_md06_ops_refresh import (
@@ -778,10 +780,15 @@ def assert_linked_snapshot_allows_worker(
         data = json.loads(snapshot.observation_raw.decode("utf-8"))
     except (ValueError, UnicodeError) as exc:
         raise OneshotError("MD08_C4B_OBS_INVALID") from exc
+    if not isinstance(data, dict):
+        raise OneshotError("MD08_C4B_OBS_INVALID")
     for market in ("KR", "US"):
         block = data.get(market)
         if not isinstance(block, dict):
             raise OneshotError("MD08_C4B_OBS_INVALID")
+        for key in ("timer_active", "service_active"):
+            if type(block.get(key)) is not bool:
+                raise OneshotError("MD08_C4B_OBS_INVALID")
         clarity = block.get("clarity")
         if clarity != "KNOWN":
             raise OneshotError("MD08_C4B_MD06_UNCLEAR")
@@ -794,6 +801,12 @@ def assert_linked_snapshot_allows_worker(
                 raise OneshotError("MD08_C4B_MD06_DISABLED_INCONSISTENT")
         elif unit not in {"enabled", "static"}:
             raise OneshotError("MD08_C4B_MD06_UNCLEAR")
+        elif (unit == "enabled" or block["timer_active"]) and block.get("next_fire_at") is None:
+            raise OneshotError("MD08_C4B_MD06_UNCLEAR")
+    try:
+        assert_backup_observation_allows(snapshot.observation_raw, now=now_a)
+    except ObservationWriterError as exc:
+        raise OneshotError(str(exc)) from exc
     try:
         schedule = parse_schedule_bytes(snapshot.schedule_payload)
     except FsContractError as exc:
