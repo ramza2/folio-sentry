@@ -21,14 +21,14 @@ RUN="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
 TAG="foliosentry-md08c5e1:local-$RUN"
 echo "TARGET=$TARGET WORK=$WORK RUN_ID=$RUN"
 snapshot() {
-  git -C "$PROD" rev-parse HEAD
-  git -C "$PROD" status --porcelain --untracked-files=no
+  git -C "$PROD" rev-parse HEAD || return 1
+  git -C "$PROD" status --porcelain --untracked-files=no || return 1
   local ids id
-  ids="$("${D[@]}" ps -a --no-trunc --filter label=com.docker.compose.project=foliosentry-prod --format '{{.ID}}')"
-  test -n "$ids"
+  ids="$("${D[@]}" ps -a --no-trunc --filter label=com.docker.compose.project=foliosentry-prod --format '{{.ID}}')" || return 1
+  test -n "$ids" || return 1
   while IFS= read -r id; do
-    "${D[@]}" container inspect --format '{{.Id}} {{.Image}} {{.State.StartedAt}} {{.RestartCount}}' "$id"
-  done <<< "$ids" | sort
+    "${D[@]}" container inspect --format '{{.Id}} {{.Image}} {{.State.StartedAt}} {{.RestartCount}}' "$id" || exit 1
+  done <<< "$ids" | sort || return 1
   systemctl --user show foliosentry-collect-kr.timer foliosentry-collect-us.timer foliosentry-backup.timer --property=Id,ActiveState,UnitFileState
 }
 # Record operating identities without environment/secret values.
@@ -70,8 +70,10 @@ finish() {
 }
 trap finish EXIT
 test "$(git -C "$PROD" rev-parse HEAD)" = 202d7749413962a7a5831fcbac899f92f2fdea60
-test -z "$(git -C "$PROD" status --porcelain --untracked-files=no)"
-test -z "$("${D[@]}" ps -a --filter label=foliosentry.md08c4b=oneshot -q)"
+tracked_changes="$(git -C "$PROD" status --porcelain --untracked-files=no)"
+test -z "$tracked_changes"
+residual_before="$("${D[@]}" ps -a --filter label=foliosentry.md08c4b=oneshot -q)"
+test -z "$residual_before"
 test "$(realpath -e "$HOME/.local/state")" = "$HOME/.local/state"
 if [ ! -e "$REG" ] && [ ! -L "$REG" ]; then
   mkdir -m 700 "$REG"
@@ -83,7 +85,7 @@ test ! -e "$REG/pending.json" && test ! -L "$REG/pending.json"
 mkdir -m 700 "$WORK/source" "$WORK/scratch"
 ( umask 022; git -C "$WORK/repo" archive "$TARGET" backend | tar -x -C "$WORK/source" )
 python3 -m venv "$WORK/venv"
-"$WORK/venv/bin/python" -m pip --isolated --disable-pip-version-check install "$WORK/source/backend" > "$WORK/venv-install.log" 2>&1
+timeout --kill-after=10s 300s "$WORK/venv/bin/python" -m pip --isolated --disable-pip-version-check install "$WORK/source/backend" > "$WORK/venv-install.log" 2>&1
 echo HOST_VENV_READY
 timeout --kill-after=10s 600s "${D[@]}" build --pull=false \
   --label foliosentry.md08c4b=oneshot \
@@ -114,7 +116,8 @@ from app.md08_md06_observation_writer import (
 from app.md08_md06_ops_refresh import refresh_projection_and_observation
 from app.md08_long_history_planner import md06_collection_window_open
 
-work, revision, run_id, image = Path(sys.argv[1]), *sys.argv[2:]
+work = Path(sys.argv[1])
+revision, run_id, image = sys.argv[2:]
 parent = work / "scratch"
 
 # Read actual systemd unit facts; publish only into a NEW scratch root.
