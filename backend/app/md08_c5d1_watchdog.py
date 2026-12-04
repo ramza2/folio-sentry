@@ -1,0 +1,311 @@
+"""MD08C5-D1: bounded, local Docker supervisor for synthetic scratch only.
+
+Real launcher and live HTTPS remain hard-blocked. Never run this with ops
+mounts. Every mutation is restricted to the full ID returned by docker
+create, with independently verified name/image/run/policy labels.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from datetime import datetime
+import json
+import math
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import time
+from typing import Callable
+
+from app.md08_c4b_oneshot import (
+    LABEL_POLICY, LABEL_PROJECT, LABEL_RUN_ID,
+    MD08C4B_OPS_LAUNCHER_EXECUTION_BLOCKED,
+    OneshotError, build_oneshot_launch_plan, docker_run_argv,
+    hold_common_launcher_flock, load_and_bind_linked_snapshot_for_worker,
+    snapshot_digest, validate_mount_plan, validate_image_digest,
+)
+from app.md08_c4b_harness import (
+    APPROVAL_ID, QUIET, prepare_scratch_workspace, seed_progress_synthetic_sqlite,
+)
+from app.md08_c5c2_host_admission import CLEANUP_RESERVE_SECONDS
+from app.md08_https_adapter import MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED
+
+_CID = re.compile(r"^[0-9a-f]{64}$")
+_REV = re.compile(r"^[0-9a-f]{40}$")
+_RUN = re.compile(r"^[0-9a-f]{32}$")
+DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
+
+
+@dataclass(frozen=True, slots=True)
+class WatchdogEvidence:
+    scratch: str
+    run_id: str
+    image_id: str
+    container_id: str | None
+    exit_code: int | None
+    cleanup_verified: bool
+    synthetic_outcome_seen: bool
+    elapsed_seconds: float
+    reason: str
+
+
+def _local_run(args, timeout):
+    # Do not inherit DOCKER_HOST/CONTEXT/TLS or arbitrary Docker config.
+    return subprocess.run(
+        [*DOCKER, *args], timeout=timeout, check=False,
+        capture_output=True, text=True,
+        env={"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(Path.home())},
+    )
+
+
+def _write_once(path: Path, payload: dict) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        json.dump(payload, stream, sort_keys=True)
+        stream.flush()
+        os.fsync(stream.fileno())
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def _fingerprint(mounts) -> tuple:
+    validate_mount_plan(mounts)
+    paths = (
+        mounts.host_kis_shared, mounts.host_md06_ro, mounts.host_md08_progress,
+        mounts.host_kis_appkey, mounts.host_kis_appsecret,
+    )
+    result = []
+    for path in paths:
+        item = path.lstat()
+        result.append((str(path), item.st_dev, item.st_ino, item.st_mode,
+                       item.st_uid, item.st_gid))
+    if len({(x[1], x[2]) for x in result}) != len(result):
+        raise OneshotError("MD08_C5D_MOUNT_INODE_ALIAS")
+    return tuple(result)
+
+
+def _verify_synthetic_credentials(mounts) -> None:
+    for path, expected in ((mounts.host_kis_appkey, b"synthetic-appkey"),
+                           (mounts.host_kis_appsecret, b"synthetic-appsecret")):
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            item = os.fstat(fd)
+            if (not stat.S_ISREG(item.st_mode) or item.st_nlink != 1
+                    or item.st_uid != os.geteuid() or stat.S_IMODE(item.st_mode) != 0o600
+                    or os.read(fd, 64) != expected):
+                raise OneshotError("MD08_C5D_SYNTHETIC_CREDENTIAL_INVALID")
+        finally:
+            os.close(fd)
+
+
+def _assert_safe_parent(parent: Path) -> None:
+    if not parent.is_absolute() or parent.resolve(strict=True) != parent or not parent.is_dir():
+        raise OneshotError("MD08_C5D_SCRATCH_PARENT_INVALID")
+    home = Path.home().resolve()
+    for forbidden in (home / ".config" / "folio-sentry",
+                      home / ".local" / "state" / "folio-sentry",
+                      home / "folio-sentry"):
+        if parent == forbidden or forbidden in parent.parents:
+            raise OneshotError("MD08_C5D_OPS_SCRATCH_FORBIDDEN")
+
+
+def _container_identity(item: dict, plan, cid: str) -> None:
+    if (item.get("Id") != cid or item.get("Name") != "/" + plan.container_name
+            or item.get("Image") != plan.image_digest
+            or any((item.get("Config", {}).get("Labels") or {}).get(k) != v
+                   for k, v in plan.labels.items())):
+        raise OneshotError("MD08_C5D_CONTAINER_IDENTITY_MISMATCH")
+
+
+def _assert_container_policy(item: dict, plan) -> None:
+    host = item.get("HostConfig") or {}
+    config = item.get("Config") or {}
+    if (host.get("NetworkMode") != "none" or host.get("Privileged") is not False
+            or host.get("ReadonlyRootfs") is not True or host.get("Init") is not False
+            or host.get("CapDrop") != ["ALL"] or host.get("PortBindings")
+            or host.get("PidMode") == "host" or host.get("IpcMode") == "host"
+            or host.get("RestartPolicy", {}).get("Name") != "no"
+            or config.get("User") != plan.user
+            or config.get("Entrypoint") != ["python", "-m", "app.md08_c4b_entrypoint"]):
+        raise OneshotError("MD08_C5D_CONTAINER_POLICY_MISMATCH")
+    m = plan.mounts
+    expected = {
+        str(m.container_kis_state): (str(m.host_kis_shared), True),
+        str(m.container_md06_ro): (str(m.host_md06_ro), False),
+        str(m.container_md08_progress): (str(m.host_md08_progress), True),
+        str(m.container_kis_appkey): (str(m.host_kis_appkey), False),
+        str(m.container_kis_appsecret): (str(m.host_kis_appsecret), False),
+    }
+    actual = {}
+    for mount in item.get("Mounts") or []:
+        dest = mount.get("Destination")
+        if mount.get("Type") == "tmpfs" and dest == "/tmp":
+            continue
+        if mount.get("Type") != "bind" or dest in actual:
+            raise OneshotError("MD08_C5D_CONTAINER_MOUNT_MISMATCH")
+        actual[dest] = (mount.get("Source"), mount.get("RW"))
+    if actual != expected:
+        raise OneshotError("MD08_C5D_CONTAINER_MOUNT_MISMATCH")
+
+
+def execute_supervised_synthetic(
+    *, parent: Path, image_id: str, expected_revision: str, run_id: str,
+    hard_timeout_seconds: float = 30.0, now: datetime = QUIET,
+    runner: Callable = _local_run, mono_clock: Callable[[], float] = time.monotonic,
+) -> WatchdogEvidence:
+    """Create a fresh scratch workspace and supervise one synthetic worker.
+
+    Image is prebuilt, pinned by ID and labeled for this exact run/revision.
+    Unknown create result is never cleaned by name. Leave durable evidence
+    for manual reconciliation. Docker daemon unavailability is not absence.
+    No image deletion, automatic retry, production mount or live network.
+    """
+    if not MD08C4B_OPS_LAUNCHER_EXECUTION_BLOCKED or MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED:
+        raise OneshotError("MD08_C5D_OFFLINE_GATE_INVALID")
+    validate_image_digest(image_id)
+    if not _REV.fullmatch(expected_revision) or not _RUN.fullmatch(run_id):
+        raise OneshotError("MD08_C5D_RUN_IDENTITY_INVALID")
+    _assert_safe_parent(parent)
+    root, mounts, _ = prepare_scratch_workspace(parent, now=now)
+    seed_progress_synthetic_sqlite(mounts.host_md08_progress)
+    plan = build_oneshot_launch_plan(
+        image_digest=image_id, approval_id=APPROVAL_ID, mounts=mounts,
+        hard_timeout_seconds=hard_timeout_seconds, run_id=run_id,
+        network_mode="none",
+    )
+    cid = None
+    exit_code = None
+    cleanup = False
+    outcome = False
+    reason = "MD08_C5D_NOT_STARTED"
+    started = mono_clock()
+    deadline = started + plan.run_budget_seconds
+    launch_deadline = deadline - CLEANUP_RESERVE_SECONDS
+    intent = root / "watchdog-intent.json"
+    evidence_path = root / "watchdog-result.json"
+
+    def call(args, *, until=deadline, cap=5.0):
+        remaining = until - mono_clock()
+        if not math.isfinite(remaining) or remaining <= 0:
+            raise OneshotError("MD08_C5D_WATCHDOG_DEADLINE")
+        try:
+            return runner(args, min(remaining, cap))
+        except subprocess.TimeoutExpired as exc:
+            raise OneshotError("MD08_C5D_DOCKER_TIMEOUT") from exc
+        except OSError as exc:
+            raise OneshotError("MD08_C5D_DOCKER_UNAVAILABLE") from exc
+
+    def checked(args, **kwargs):
+        result = call(args, **kwargs)
+        if result.returncode != 0:
+            raise OneshotError("MD08_C5D_DOCKER_COMMAND_FAILED")
+        return result.stdout or ""
+
+    def inspect(ref, *, image=False, until=deadline):
+        args = ["image", "inspect", ref] if image else ["container", "inspect", ref]
+        try:
+            rows = json.loads(checked(args, until=until))
+            if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+                raise ValueError
+            return rows[0]
+        except (ValueError, TypeError) as exc:
+            raise OneshotError("MD08_C5D_INSPECT_INVALID") from exc
+
+    def list_run(*, until=deadline):
+        raw = checked(["ps", "-a", "--no-trunc", "--filter",
+                       f"label={LABEL_RUN_ID}={run_id}", "--format", "{{.ID}}"],
+                      until=until)
+        ids = raw.splitlines()
+        if any(not _CID.fullmatch(x) for x in ids):
+            raise OneshotError("MD08_C5D_RESIDUAL_QUERY_INVALID")
+        return ids
+
+    with hold_common_launcher_flock(mounts.host_md08_progress):
+        try:
+            pinned = _fingerprint(mounts)
+            _verify_synthetic_credentials(mounts)
+            image = inspect(image_id, image=True, until=launch_deadline)
+            labels = image.get("Config", {}).get("Labels") or {}
+            if (image.get("Id") != image_id
+                    or labels.get(LABEL_PROJECT) != "oneshot"
+                    or labels.get(LABEL_RUN_ID) != run_id
+                    or labels.get(LABEL_POLICY) != plan.labels[LABEL_POLICY]
+                    or labels.get("org.opencontainers.image.revision") != expected_revision
+                    or image.get("Config", {}).get("Entrypoint") !=
+                    ["python", "-m", "app.md08_c4b_entrypoint"]):
+                raise OneshotError("MD08_C5D_IMAGE_IDENTITY_MISMATCH")
+            if list_run(until=launch_deadline):
+                raise OneshotError("MD08_C5D_RESIDUAL_RUN_BLOCKED")
+            snap = load_and_bind_linked_snapshot_for_worker(
+                projection_dir=mounts.host_md06_ro, kis_shared_dir=mounts.host_kis_shared,
+                now=now, run_budget_seconds=plan.run_budget_seconds,
+            )
+            digest = snapshot_digest(snap)
+            argv = docker_run_argv(
+                plan, linked_snapshot_digest=digest, allow_synthetic_harness=True,
+                synthetic_wall_clock=now.isoformat(),
+            )
+            # Separate create/start; the known ID is retained even if the
+            # attached client is killed. No --rm or remote image pull.
+            create_args = ["create", "--pull=never", "--init=false"] + [
+                x for x in argv[2:] if x != "--rm"
+            ]
+            if _fingerprint(mounts) != pinned:
+                raise OneshotError("MD08_C5D_MOUNT_IDENTITY_CHANGED")
+            _write_once(intent, {"run_id": run_id, "image_id": image_id,
+                                 "name": plan.container_name, "revision": expected_revision})
+            raw_id = checked(create_args, until=launch_deadline).strip()
+            if not _CID.fullmatch(raw_id):
+                raise OneshotError("MD08_C5D_CREATE_ID_UNKNOWN")
+            cid = raw_id
+            item = inspect(cid, until=launch_deadline)
+            _container_identity(item, plan, cid)
+            _assert_container_policy(item, plan)
+            if item.get("State", {}).get("Status") != "created":
+                raise OneshotError("MD08_C5D_CONTAINER_STATE_INVALID")
+            if _fingerprint(mounts) != pinned:
+                raise OneshotError("MD08_C5D_MOUNT_IDENTITY_CHANGED")
+            _verify_synthetic_credentials(mounts)
+            load_and_bind_linked_snapshot_for_worker(
+                projection_dir=mounts.host_md06_ro, kis_shared_dir=mounts.host_kis_shared,
+                now=now, run_budget_seconds=plan.run_budget_seconds, expected_digest=digest,
+            )
+            # Bound the attached client; cleanup always targets a verified
+            # ID, even when timeout leaves the daemon-side container alive.
+            run = call(["start", "-a", cid], until=launch_deadline, cap=plan.run_budget_seconds)
+            exit_code = run.returncode
+            outcome = any(line.startswith("MD08C3_STATUS=EMPTY_ADVANCED_UNVERIFIED ")
+                          and line.endswith("SYNTHETIC=yes")
+                          for line in (run.stdout or "").splitlines())
+            state = inspect(cid, until=launch_deadline).get("State", {})
+            if state.get("Status") != "exited" or state.get("ExitCode") != exit_code:
+                raise OneshotError("MD08_C5D_CONTAINER_EXIT_UNVERIFIED")
+            reason = "PASS" if exit_code == 0 and outcome else "MD08_C5D_WORKER_FAILED"
+        except OneshotError as exc:
+            reason = str(exc)
+        finally:
+            if cid is not None:
+                try:
+                    item = inspect(cid)
+                    _container_identity(item, plan, cid)
+                    status = item.get("State", {}).get("Status")
+                    cmd = ["rm", cid] if status in ("created", "exited") else ["rm", "-f", cid]
+                    checked(cmd)
+                    # Verify using a successful full-ID query, not an
+                    # arbitrary nonzero inspect response or short prefix.
+                    remaining = checked(["ps", "-a", "--no-trunc", "--format", "{{.ID}}"]).splitlines()
+                    if any(not _CID.fullmatch(x) for x in remaining) or cid in remaining or list_run():
+                        raise OneshotError("MD08_C5D_RESIDUAL_CONTAINER")
+                    cleanup = True
+                except OneshotError:
+                    reason = "MD08_C5D_CLEANUP_REVIEW_REQUIRED"
+            evidence = WatchdogEvidence(
+                str(root), run_id, image_id, cid, exit_code, cleanup, outcome,
+                mono_clock() - started, reason,
+            )
+            _write_once(evidence_path, asdict(evidence))
+    return evidence
