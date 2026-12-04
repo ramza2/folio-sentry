@@ -692,61 +692,233 @@ def RUN_ID_SAFE(run_id: str) -> bool:
     return RUN_ID_RE.fullmatch(run_id) is not None
 
 
+def _docker_ids_match(expected: str, actual: str) -> bool:
+    left = expected.strip().removeprefix("sha256:")
+    right = actual.strip().removeprefix("sha256:")
+    if not left or not right:
+        return False
+    return left == right or left.startswith(right) or right.startswith(left)
+
+
+def _docker_not_found(proc: subprocess.CompletedProcess[str]) -> bool:
+    blob = f"{proc.stdout or ''}{proc.stderr or ''}"
+    return "No such" in blob
+
+
+def _inspect_container_identity(ref: str) -> tuple[str, str, str, str]:
+    """Return (full_id, name, project_label, run_id_label) or raise."""
+    proc = subprocess.run(
+        [
+            "docker", "inspect", ref, "--format",
+            "{{.Id}}|{{.Name}}|"
+            f"{{{{index .Config.Labels \"{LABEL_PROJECT}\"}}}}|"
+            f"{{{{index .Config.Labels \"{LABEL_RUN_ID}\"}}}}",
+        ],
+        check=False, capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        if _docker_not_found(proc):
+            raise OneshotError("MD08_C4B_CLEANUP_CONTAINER_ABSENT")
+        raise OneshotError("MD08_C4B_CLEANUP_CONTAINER_INSPECT_FAILED")
+    parts = (proc.stdout or "").strip().split("|")
+    if len(parts) != 4 or not parts[0].startswith("sha256:"):
+        raise OneshotError("MD08_C4B_CLEANUP_CONTAINER_INSPECT_FAILED")
+    full_id, name, project, rid = parts
+    return full_id, name.lstrip("/"), project, rid
+
+
+def _inspect_image_identity(ref: str) -> tuple[str, str, str]:
+    """Return (full_id, project_label, run_id_label) or raise."""
+    proc = subprocess.run(
+        [
+            "docker", "image", "inspect", ref, "--format",
+            "{{.Id}}|"
+            f"{{{{index .Config.Labels \"{LABEL_PROJECT}\"}}}}|"
+            f"{{{{index .Config.Labels \"{LABEL_RUN_ID}\"}}}}",
+        ],
+        check=False, capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        if _docker_not_found(proc):
+            raise OneshotError("MD08_C4B_CLEANUP_IMAGE_ABSENT")
+        raise OneshotError("MD08_C4B_CLEANUP_IMAGE_INSPECT_FAILED")
+    parts = (proc.stdout or "").strip().split("|")
+    if len(parts) != 3 or not parts[0].startswith("sha256:"):
+        raise OneshotError("MD08_C4B_CLEANUP_IMAGE_INSPECT_FAILED")
+    return parts[0], parts[1], parts[2]
+
+
+def _assert_cleanup_labels(*, project: str, labeled_run_id: str, run_id: str) -> None:
+    if project != "oneshot" or labeled_run_id != run_id:
+        raise OneshotError("MD08_C4B_CLEANUP_LABEL_MISMATCH")
+
+
+def _assert_container_gone(full_id: str) -> None:
+    proc = subprocess.run(
+        ["docker", "inspect", full_id, "--format", "{{.Id}}"],
+        check=False, capture_output=True, text=True,
+    )
+    if proc.returncode == 0:
+        raise OneshotError("MD08_C4B_CLEANUP_CONTAINER_RESIDUAL")
+    if not _docker_not_found(proc):
+        raise OneshotError("MD08_C4B_CLEANUP_CONTAINER_VERIFY_FAILED")
+
+
+def _assert_image_gone(ref: str) -> None:
+    proc = subprocess.run(
+        ["docker", "image", "inspect", ref, "--format", "{{.Id}}"],
+        check=False, capture_output=True, text=True,
+    )
+    if proc.returncode == 0:
+        raise OneshotError("MD08_C4B_CLEANUP_IMAGE_RESIDUAL")
+    if not _docker_not_found(proc):
+        raise OneshotError("MD08_C4B_CLEANUP_IMAGE_VERIFY_FAILED")
+
+
 def cleanup_synthetic_docker_assets(
     *,
     run_id: str,
     container_name: str,
+    container_id: str | None = None,
     image_id: str | None = None,
     image_tag: str | None = None,
 ) -> list[str]:
-    """Remove only assets matching this run's unique name/labels."""
+    """Remove only assets whose ID/name/run_id/labels all match this run.
+
+    Never deletes by container name alone. Identity mismatch or inspect
+    failure refuses deletion and raises OneshotError (explicit FAIL).
+    """
+    if not RUN_ID_SAFE(run_id):
+        raise OneshotError("MD08_C4B_CLEANUP_RUN_ID_INVALID")
+    if not container_name or not isinstance(container_name, str):
+        raise OneshotError("MD08_C4B_CLEANUP_CONTAINER_NAME_INVALID")
+
     notes: list[str] = []
-    # Prefer label filter so we never touch ops containers.
     listed = subprocess.run(
-        docker_ps_label_filter_argv(run_id=run_id) + ["--format", "{{.ID}} {{.Names}}"],
+        docker_ps_label_filter_argv(run_id=run_id) + ["--format", "{{.ID}}"],
         check=False, capture_output=True, text=True,
     )
-    for line in (listed.stdout or "").splitlines():
-        parts = line.strip().split()
-        if not parts:
-            continue
-        cid = parts[0]
-        name = parts[1] if len(parts) > 1 else ""
-        if name and name != container_name and not name.startswith(container_name):
-            # Extra safety: only rm if name matches planned container.
-            if container_name not in name:
-                notes.append(f"SKIP_FOREIGN={name}")
+    if listed.returncode != 0:
+        raise OneshotError("MD08_C4B_CLEANUP_PS_FAILED")
+
+    short_ids = [
+        line.strip() for line in (listed.stdout or "").splitlines() if line.strip()
+    ]
+    verified_containers: list[str] = []
+    for short_id in short_ids:
+        try:
+            full_id, name, project, labeled_rid = _inspect_container_identity(short_id)
+        except OneshotError as exc:
+            if str(exc) == "MD08_C4B_CLEANUP_CONTAINER_ABSENT":
+                notes.append(f"CONTAINER_ALREADY_ABSENT={short_id}")
                 continue
-        subprocess.run(["docker", "rm", "-f", cid], check=False, capture_output=True)
-        notes.append(f"RM_CONTAINER={cid}")
-    # Also force-rm by exact name if still present (e.g. created but not labeled yet).
-    subprocess.run(["docker", "rm", "-f", container_name], check=False, capture_output=True)
-    if image_tag:
+            raise
+        _assert_cleanup_labels(
+            project=project, labeled_run_id=labeled_rid, run_id=run_id,
+        )
+        if name != container_name:
+            raise OneshotError("MD08_C4B_CLEANUP_CONTAINER_NAME_MISMATCH")
+        if container_id and not _docker_ids_match(container_id, full_id):
+            raise OneshotError("MD08_C4B_CLEANUP_CONTAINER_ID_MISMATCH")
+        verified_containers.append(full_id)
+
+    if container_id and not verified_containers:
+        # Expected ID was given but label filter found nothing: refuse
+        # name-based deletion; only accept absence or exact labeled match.
+        try:
+            full_id, name, project, labeled_rid = _inspect_container_identity(
+                container_id,
+            )
+        except OneshotError as exc:
+            if str(exc) == "MD08_C4B_CLEANUP_CONTAINER_ABSENT":
+                notes.append(f"CONTAINER_ALREADY_ABSENT={container_id[:19]}")
+            else:
+                raise
+        else:
+            _assert_cleanup_labels(
+                project=project, labeled_run_id=labeled_rid, run_id=run_id,
+            )
+            if name != container_name:
+                raise OneshotError("MD08_C4B_CLEANUP_CONTAINER_NAME_MISMATCH")
+            if not _docker_ids_match(container_id, full_id):
+                raise OneshotError("MD08_C4B_CLEANUP_CONTAINER_ID_MISMATCH")
+            verified_containers.append(full_id)
+
+    for full_id in verified_containers:
+        removed = subprocess.run(
+            ["docker", "rm", "-f", full_id],
+            check=False, capture_output=True, text=True,
+        )
+        if removed.returncode != 0 and not _docker_not_found(removed):
+            raise OneshotError("MD08_C4B_CLEANUP_CONTAINER_RM_FAILED")
+        _assert_container_gone(full_id)
+        notes.append(f"RM_CONTAINER={full_id}")
+
+    # Image: require inspectable ID + exact oneshot/run_id labels before rmi.
+    # Never rmi a tag without confirming it resolves to the expected labeled ID.
+    image_ref_for_delete: str | None = None
+    if image_tag or image_id:
+        resolved_id: str | None = None
+        if image_tag:
+            try:
+                tag_id, project, labeled_rid = _inspect_image_identity(image_tag)
+            except OneshotError as exc:
+                if str(exc) == "MD08_C4B_CLEANUP_IMAGE_ABSENT":
+                    notes.append(f"IMAGE_TAG_ABSENT={image_tag}")
+                    tag_id = None
+                else:
+                    raise
+            if tag_id is not None:
+                _assert_cleanup_labels(
+                    project=project, labeled_run_id=labeled_rid, run_id=run_id,
+                )
+                if image_id and not _docker_ids_match(image_id, tag_id):
+                    raise OneshotError("MD08_C4B_CLEANUP_IMAGE_ID_MISMATCH")
+                resolved_id = tag_id
+        if image_id and resolved_id is None:
+            try:
+                id_only, project, labeled_rid = _inspect_image_identity(image_id)
+            except OneshotError as exc:
+                if str(exc) == "MD08_C4B_CLEANUP_IMAGE_ABSENT":
+                    notes.append(f"IMAGE_ID_ABSENT={image_id[:19]}")
+                    id_only = None
+                else:
+                    raise
+            if id_only is not None:
+                _assert_cleanup_labels(
+                    project=project, labeled_run_id=labeled_rid, run_id=run_id,
+                )
+                if image_tag:
+                    # Tag missing/mismatched while labeled ID remains: still bound
+                    # to this run — delete by verified ID only.
+                    if not _docker_ids_match(image_id, id_only):
+                        raise OneshotError("MD08_C4B_CLEANUP_IMAGE_ID_MISMATCH")
+                resolved_id = id_only
+        elif image_id and resolved_id is not None:
+            if not _docker_ids_match(image_id, resolved_id):
+                raise OneshotError("MD08_C4B_CLEANUP_IMAGE_ID_MISMATCH")
+        image_ref_for_delete = resolved_id
+
+    if image_ref_for_delete:
         rmi = subprocess.run(
-            ["docker", "rmi", "-f", image_tag],
+            ["docker", "rmi", "-f", image_ref_for_delete],
             check=False, capture_output=True, text=True,
         )
-        notes.append(f"RMI_TAG={image_tag}:rc={rmi.returncode}")
-    if image_id:
-        # Only remove if still present and labeled for this project.
-        labels = subprocess.run(
-            [
-                "docker", "image", "inspect", image_id,
-                "--format",
-                "{{index .Config.Labels \"foliosentry.md08c4b\"}}|"
-                "{{index .Config.Labels \"foliosentry.md08c4b.run_id\"}}",
-            ],
-            check=False, capture_output=True, text=True,
-        )
-        lab = (labels.stdout or "").strip()
-        if labels.returncode == 0 and lab.startswith("oneshot|") and run_id in lab:
-            rmi2 = subprocess.run(
-                ["docker", "rmi", "-f", image_id],
+        if rmi.returncode != 0 and not _docker_not_found(rmi):
+            raise OneshotError("MD08_C4B_CLEANUP_IMAGE_RMI_FAILED")
+        _assert_image_gone(image_ref_for_delete)
+        if image_tag:
+            tag_check = subprocess.run(
+                ["docker", "image", "inspect", image_tag, "--format", "{{.Id}}"],
                 check=False, capture_output=True, text=True,
             )
-            notes.append(f"RMI_ID={image_id[:19]}:rc={rmi2.returncode}")
-        elif labels.returncode == 0:
-            notes.append("RMI_SKIP_LABEL_MISMATCH")
+            if tag_check.returncode == 0:
+                raise OneshotError("MD08_C4B_CLEANUP_IMAGE_RESIDUAL")
+            if not _docker_not_found(tag_check):
+                raise OneshotError("MD08_C4B_CLEANUP_IMAGE_VERIFY_FAILED")
+        notes.append(f"RMI_ID={image_ref_for_delete}")
+
+    notes.append("CLEANUP_OK")
     return notes
 
 
@@ -851,6 +1023,7 @@ def execute_synthetic_docker_collect(
         cleanup_notes = cleanup_synthetic_docker_assets(
             run_id=run_id,
             container_name=plan.container_name,
+            container_id=container_id or None,
             image_id=image_id,
             image_tag=image_tag,
         )

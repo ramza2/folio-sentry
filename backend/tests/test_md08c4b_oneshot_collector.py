@@ -16,6 +16,7 @@ from app.md08_c4b_harness import (
     HARNESS_CASES,
     assert_harness_invariants,
     build_synthetic_docker_procedure,
+    cleanup_synthetic_docker_assets,
     cloud_na_case_ids,
     cloud_unit_pass_case_ids,
     mini_pc_procedure_lines,
@@ -610,3 +611,189 @@ def test_docker_ps_filter_labels():
     rid = new_run_id()
     argv2 = docker_ps_label_filter_argv(run_id=rid)
     assert f"label={LABEL_RUN_ID}={rid}" in " ".join(argv2)
+
+
+def _completed(rc: int = 0, stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess:
+    return subprocess.CompletedProcess(args=[], returncode=rc, stdout=stdout, stderr=stderr)
+
+
+def test_cleanup_never_rms_by_name_alone(monkeypatch):
+    """Name-only docker rm -f fallback is gone; absent labeled set → no rm."""
+    run_id = "a" * 16
+    name = f"foliosentry-md08-collector-{run_id[:12]}"
+    foreign_name = "foliosentry-backend"
+    calls: list[list[str]] = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        cmd = list(argv)
+        if cmd[:3] == ["docker", "ps", "-a"]:
+            return _completed(0, stdout="")
+        if cmd[:2] == ["docker", "rm"]:
+            raise AssertionError(f"unexpected rm: {cmd}")
+        if cmd[:2] == ["docker", "rmi"]:
+            raise AssertionError(f"unexpected rmi: {cmd}")
+        return _completed(1, stderr="No such object")
+
+    monkeypatch.setattr("app.md08_c4b_harness.subprocess.run", fake_run)
+    notes = cleanup_synthetic_docker_assets(
+        run_id=run_id,
+        container_name=name,
+    )
+    assert "CLEANUP_OK" in notes
+    assert not any(c[:2] == ["docker", "rm"] for c in calls)
+    assert not any(foreign_name in c for c in calls)
+    assert not any(name in c and c[:2] == ["docker", "rm"] for c in calls)
+
+
+def test_cleanup_refuses_foreign_image_tag(monkeypatch):
+    """Tag with wrong labels must FAIL closed without rmi."""
+    run_id = "b" * 16
+    name = f"foliosentry-md08-collector-{run_id[:12]}"
+    foreign_tag = "foliosentry-backend:latest"
+    foreign_id = "sha256:" + ("1" * 64)
+    expected_id = "sha256:" + ("2" * 64)
+    calls: list[list[str]] = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        cmd = list(argv)
+        if cmd[:3] == ["docker", "ps", "-a"]:
+            return _completed(0, stdout="")
+        if cmd[:3] == ["docker", "image", "inspect"] and foreign_tag in cmd:
+            return _completed(0, stdout=f"{foreign_id}|other|{run_id}\n")
+        if cmd[:2] == ["docker", "rmi"]:
+            raise AssertionError(f"rmi must not run for foreign tag: {cmd}")
+        return _completed(1, stderr="No such object")
+
+    monkeypatch.setattr("app.md08_c4b_harness.subprocess.run", fake_run)
+    with pytest.raises(OneshotError, match="MD08_C4B_CLEANUP_LABEL_MISMATCH"):
+        cleanup_synthetic_docker_assets(
+            run_id=run_id,
+            container_name=name,
+            image_id=expected_id,
+            image_tag=foreign_tag,
+        )
+    assert not any(c[:2] == ["docker", "rmi"] for c in calls)
+
+
+def test_cleanup_refuses_image_id_mismatch(monkeypatch):
+    run_id = "c" * 16
+    name = f"foliosentry-md08-collector-{run_id[:12]}"
+    tag = f"foliosentry-md08c4b-synth:local-{run_id[:12]}"
+    tag_id = "sha256:" + ("3" * 64)
+    expected_id = "sha256:" + ("4" * 64)
+    calls: list[list[str]] = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        cmd = list(argv)
+        if cmd[:3] == ["docker", "ps", "-a"]:
+            return _completed(0, stdout="")
+        if cmd[:3] == ["docker", "image", "inspect"] and tag in cmd:
+            return _completed(0, stdout=f"{tag_id}|oneshot|{run_id}\n")
+        if cmd[:2] == ["docker", "rmi"]:
+            raise AssertionError(f"rmi must not run on id mismatch: {cmd}")
+        return _completed(1, stderr="No such object")
+
+    monkeypatch.setattr("app.md08_c4b_harness.subprocess.run", fake_run)
+    with pytest.raises(OneshotError, match="MD08_C4B_CLEANUP_IMAGE_ID_MISMATCH"):
+        cleanup_synthetic_docker_assets(
+            run_id=run_id,
+            container_name=name,
+            image_id=expected_id,
+            image_tag=tag,
+        )
+    assert not any(c[:2] == ["docker", "rmi"] for c in calls)
+
+
+def test_cleanup_refuses_container_name_mismatch(monkeypatch):
+    run_id = "d" * 16
+    expected_name = f"foliosentry-md08-collector-{run_id[:12]}"
+    wrong_name = f"foliosentry-md08-collector-{'e' * 12}"
+    short = "abc123def456"
+    full = "sha256:" + ("a" * 64)
+    calls: list[list[str]] = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        cmd = list(argv)
+        if cmd[:3] == ["docker", "ps", "-a"]:
+            return _completed(0, stdout=f"{short}\n")
+        if cmd[:2] == ["docker", "inspect"] and short in cmd:
+            return _completed(
+                0, stdout=f"{full}|/{wrong_name}|oneshot|{run_id}\n",
+            )
+        if cmd[:2] == ["docker", "rm"]:
+            raise AssertionError(f"rm must not run on name mismatch: {cmd}")
+        return _completed(1, stderr="No such object")
+
+    monkeypatch.setattr("app.md08_c4b_harness.subprocess.run", fake_run)
+    with pytest.raises(OneshotError, match="MD08_C4B_CLEANUP_CONTAINER_NAME_MISMATCH"):
+        cleanup_synthetic_docker_assets(
+            run_id=run_id,
+            container_name=expected_name,
+        )
+    assert not any(c[:2] == ["docker", "rm"] for c in calls)
+
+
+def test_cleanup_verified_ids_only_and_confirms_gone(monkeypatch):
+    run_id = "f" * 16
+    name = f"foliosentry-md08-collector-{run_id[:12]}"
+    short = "feedfacedead"
+    full_cid = "sha256:" + ("f" * 64)
+    image_id = "sha256:" + ("9" * 64)
+    tag = f"foliosentry-md08c4b-synth:local-{run_id[:12]}"
+    calls: list[list[str]] = []
+    containers = {short, full_cid}
+    images = {tag, image_id}
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        cmd = list(argv)
+        joined = " ".join(cmd)
+        if cmd[:3] == ["docker", "ps", "-a"]:
+            alive = [s for s in (short,) if s in containers]
+            return _completed(0, stdout=("\n".join(alive) + ("\n" if alive else "")))
+        if cmd[:2] == ["docker", "inspect"]:
+            ref = cmd[2]
+            if ref not in containers and ref != short:
+                return _completed(1, stderr="Error: No such object")
+            if "index .Config.Labels" in joined:
+                return _completed(
+                    0, stdout=f"{full_cid}|/{name}|oneshot|{run_id}\n",
+                )
+            if full_cid not in containers:
+                return _completed(1, stderr="Error: No such object")
+            return _completed(0, stdout=f"{full_cid}\n")
+        if cmd[:2] == ["docker", "rm"] and cmd[-1] == full_cid:
+            containers.discard(short)
+            containers.discard(full_cid)
+            return _completed(0, stdout=full_cid)
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            ref = cmd[3]
+            if ref not in images:
+                return _completed(1, stderr="Error: No such image")
+            if "index .Config.Labels" in joined:
+                return _completed(0, stdout=f"{image_id}|oneshot|{run_id}\n")
+            return _completed(0, stdout=f"{image_id}\n")
+        if cmd[:2] == ["docker", "rmi"] and cmd[-1] == image_id:
+            images.discard(image_id)
+            images.discard(tag)
+            return _completed(0)
+        raise AssertionError(f"unexpected docker call: {cmd}")
+
+    monkeypatch.setattr("app.md08_c4b_harness.subprocess.run", fake_run)
+    notes = cleanup_synthetic_docker_assets(
+        run_id=run_id,
+        container_name=name,
+        container_id=full_cid,
+        image_id=image_id,
+        image_tag=tag,
+    )
+    assert "CLEANUP_OK" in notes
+    assert any(c == ["docker", "rm", "-f", full_cid] for c in calls)
+    assert any(c == ["docker", "rmi", "-f", image_id] for c in calls)
+    assert not any(c[:2] == ["docker", "rm"] and name in c for c in calls)
+    assert not any(c[:2] == ["docker", "rmi"] and tag in c for c in calls)
+    assert not containers and not images

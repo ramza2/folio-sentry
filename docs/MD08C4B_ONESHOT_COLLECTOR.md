@@ -45,8 +45,11 @@ Related: `docs/MD08C4A_RUNTIME_WIRING.md`.
 2. Unique image tag/labels `foliosentry.md08c4b=*`.
 3. `network=none`, dummy 0600 credentials, RO projection + RW kis-shared/progress.
 4. Fixed `SYNTHETIC_WALL_CLOCK` shared host→PID1→worker.
-5. One successful synthetic collect-window; cleanup by label/name/ID only.
-6. Negative: missing clock, digest mismatch, SQLite missing, synthetic+ops-live mix.
+5. One successful synthetic collect-window; cleanup only after container/image
+   ID + exact name + `foliosentry.md08c4b`/`run_id` label match (no name-only
+   `docker rm -f`); mismatch/inspect failure → explicit FAIL; residual check.
+6. Negative: missing clock, digest mismatch, SQLite missing, synthetic+ops-live mix;
+   mocked cleanup rejects foreign tag/name and never deletes unverified assets.
 
 ## Explicit non-goals
 
