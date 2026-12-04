@@ -289,3 +289,20 @@ def test_nonisolated_network_denied_in_plan_and_argv(tmp_path):
     plan = build_oneshot_launch_plan(**kwargs)
     with pytest.raises(OneshotError, match="MD08_C5D2_LIVE_NETWORK_BLOCKED"):
         docker_run_argv(replace(plan, network_mode="bridge"), linked_snapshot_digest="a" * 64)
+
+
+def test_prior_oneshot_residual_blocks_new_create(tmp_path):
+    runner = Docker()
+    runner.item = {"Id": CID}
+    result = _run(tmp_path, runner)
+    assert result.reason == "MD08_C5D_RESIDUAL_RUN_BLOCKED"
+    assert not any(c[0] in ("create", "start", "rm") for c in runner.commands)
+
+
+def test_missing_registry_fails_without_provisioning(tmp_path, monkeypatch):
+    missing = tmp_path / "absent-registry"
+    monkeypatch.setattr(watchdog, "_registry_root", lambda: missing)
+    runner = Docker()
+    with pytest.raises(OneshotError, match="MD08_C5D2_REGISTRY_UNAVAILABLE"):
+        _run(tmp_path, runner)
+    assert not missing.exists() and runner.commands == []
