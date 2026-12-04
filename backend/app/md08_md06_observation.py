@@ -605,6 +605,7 @@ class Md06RealtimeScheduleProvider:
         now = _require_aware(self._now())
         generation_payloads: dict[str, bytes] | None = None
         linked_facts: tuple[SystemdTimerFacts, SystemdTimerFacts] | None = None
+        linked_snapshot = None
         # A bound worker revalidates the same digest on every observation.
         # Never mix a verified generation with a later observation file read.
         if self._split_schedule and self._require_config:
@@ -646,6 +647,7 @@ class Md06RealtimeScheduleProvider:
                         snapshot.observation_raw, now=now,
                         max_age=self._observation_max_age,
                     )
+                    linked_snapshot = snapshot
                 else:
                     # Explicit injected facts keep the existing test contract.
                     generation = read_projection_generation(self._schedule_dir, now=now)
@@ -751,7 +753,19 @@ class Md06RealtimeScheduleProvider:
                 next_timer_fire_at=next_fire,
             )
 
-        return one("KR", kr_facts, kr_targets), one("US", us_facts, us_targets)
+        result = one("KR", kr_facts, kr_targets), one("US", us_facts, us_targets)
+        if linked_snapshot is not None:
+            # Publisher invalidates the old link before changing any payloads.
+            # Detect refresh during target-count/lock/status evaluation without
+            # substituting later-generation facts into this result.
+            from app.md08_md06_ops_refresh import OpsRefreshError, read_ops_link
+
+            try:
+                if read_ops_link(self._dir) != linked_snapshot.ops_link:
+                    return self._unclear("KR", now), self._unclear("US", now)
+            except (OpsRefreshError, OSError):
+                return self._unclear("KR", now), self._unclear("US", now)
+        return result
 
     def __call__(self) -> tuple[Md06ScheduleInput, Md06ScheduleInput]:
         return self.observe()
