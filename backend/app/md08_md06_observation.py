@@ -647,6 +647,17 @@ class Md06RealtimeScheduleProvider:
                         snapshot.observation_raw, now=now,
                         max_age=self._observation_max_age,
                     )
+                    from app.md08_md06_observation_writer import (
+                        ObservationWriterError,
+                        assert_backup_observation_allows,
+                    )
+                    try:
+                        assert_backup_observation_allows(
+                            snapshot.observation_raw, now=now,
+                            max_age=self._observation_max_age,
+                        )
+                    except ObservationWriterError:
+                        return self._unclear("KR", now), self._unclear("US", now)
                     linked_snapshot = snapshot
                 else:
                     # Explicit injected facts keep the existing test contract.
@@ -761,9 +772,19 @@ class Md06RealtimeScheduleProvider:
             from app.md08_md06_ops_refresh import OpsRefreshError, read_ops_link
 
             try:
+                final_now = _require_aware(self._now())
+                assert_backup_observation_allows(
+                    linked_snapshot.observation_raw, now=final_now,
+                    max_age=self._observation_max_age,
+                )
+                # Revalidate freshness at the end of evaluation as well.
+                timer_facts_from_observation_bytes(
+                    linked_snapshot.observation_raw, now=final_now,
+                    max_age=self._observation_max_age,
+                )
                 if read_ops_link(self._dir) != linked_snapshot.ops_link:
-                    return self._unclear("KR", now), self._unclear("US", now)
-            except (OpsRefreshError, OSError):
+                    return self._unclear("KR", final_now), self._unclear("US", final_now)
+            except (OpsRefreshError, OSError, ObservationWriterError, Md06ObservationError):
                 return self._unclear("KR", now), self._unclear("US", now)
         return result
 

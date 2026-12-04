@@ -242,7 +242,10 @@ class _TimeoutTransport:
     hard timeout before any ops enablement.
     """
 
-    def __init__(self, inner: Transport, *, deadline: float, clock: Callable[[], float]):
+    def __init__(
+        self, inner: Transport, *, deadline: float, clock: Callable[[], float],
+        before_transport: Callable[[], None] | None = None,
+    ):
         if type(deadline) not in (int, float) or deadline != deadline:  # NaN guard
             raise ExecutionSafetyError("MD08_EXEC_TRANSPORT_TIMEOUT_INVALID")
         if deadline == float("inf") or deadline == float("-inf"):
@@ -250,8 +253,13 @@ class _TimeoutTransport:
         self._inner = inner
         self._deadline = float(deadline)
         self._clock = clock
+        self._before_transport = before_transport
 
     def __call__(self, method, path, headers, params=None, body=None):
+        if self._clock() > self._deadline:
+            raise ExecutionSafetyError("MD08_EXEC_TRANSPORT_TIMEOUT")
+        if self._before_transport is not None:
+            self._before_transport()
         if self._clock() > self._deadline:
             raise ExecutionSafetyError("MD08_EXEC_TRANSPORT_TIMEOUT")
         return self._inner(method, path, headers, params=params, body=body)
@@ -729,6 +737,31 @@ class Md08ExecutionSafetyController:
         if progress.http_intent_attempt_id != attempt_id:
             raise ExecutionSafetyError("MD08_PROGRESS_HTTP_INTENT_MISMATCH")
 
+    def _assert_transport_priority(self, provider: ScheduleProvider) -> None:
+        """Last schedule-only gate after durable debit, before transport entry.
+
+        Called on the existing lock owner thread under MD06 -> MD08 -> KIS.
+        Never reacquire those locks or refund a conservatively recorded debit.
+        The bound ops provider checks linked backup facts in the same read.
+        """
+        self._require_owner()
+        kr, us = self._refresh_schedules(provider)
+        for sched in (kr, us):
+            if sched.schedule_clarity != "KNOWN":
+                raise ExecutionSafetyError("MD08_MD06_SCHEDULE_UNCLEAR")
+            if sched.in_collection_window:
+                raise ExecutionSafetyError("MD08_MD06_WINDOW_OPEN")
+            if sched.timer_active or sched.collector_lock_held:
+                raise ExecutionSafetyError("MD08_C5C_MD06_PRIORITY_BLOCKED")
+        now = self._now()
+        pressure = self._next_md06_pressure_at(kr, us)
+        if pressure is not None and (pressure - now).total_seconds() < MD06_HEADROOM_SECONDS:
+            raise ExecutionSafetyError("MD08_MD06_HEADROOM_INSUFFICIENT")
+        if self._slice_deadline is None or now >= self._slice_deadline:
+            raise ExecutionSafetyError("MD08_EXEC_SLICE_DEADLINE")
+        if self._slice_mono_deadline is None or self._mono() >= self._slice_mono_deadline:
+            raise ExecutionSafetyError("MD08_EXEC_SLICE_DEADLINE")
+
     def authorized_http_get(
         self,
         *,
@@ -858,7 +891,10 @@ class Md08ExecutionSafetyController:
         if timeout == float("inf"):
             raise ExecutionSafetyError("MD08_EXEC_TRANSPORT_TIMEOUT_INVALID")
         deadline = self._mono() + float(timeout)
-        wrapped = _TimeoutTransport(transport, deadline=deadline, clock=self._mono)
+        wrapped = _TimeoutTransport(
+            transport, deadline=deadline, clock=self._mono,
+            before_transport=lambda: self._assert_transport_priority(schedule_provider),
+        )
 
         # Hold progress flock across call_quote so gate can mutate intent
         # without taking md08 lock under KIS flock (deadlock-safe).
