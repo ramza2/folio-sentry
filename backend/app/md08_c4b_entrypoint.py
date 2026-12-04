@@ -1,16 +1,26 @@
 """MD08C4-B: collector container PID1 entrypoint (supervisor).
 
-Runs as container PID1: seals supervisor channel, spawns isolated worker via
-existing C3 process hard-timeout (TERM→KILL), reaps, and exits. Does not
-unlock live HTTPS. Synthetic wall-clock is rejected unless harness opts in.
+Runs as container PID1: load+gate the same linked ops snapshot once, seal
+supervisor channel, spawn isolated worker via C3 hard-timeout (TERM→KILL),
+reap, and exit. Does not unlock live HTTPS. Synthetic wall-clock is rejected
+unless harness opts in. Ops launcher activation remains C5.
 """
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import os
 import sys
 
-from app.md08_c4b_oneshot import MD08C4B_OPS_LAUNCHER_EXECUTION_BLOCKED
+from app.md08_c4b_oneshot import (
+    ENV_LINKED_SNAPSHOT_DIGEST,
+    ENV_RUN_BUDGET_SECONDS,
+    MD08C4B_OPS_LAUNCHER_ACTIVATION_REQUIRES_C5,
+    MD08C4B_OPS_LAUNCHER_EXECUTION_BLOCKED,
+    OneshotError,
+    load_and_bind_linked_snapshot_for_worker,
+    snapshot_digest,
+)
 from app.md08_collector_runtime import (
     ENV_SYNTHETIC_INTEGRATION,
     ENV_SYNTHETIC_WALL_CLOCK,
@@ -55,9 +65,8 @@ def main(argv: list[str] | None = None) -> int:
     if MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED is not False:
         print("MD08C4B_ERROR=MD08_C3_LIVE_HTTPS_CONSTANT_TAMPERED")
         return 1
-    # Document host-launcher block; container PID1 itself may supervise synthetic
-    # workers under harness. Real host docker run remains blocked separately.
     assert MD08C4B_OPS_LAUNCHER_EXECUTION_BLOCKED is True
+    assert MD08C4B_OPS_LAUNCHER_ACTIVATION_REQUIRES_C5 is True
 
     synth = os.environ.get(ENV_SYNTHETIC_INTEGRATION, "").strip().lower()
     if synth == "yes" and not args.allow_synthetic_harness:
@@ -74,11 +83,29 @@ def main(argv: list[str] | None = None) -> int:
         timeout = resolve_hard_timeout_seconds(
             args.hard_timeout_seconds if args.hard_timeout_seconds > 0 else None
         )
+        expected = os.environ.get(ENV_LINKED_SNAPSHOT_DIGEST, "").strip() or None
+        budget_raw = os.environ.get(ENV_RUN_BUDGET_SECONDS, "").strip()
+        if not budget_raw:
+            raise OneshotError("MD08_C4B_RUN_BUDGET_REQUIRED")
+        run_budget = float(budget_raw)
+        now = datetime.now(timezone.utc)
+        # Single load+gate — digest must match host-bound value; never re-mix.
+        snapshot = load_and_bind_linked_snapshot_for_worker(
+            projection_dir=CONTAINER_MD06_RO,
+            kis_shared_dir=CONTAINER_KIS_STATE,
+            now=now,
+            run_budget_seconds=run_budget,
+            expected_digest=expected,
+        )
+        bound = snapshot_digest(snapshot)
         channel = seal_supervisor_channel(
             approval=approval,
             allow_synthetic=(synth == "yes" and args.allow_synthetic_harness),
         )
         env = merge_isolated_env(os.environ, approval=approval, channel=channel)
+        # Propagate the same digest — worker path must not replace it.
+        env[ENV_LINKED_SNAPSHOT_DIGEST] = bound
+        env[ENV_RUN_BUDGET_SECONDS] = str(run_budget)
         child_args = [
             "collect-window",
             "--approval-id", approval.approval_id,
@@ -98,7 +125,7 @@ def main(argv: list[str] | None = None) -> int:
             env=env,
             pass_fds=(channel.read_fd,),
         )
-    except (RuntimeErrorCode, ProcessIsolationError, ValueError) as exc:
+    except (RuntimeErrorCode, ProcessIsolationError, ValueError, OneshotError) as exc:
         code = str(exc) if str(exc).startswith("MD08_") else "MD08_C4B_SUPERVISOR_FAILED"
         print(f"MD08C4B_ERROR={code}")
         return 1
@@ -111,7 +138,8 @@ def main(argv: list[str] | None = None) -> int:
         "MD08C4B_STATUS=ONESHOT_SUPERVISOR_DONE "
         f"EXIT={result.exit_code} "
         f"TIMEOUT={'yes' if result.timed_out else 'no'} "
-        f"GROUP_EXITED={'yes' if result.process_group_exited else 'no'}"
+        f"GROUP_EXITED={'yes' if result.process_group_exited else 'no'} "
+        f"SNAPSHOT_BOUND=yes"
     )
     if result.timed_out:
         print("MD08C4B_STATUS=HARD_TIMEOUT")

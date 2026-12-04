@@ -5,6 +5,7 @@ Docker/cgroup cases remain N/A until MiniPC C4-C — unit PASS ≠ containment P
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -12,8 +13,9 @@ import json
 import os
 import secrets
 import shutil
+import subprocess
 import tempfile
-from typing import Literal, Mapping
+from typing import Iterator, Literal, Mapping
 
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -24,18 +26,23 @@ from sqlalchemy.orm import sessionmaker
 from app.auth_models import AuthBase
 from app.kis_readonly import TOKEN_PATH, KisCredentials
 from app.md08_c4b_oneshot import (
+    MD08C4B_OPS_LAUNCHER_ACTIVATION_REQUIRES_C5,
     MD08C4B_OPS_LAUNCHER_EXECUTION_BLOCKED,
     POLICY_VERSION,
     MountPlan,
     OneshotError,
+    assert_launch_identity,
     assert_linked_snapshot_allows_worker,
     build_oneshot_launch_plan,
     docker_run_argv,
+    docker_stop_rm_argv,
     entrypoint_argv,
     hold_common_launcher_flock,
+    load_and_bind_linked_snapshot_for_worker,
     load_backup_fixture,
     revalidate_pre_launch,
     snapshot_digest,
+    validate_mount_plan,
 )
 from app.md08_collector_runtime import (
     ENV_ALLOW_NEW_TOKEN,
@@ -62,7 +69,7 @@ from app.md08_process_isolation import (
 from app.md08_progress_store import instrument_key
 from app.portfolio_models import Instrument, TrackedInstrument
 
-HARNESS_POLICY = "MD08C4B_HARNESS_T1_T14_V2"
+HARNESS_POLICY = "MD08C4B_HARNESS_T1_T14_V3"
 HarnessVerdict = Literal["PASS_UNIT", "FAIL", "N_A_DOCKER_C4C"]
 QUIET = datetime(2026, 12, 6, 3, 0, tzinfo=timezone.utc)  # Sun 12:00 KST
 MD06_OPEN = datetime(2026, 12, 1, 8, 0, tzinfo=ZoneInfo("Asia/Seoul"))
@@ -70,6 +77,39 @@ APPROVAL_ID = "PILOT_1Y_005930_AAPL"
 IMAGE = "sha256:" + ("c" * 64)
 KR_KEY = instrument_key("KR", "005930")
 CREDS = KisCredentials("synthetic-appkey", "synthetic-appsecret")
+
+
+@contextmanager
+def temporary_env(updates: Mapping[str, str | None]) -> Iterator[None]:
+    """Set/clear env keys without pytest monkeypatch; restore on exit."""
+    prior: dict[str, str | None] = {}
+    try:
+        for key, value in updates.items():
+            prior[key] = os.environ.get(key)
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        yield
+    finally:
+        for key, old in prior.items():
+            if old is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old
+
+
+def docker_daemon_available() -> bool:
+    try:
+        completed = subprocess.run(
+            ["docker", "info"],
+            check=False,
+            capture_output=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return completed.returncode == 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,6 +178,7 @@ def assert_harness_invariants() -> None:
     assert len(HARNESS_CASES) == 14
     assert MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED is False
     assert MD08C4B_OPS_LAUNCHER_EXECUTION_BLOCKED is True
+    assert MD08C4B_OPS_LAUNCHER_ACTIVATION_REQUIRES_C5 is True
     assert C3_CGROUP_CONTAINMENT_VERIFIED_IN_CLOUD is False
     ids = [c.case_id for c in HARNESS_CASES]
     assert ids == [f"T{i}" for i in range(1, 15)]
@@ -375,149 +416,264 @@ def run_inprocess_synthetic_worker(
     *,
     mounts: MountPlan,
     now: datetime,
-    monkeypatch,
     inject_failure: Literal["", "window_open", "duplicate_flock"] = "",
     session_factory=None,
 ) -> list[str]:
-    """Fixed-clock synthetic plan → start → worker (temp SQLite, no KIS)."""
+    """Fixed-clock synthetic plan → start → worker (temp SQLite, no KIS).
+
+    Does not require pytest monkeypatch — uses temporary_env.
+    """
     outcomes: list[str] = []
-    monkeypatch.setenv(ENV_ENABLED, "yes")
-    monkeypatch.setenv(ENV_ALLOW_NEW_TOKEN, "yes")
-    monkeypatch.setenv(ENV_SYNTHETIC_INTEGRATION, "yes")
-    monkeypatch.setenv(ENV_SYNTHETIC_WALL_CLOCK, now.isoformat())
-    if session_factory is None:
-        db_root = _private_dir(
-            mounts.host_md08_progress.parent / f"db-{os.getpid()}-{secrets.token_hex(4)}"
+    env_updates = {
+        ENV_ENABLED: "yes",
+        ENV_ALLOW_NEW_TOKEN: "yes",
+        ENV_SYNTHETIC_INTEGRATION: "yes",
+        ENV_SYNTHETIC_WALL_CLOCK: now.isoformat(),
+    }
+    with temporary_env(env_updates):
+        if session_factory is None:
+            db_root = _private_dir(
+                mounts.host_md08_progress.parent
+                / f"db-{os.getpid()}-{secrets.token_hex(4)}"
+            )
+            session_factory = _seed_pilot_db(db_root)
+        approval = build_pilot_approval(APPROVAL_ID)
+        assert approval.scope == PILOT_SCOPE
+        if inject_failure == "duplicate_flock":
+            with hold_common_launcher_flock(mounts.host_md08_progress):
+                try:
+                    with hold_common_launcher_flock(mounts.host_md08_progress):
+                        outcomes.append("DUPLICATE_FLOCK_UNEXPECTED")
+                except OneshotError as exc:
+                    if "DUPLICATE_RUN_ACTIVE" in str(exc):
+                        outcomes.append("DUPLICATE_FLOCK_BLOCKED")
+                    else:
+                        raise
+            return outcomes
+        clock = MD06_OPEN if inject_failure == "window_open" else now
+        # Bind the same linked snapshot used by PID1 safety (no re-mix).
+        bound = load_and_bind_linked_snapshot_for_worker(
+            projection_dir=mounts.host_md06_ro,
+            kis_shared_dir=mounts.host_kis_shared,
+            now=now,
+            run_budget_seconds=60.0,
         )
-        session_factory = _seed_pilot_db(db_root)
-    approval = build_pilot_approval(APPROVAL_ID)
-    assert approval.scope == PILOT_SCOPE
-    if inject_failure == "duplicate_flock":
-        with hold_common_launcher_flock(mounts.host_md08_progress):
+        outcomes.append(f"SNAPSHOT_BOUND={snapshot_digest(bound)[:12]}")
+        bundle = build_ops_bundle(
+            md06_dir=mounts.host_kis_shared,
+            progress_dir=mounts.host_md08_progress,
+            md06_schedule_dir=mounts.host_md06_ro,
+            require_split_roots=True,
+            session_factory=session_factory,
+            approval=approval,
+            outbound_https=False,
+            allow_new_token=True,
+            schedule_provider=lambda: _quiet_schedule(),
+            clock=lambda: clock,
+        )
+        create_pilot_job(
+            bundle.progress, approval=approval, target_end=date(2026, 12, 1),
+        )
+        with bundle.controller.execution_lock():
+            bundle.controller.start_or_resume_wait()
+        outcomes.append("PLAN_START_OK")
+        channel = seal_supervisor_channel(approval=approval, allow_synthetic=True)
+        permit = adopt_sealed_permit_in_process(channel, approval=approval)
+        if inject_failure == "window_open":
             try:
-                with hold_common_launcher_flock(mounts.host_md08_progress):
-                    outcomes.append("DUPLICATE_FLOCK_UNEXPECTED")
-            except OneshotError as exc:
-                if "DUPLICATE_RUN_ACTIVE" in str(exc):
-                    outcomes.append("DUPLICATE_FLOCK_BLOCKED")
+                collect_one_window_ops(
+                    bundle, KR_KEY, credentials=CREDS,
+                    supervisor_permit=permit, transport=_StubTransport(),
+                )
+                outcomes.append("WINDOW_OPEN_UNEXPECTED")
+            except CollectorError as exc:
+                if "MD08_MD06_WINDOW_OPEN" in str(exc):
+                    outcomes.append("WINDOW_OPEN_BLOCKED")
                 else:
                     raise
+            return outcomes
+        result = collect_one_window_ops(
+            bundle, KR_KEY, credentials=CREDS,
+            supervisor_permit=permit, transport=_StubTransport(),
+        )
+        outcomes.append(f"WORKER_{result.outcome}")
         return outcomes
-    clock = MD06_OPEN if inject_failure == "window_open" else now
-    bundle = build_ops_bundle(
-        md06_dir=mounts.host_kis_shared,
-        progress_dir=mounts.host_md08_progress,
-        md06_schedule_dir=mounts.host_md06_ro,
-        require_split_roots=True,
-        session_factory=session_factory,
-        approval=approval,
-        outbound_https=False,
-        allow_new_token=True,
-        schedule_provider=lambda: _quiet_schedule(),
-        clock=lambda: clock,
+
+
+@dataclass(frozen=True, slots=True)
+class SyntheticDockerProcedure:
+    """Executable network=none Docker plan — Cloud may leave this unexecuted."""
+
+    image_id: str
+    argv: tuple[str, ...]
+    stop_rm: tuple[tuple[str, ...], ...]
+    snapshot_digest: str
+    run_id: str
+    container_name: str
+    evidence_path: Path
+    fault_matrix: tuple[str, ...]
+    docker_available: bool
+    executed: bool
+
+
+def build_synthetic_docker_procedure(
+    *,
+    mounts: MountPlan,
+    fixture: Path,
+    now: datetime,
+    image_id: str = IMAGE,
+    evidence_dir: Path,
+) -> SyntheticDockerProcedure:
+    """Prepare real docker argv + identity + cleanup for C4-C synthetic only.
+
+    Does not execute Docker. Cloud must report N/A when not run.
+    Ops launcher remains blocked until separate C5 approval.
+    """
+    validated = validate_mount_plan(mounts)
+    backup = load_backup_fixture(fixture, now=now)
+    plan = build_oneshot_launch_plan(
+        image_digest=image_id,
+        approval_id=APPROVAL_ID,
+        mounts=validated,
+        hard_timeout_seconds=30.0,
+        uid=1000,
+        gid=1000,
+        network_mode="none",
     )
-    create_pilot_job(bundle.progress, approval=approval, target_end=date(2026, 12, 1))
-    with bundle.controller.execution_lock():
-        bundle.controller.start_or_resume_wait()
-    outcomes.append("PLAN_START_OK")
-    channel = seal_supervisor_channel(approval=approval, allow_synthetic=True)
-    permit = adopt_sealed_permit_in_process(channel, approval=approval)
-    if inject_failure == "window_open":
-        try:
-            collect_one_window_ops(
-                bundle, KR_KEY, credentials=CREDS,
-                supervisor_permit=permit, transport=_StubTransport(),
-            )
-            outcomes.append("WINDOW_OPEN_UNEXPECTED")
-        except CollectorError as exc:
-            if "MD08_MD06_WINDOW_OPEN" in str(exc):
-                outcomes.append("WINDOW_OPEN_BLOCKED")
-            else:
-                raise
-        return outcomes
-    result = collect_one_window_ops(
-        bundle, KR_KEY, credentials=CREDS,
-        supervisor_permit=permit, transport=_StubTransport(),
+    assert_launch_identity(plan)
+    snap = revalidate_pre_launch(
+        mounts=validated,
+        now=now,
+        backup=backup,
+        run_budget_seconds=plan.run_budget_seconds,
     )
-    outcomes.append(f"WORKER_{result.outcome}")
-    return outcomes
+    digest = snapshot_digest(snap)
+    # Same digest must survive into PID1 — no second snapshot mix.
+    argv = docker_run_argv(
+        plan,
+        linked_snapshot_digest=digest,
+        allow_synthetic_harness=True,
+        synthetic_wall_clock=now.isoformat(),
+    )
+    assert "--allow-synthetic-harness" in argv
+    assert entrypoint_argv(plan, allow_synthetic_harness=True) == argv[
+        -len(entrypoint_argv(plan, allow_synthetic_harness=True)):
+    ]
+    stop_rm = tuple(tuple(cmd) for cmd in docker_stop_rm_argv(plan))
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(evidence_dir, 0o700)
+    evidence = evidence_dir / f"md08c4b-harness-{plan.run_id}.json"
+    payload = {
+        "schema": "MD08C4B_DOCKER_HARNESS_EVIDENCE_V1",
+        "policy": HARNESS_POLICY,
+        "run_id": plan.run_id,
+        "container_name": plan.container_name,
+        "image_id": image_id,
+        "snapshot_digest": digest,
+        "network_mode": plan.network_mode,
+        "ops_launcher_blocked": True,
+        "ops_activation_requires_c5": True,
+        "fault_cases": [c.case_id for c in HARNESS_CASES],
+        "docker_executed": False,
+    }
+    evidence.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    os.chmod(evidence, 0o600)
+    return SyntheticDockerProcedure(
+        image_id=image_id,
+        argv=tuple(argv),
+        stop_rm=stop_rm,
+        snapshot_digest=digest,
+        run_id=plan.run_id,
+        container_name=plan.container_name,
+        evidence_path=evidence,
+        fault_matrix=tuple(c.case_id for c in HARNESS_CASES),
+        docker_available=docker_daemon_available(),
+        executed=False,
+    )
 
 
 def run_network_none_harness(
     *,
-    monkeypatch,
     parent: Path | None = None,
     now: datetime = QUIET,
 ) -> HarnessEvidence:
-    """Full Cloud harness: fixtures → flock → revalidate → argv → synthetic worker."""
+    """Full Cloud harness without pytest monkeypatch."""
     root, mounts, fixture = prepare_scratch_workspace(parent, now=now)
     evidence = HarnessEvidence(root=root, run_id="", snapshot_digest="")
     try:
-        # Forbid ops path mounts.
         for path in (
             mounts.host_kis_shared, mounts.host_md06_ro, mounts.host_md08_progress,
         ):
             assert "/.local/state/folio-sentry/" not in str(path)
             assert "/.config/folio-sentry/" not in str(path)
+        # Mount validate before flock create.
+        validated = validate_mount_plan(mounts)
         backup = load_backup_fixture(fixture, now=now)
-        with hold_common_launcher_flock(mounts.host_md08_progress):
+        with hold_common_launcher_flock(validated.host_md08_progress):
             plan = build_oneshot_launch_plan(
                 image_digest=IMAGE,
                 approval_id=APPROVAL_ID,
-                mounts=mounts,
+                mounts=validated,
                 hard_timeout_seconds=30.0,
                 uid=1000,
                 gid=1000,
             )
             evidence.run_id = plan.run_id
             snap = revalidate_pre_launch(
-                mounts=mounts,
+                mounts=validated,
                 now=now,
                 backup=backup,
                 run_budget_seconds=plan.run_budget_seconds,
             )
             evidence.snapshot_digest = snapshot_digest(snap)
-            assert_linked_snapshot_allows_worker(
-                snap, now=now, run_budget_seconds=plan.run_budget_seconds,
+            argv = docker_run_argv(
+                plan,
+                linked_snapshot_digest=evidence.snapshot_digest,
             )
-            argv = docker_run_argv(plan)
             assert "python -m" not in " ".join(argv)
-            assert entrypoint_argv(plan) == argv[-len(entrypoint_argv(plan)):]
             evidence.outcomes.append("ARGV_OK")
-        # Flock released — argv-only leaves no residual lock holder.
-        session_factory = _seed_pilot_db(
-            _private_dir(root / "pilot-db"),
+        procedure = build_synthetic_docker_procedure(
+            mounts=validated,
+            fixture=fixture,
+            now=now,
+            evidence_dir=root / "evidence",
         )
+        evidence.outcomes.append(
+            "DOCKER_N_A_CLOUD"
+            if not procedure.executed
+            else "DOCKER_EXECUTED_UNEXPECTED"
+        )
+        if not procedure.docker_available:
+            evidence.outcomes.append("DOCKER_DAEMON_ABSENT")
+        session_factory = _seed_pilot_db(_private_dir(root / "pilot-db"))
         evidence.outcomes.extend(
             run_inprocess_synthetic_worker(
-                mounts=mounts, now=now, monkeypatch=monkeypatch,
-                session_factory=session_factory,
+                mounts=validated, now=now, session_factory=session_factory,
             )
         )
         evidence.outcomes.extend(
             run_inprocess_synthetic_worker(
-                mounts=mounts, now=now, monkeypatch=monkeypatch,
+                mounts=validated, now=now,
                 inject_failure="duplicate_flock",
                 session_factory=session_factory,
             )
         )
-        # Fresh progress namespace for window-open negative (avoid job carry-over).
         progress2 = _private_dir(root / "progress-window-open")
         mounts2 = MountPlan(
-            host_kis_shared=mounts.host_kis_shared,
-            host_md06_ro=mounts.host_md06_ro,
+            host_kis_shared=validated.host_kis_shared,
+            host_md06_ro=validated.host_md06_ro,
             host_md08_progress=progress2,
-            host_kis_appkey=mounts.host_kis_appkey,
-            host_kis_appsecret=mounts.host_kis_appsecret,
-            container_kis_state=mounts.container_kis_state,
-            container_md06_ro=mounts.container_md06_ro,
-            container_md08_progress=mounts.container_md08_progress,
-            container_kis_appkey=mounts.container_kis_appkey,
-            container_kis_appsecret=mounts.container_kis_appsecret,
+            host_kis_appkey=validated.host_kis_appkey,
+            host_kis_appsecret=validated.host_kis_appsecret,
+            container_kis_state=validated.container_kis_state,
+            container_md06_ro=validated.container_md06_ro,
+            container_md08_progress=validated.container_md08_progress,
+            container_kis_appkey=validated.container_kis_appkey,
+            container_kis_appsecret=validated.container_kis_appsecret,
         )
         evidence.outcomes.extend(
             run_inprocess_synthetic_worker(
-                mounts=mounts2, now=now, monkeypatch=monkeypatch,
+                mounts=mounts2, now=now,
                 inject_failure="window_open",
                 session_factory=session_factory,
             )
@@ -533,15 +689,14 @@ def mini_pc_procedure_lines() -> tuple[str, ...]:
         "1. Build collector image offline; pin sha256 privately.",
         "2. Scratch dirs only (0700); never production mounts for lock tests.",
         "3. Publish RO projection + linked observation + explicit backup fixture.",
-        "4. docker run --network=none with C4-B mount plan (unique name+labels).",
+        "4. build_synthetic_docker_procedure → docker run --network=none (C4-C synthetic).",
         "5. Execute T1–T14; unit PASS ≠ containment PASS; require T1–T6 Docker proofs.",
         "6. Confirm container absent and no orphan PIDs before containment PASS.",
-        "7. Keep MD08C4B_OPS_LAUNCHER_EXECUTION_BLOCKED until C4-C activation PR.",
+        "7. Keep MD08C4B_OPS_LAUNCHER_EXECUTION_BLOCKED; ops launcher unlock = C5 only.",
         f"policy={HARNESS_POLICY} oneshot={POLICY_VERSION}",
     )
 
 
-# Back-compat aliases used by earlier tests.
 def cloud_pass_case_ids() -> tuple[str, ...]:
     return cloud_unit_pass_case_ids()
 
@@ -551,14 +706,18 @@ __all__ = (
     "HARNESS_POLICY",
     "HarnessCase",
     "HarnessEvidence",
+    "SyntheticDockerProcedure",
     "assert_harness_invariants",
+    "build_synthetic_docker_procedure",
     "cloud_na_case_ids",
     "cloud_pass_case_ids",
     "cloud_unit_pass_case_ids",
+    "docker_daemon_available",
     "harness_matrix",
     "mini_pc_procedure_lines",
     "prepare_scratch_workspace",
     "run_inprocess_synthetic_worker",
     "run_network_none_harness",
+    "temporary_env",
     "write_quiet_backup_fixture",
 )

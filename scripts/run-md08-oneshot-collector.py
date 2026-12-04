@@ -37,10 +37,15 @@ from app.md08_c4b_oneshot import (  # noqa: E402
     hold_common_launcher_flock,
     load_backup_fixture,
     revalidate_pre_launch,
+    snapshot_digest,
     validate_image_digest,
+    validate_mount_plan,
 )
 from app.md08_https_adapter import MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED  # noqa: E402
-from app.md08_md06_observation_writer import observe_backup_guard  # noqa: E402
+from app.md08_md06_observation_writer import (  # noqa: E402
+    default_systemctl_show,
+    observe_backup_guard,
+)
 from app.md08_path_contracts import container_layout  # noqa: E402
 
 
@@ -110,36 +115,43 @@ def main(argv: list[str] | None = None) -> int:
         assert_ops_env_rejects_synthetic_mix(os.environ)
         digest = validate_image_digest(args.image_digest)
         mounts = _mount_plan_from_args(args)
+        # Mount identity before any flock create/open (wrong path must not mutate).
+        validated = validate_mount_plan(mounts)
         from datetime import datetime, timezone
 
         now = datetime.now(timezone.utc)
+        if args.backup_fixture:
+            backup = load_backup_fixture(
+                Path(args.backup_fixture).resolve(), now=now,
+            )
+        else:
+            # Required keyword show= — live systemctl --user show adapter.
+            backup = observe_backup_guard(
+                show=default_systemctl_show,
+                now=now,
+            )
         # Common flock held only for the critical section; always released.
-        with hold_common_launcher_flock(mounts.host_md08_progress):
-            if args.backup_fixture:
-                backup = load_backup_fixture(
-                    Path(args.backup_fixture).resolve(), now=now,
-                )
-            else:
-                backup = observe_backup_guard(now=now)
+        with hold_common_launcher_flock(validated.host_md08_progress):
             plan = build_oneshot_launch_plan(
                 image_digest=digest,
                 approval_id=args.approval_id,
-                mounts=mounts,
+                mounts=validated,
                 hard_timeout_seconds=args.hard_timeout_seconds,
             )
             assert_launch_identity(plan)
             snapshot = revalidate_pre_launch(
-                mounts=mounts,
+                mounts=validated,
                 now=now,
                 backup=backup,
                 run_budget_seconds=plan.run_budget_seconds,
             )
-            argv = docker_run_argv(plan)
+            snap_hex = snapshot_digest(snapshot)
+            argv = docker_run_argv(plan, linked_snapshot_digest=snap_hex)
             print(
                 "MD08C4B_STATUS=PLAN_READY "
                 f"RUN_ID={plan.run_id} "
                 f"SNAPSHOT={snapshot.generation.generation_id} "
-                f"DIGEST={snapshot.generation.generation_id} "
+                f"DIGEST={snap_hex} "
                 f"BUDGET={plan.run_budget_seconds} "
                 f"OPS_BLOCKED={MD08C4B_OPS_LAUNCHER_EXECUTION_BLOCKED}"
             )
@@ -147,6 +159,7 @@ def main(argv: list[str] | None = None) -> int:
                 print("MD08C4B_DOCKER_ARGV=" + " ".join(argv))
                 print("MD08C4B_STATUS=ARGV_ONLY_NO_EXEC")
                 return 0
+            # Ops launcher flip is C5 — still blocked in C4-B/C4-C.
             assert_ops_launcher_allowed()
             print("MD08C4B_ERROR=MD08_C4B_OPS_LAUNCHER_REACHED_EXEC")  # pragma: no cover
             return 1

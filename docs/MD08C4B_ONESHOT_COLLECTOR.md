@@ -3,52 +3,37 @@
 Status: **offline / Draft**. Default OFF.
 `MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED=False` retained.
 `MD08C4B_OPS_LAUNCHER_EXECUTION_BLOCKED=True` — real host `docker run` blocked.
-Backend docker-exec `collect-window` remains blocked
-(`MD08_C4A_COLLECT_WINDOW_BLOCKED_UNTIL_C4B`).
+`MD08C4B_OPS_LAUNCHER_ACTIVATION_REQUIRES_C5=True` — unlock is **C5**, not C4-C.
+Backend docker-exec `collect-window` remains blocked.
 
 No MiniPC access, no live KIS/token, no ops DB/file mounts, no systemd install,
 no activation flip, no main merge, no deploy, no new dependencies.
 
-Base gate: `main@9a3b112` + Hosted CI **#445** 8/8 PASS (PR #61 merged).
-Follow-up on Draft PR **#62** after Hosted CI **#446** 8/8 SUCCESS (`d62a8df`).
+Base: `main@9a3b112` + CI **#445**. Draft **#62** follow-ups after CI **#446**/`d62a8df`
+and CI **#447**/`2f486b2`.
 
-Related: `docs/MD08C4A_RUNTIME_WIRING.md`, store design
-`md08c3-containment-activation-design.md` (T1–T14).
+Related: `docs/MD08C4A_RUNTIME_WIRING.md`.
 
 ---
 
-## What this PR delivers
+## Contracts (this PR)
 
-| Area | Deliverable |
-|------|-------------|
-| Oneshot contracts | `md08_c4b_oneshot.py` — path identity **before** mutate; linked ops snapshot; common **fcntl flock** (no residual on argv-only/blocked exec); run budget vs MD06 headroom; docker argv **without** ENTRYPOINT duplication; label/image/run identity; stop timeout ≥ PID1 budget. |
-| PID1 entrypoint | `md08_c4b_entrypoint.py` — seal FD → isolated worker; reject synthetic mix unless harness flag. |
-| Image / compose | `Dockerfile.md08c4b` ENTRYPOINT=`python -m app.md08_c4b_entrypoint`; CMD=`--help`. Host argv supplies only argparse flags. `compose.md08c4b.yml` profile `md08c4b-oneshot`, `restart: "no"`, `network_mode: none`, no docker.sock. |
-| Host launcher | `scripts/run-md08-oneshot-collector.py` — requires **explicit** `--backup-fixture` **or** `--use-systemctl-backup` (no silent KNOWN placeholder); flock held only during plan; argv-only / blocked-execute leave no residual lock. |
-| Snapshot → worker | Same linked snapshot feeds `assert_linked_snapshot_allows_worker` (UNCLEAR / service running / schedule disabled / stale / headroom). |
-| Harness | `md08_c4b_harness.py` — temp SQLite + synthetic credentials + fixed clock + plan/start/worker + failure injection + cleanup. Ops paths forbidden. |
-| C4-A residual | Linked refresh / RO publish validate path separation **before** mkdir/invalidation/cleanup. |
+| Area | Behavior |
+|------|----------|
+| Backup | `--backup-fixture` **or** `--use-systemctl-backup` with `observe_backup_guard(show=default_systemctl_show, now=…)` — no KNOWN placeholder |
+| Mounts | `validate_mount_plan` **before** common flock create/open |
+| Snapshot | Host binds digest; PID1 `load_and_bind_linked_snapshot_for_worker` once; mismatch → fail; no second-mix reload |
+| Argv | Dockerfile ENTRYPOINT owns module; docker argv = argparse only + bound digest env |
+| Harness | In-process (no pytest monkeypatch) + `build_synthetic_docker_procedure` (argv/identity/cleanup). Cloud Docker unexecuted = **N/A** |
+| C4-C | Synthetic verification only. Ops launcher activation = **C5** |
 
-## T1–T14: unit PASS ≠ containment PASS
+## T1–T14
 
-| Case | Cloud | Notes |
-|------|-------|-------|
-| T1–T3, T6 | **N/A → C4-C Docker** | Parent-death, docker stop, host CLI kill, cgroup empty — not claimed by unit tests |
-| T4–T5, T7–T14 | **PASS_UNIT** | Process isolation / flock / path / argv contracts — **not** Docker containment PASS |
+| Case | Cloud |
+|------|-------|
+| T1–T3, T6 | **N_A_DOCKER_C4C** — not claimed by unit PASS |
+| T4–T5, T7–T14 | **PASS_UNIT** — not Docker containment PASS |
 
-Containment PASS requires MiniPC Docker proofs for T1–T6 **and** orphan-absent confirmation.
+## Explicit non-goals
 
-## Backup / MD06 gates
-
-- Backup: fixture schema `MD08C4B_BACKUP_FIXTURE_V1` **or** live `observe_backup_guard` — never invent KNOWN.
-- MD06: observation clarity must be KNOWN; service_active blocks; schedule `enabled=true`; stale obs / insufficient headroom / window pressure block.
-
-## C4-C execution conditions
-
-1. Draft #62 merged + Hosted CI PASS.
-2. MiniPC scratch harness T1–T14 with Docker proofs for T1–T6 + orphan-absent.
-3. Separate PR to flip `MD08C4B_OPS_LAUNCHER_EXECUTION_BLOCKED`.
-4. Separate LIVE HTTPS / token approvals.
-5. Preserve MD05/06/SIG overlays; no docker.sock; no full config mount.
-
-Merge of this Draft does **not** authorize ops changes.
+MiniPC / live KIS / ops changes / main merge / deploy / new deps / containment PASS in Cloud.

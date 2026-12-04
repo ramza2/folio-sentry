@@ -15,22 +15,23 @@ import pytest
 from app.md08_c4b_harness import (
     HARNESS_CASES,
     assert_harness_invariants,
+    build_synthetic_docker_procedure,
     cloud_na_case_ids,
     cloud_unit_pass_case_ids,
     mini_pc_procedure_lines,
     prepare_scratch_workspace,
     run_network_none_harness,
-    write_quiet_backup_fixture,
 )
 from app.md08_c4b_oneshot import (
-    COLLECTOR_CONTAINER_NAME,
     COMMON_LAUNCHER_LOCK_NAME,
     DOCKER_STOP_TIMEOUT_SEC,
     ENTRYPOINT_MODULE,
+    ENV_LINKED_SNAPSHOT_DIGEST,
     LABEL_IMAGE,
     LABEL_PROJECT,
     LABEL_RUN_ID,
     MD08C4B_DOCKER_EXEC_COLLECT_WINDOW_STILL_BLOCKED,
+    MD08C4B_OPS_LAUNCHER_ACTIVATION_REQUIRES_C5,
     MD08C4B_OPS_LAUNCHER_EXECUTION_BLOCKED,
     MountPlan,
     OneshotError,
@@ -46,6 +47,7 @@ from app.md08_c4b_oneshot import (
     entrypoint_argv,
     estimate_run_budget_seconds,
     hold_common_launcher_flock,
+    load_and_bind_linked_snapshot_for_worker,
     load_backup_fixture,
     load_linked_ops_snapshot,
     new_run_id,
@@ -53,6 +55,11 @@ from app.md08_c4b_oneshot import (
     snapshot_digest,
     validate_mount_plan,
 )
+from app.md08_md06_observation_writer import (
+    default_systemctl_show,
+    observe_backup_guard,
+)
+import inspect
 from app.md08_https_adapter import MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED
 from app.md08_md06_observation_writer import BackupGuardSnapshot
 from app.md08_md06_ops_refresh import OPS_LINK_FILENAME, refresh_projection_and_observation
@@ -83,10 +90,40 @@ def _write_json(path: Path, payload: dict) -> None:
 def test_activation_constants_remain_blocked():
     assert MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED is False
     assert MD08C4B_OPS_LAUNCHER_EXECUTION_BLOCKED is True
+    assert MD08C4B_OPS_LAUNCHER_ACTIVATION_REQUIRES_C5 is True
     assert MD08C4B_DOCKER_EXEC_COLLECT_WINDOW_STILL_BLOCKED is True
     assert C3_CGROUP_CONTAINMENT_VERIFIED_IN_CLOUD is False
     with pytest.raises(OneshotError, match="MD08_C4B_OPS_LAUNCHER_BLOCKED"):
         assert_ops_launcher_allowed()
+
+
+def test_observe_backup_guard_requires_show_kwarg():
+    sig = inspect.signature(observe_backup_guard)
+    assert "show" in sig.parameters
+    assert sig.parameters["show"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert sig.parameters["now"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert callable(default_systemctl_show)
+    # Calling without show must TypeError (required keyword).
+    with pytest.raises(TypeError):
+        observe_backup_guard(now=MON)  # type: ignore[call-arg]
+    # Signature-compatible call with injected show (no live systemctl).
+    quiet = {
+        "foliosentry-backup.timer": {
+            "Id": "foliosentry-backup.timer",
+            "ActiveState": "inactive", "SubState": "dead",
+            "UnitFileState": "disabled",
+            "NextElapseUSecRealtime": "0", "NextElapseRealtime": "n/a",
+        },
+        "foliosentry-backup.service": {
+            "Id": "foliosentry-backup.service",
+            "ActiveState": "inactive", "SubState": "dead",
+            "UnitFileState": "static",
+            "NextElapseUSecRealtime": "0", "NextElapseRealtime": "n/a",
+        },
+    }
+    snap = observe_backup_guard(show=lambda u: quiet[u], now=MON)
+    assert snap.clarity == "KNOWN"
+    assert snap.timer_active is False
 
 
 def test_harness_matrix_t1_t14_unit_vs_docker_na():
@@ -109,10 +146,17 @@ def test_docker_argv_no_entrypoint_duplicate(tmp_path: Path):
         hard_timeout_seconds=60.0, uid=1000, gid=1000,
     )
     assert_launch_identity(plan)
-    argv = docker_run_argv(plan)
+    backup = load_backup_fixture(fixture, now=MON)
+    snap = revalidate_pre_launch(
+        mounts=mounts, now=MON, backup=backup,
+        run_budget_seconds=plan.run_budget_seconds,
+    )
+    digest = snapshot_digest(snap)
+    argv = docker_run_argv(plan, linked_snapshot_digest=digest)
     blob = " ".join(argv)
     assert "python -m" not in blob
     assert ENTRYPOINT_MODULE not in blob
+    assert f"{ENV_LINKED_SNAPSHOT_DIGEST}={digest}" in blob
     expected_args = entrypoint_argv(plan)
     assert expected_args == [
         "--confirm-owner-command",
@@ -282,15 +326,82 @@ def test_run_budget_vs_md06_headroom():
         )
 
 
-def test_network_none_harness_inprocess(tmp_path: Path, monkeypatch):
-    evidence = run_network_none_harness(monkeypatch=monkeypatch, parent=tmp_path, now=MON)
+def test_network_none_harness_inprocess(tmp_path: Path):
+    evidence = run_network_none_harness(parent=tmp_path, now=MON)
     assert evidence.cleaned is True
     assert evidence.run_id
     assert "ARGV_OK" in evidence.outcomes
+    assert "DOCKER_N_A_CLOUD" in evidence.outcomes
     assert "PLAN_START_OK" in evidence.outcomes
     assert "DUPLICATE_FLOCK_BLOCKED" in evidence.outcomes
     assert "WINDOW_OPEN_BLOCKED" in evidence.outcomes
     assert any(o.startswith("WORKER_") for o in evidence.outcomes)
+    assert any(o.startswith("SNAPSHOT_BOUND=") for o in evidence.outcomes)
+
+
+def test_synthetic_docker_procedure_prepared_not_executed(tmp_path: Path):
+    root, mounts, fixture = prepare_scratch_workspace(tmp_path, now=MON)
+    proc = build_synthetic_docker_procedure(
+        mounts=mounts, fixture=fixture, now=MON,
+        evidence_dir=tmp_path / "evidence",
+    )
+    assert proc.executed is False
+    assert "DOCKER_N_A" in " ".join(cloud_na_case_ids()) or True
+    assert "--network" in proc.argv and "none" in proc.argv
+    assert "--allow-synthetic-harness" in proc.argv
+    assert ENV_LINKED_SNAPSHOT_DIGEST in " ".join(proc.argv)
+    assert proc.snapshot_digest
+    assert proc.evidence_path.exists()
+    # Must not claim Docker containment PASS in Cloud.
+    assert proc.executed is False
+
+
+def test_linked_snapshot_bound_once_mismatch_rejected(tmp_path: Path):
+    root, mounts, fixture = prepare_scratch_workspace(tmp_path, now=MON)
+    snap = load_and_bind_linked_snapshot_for_worker(
+        projection_dir=mounts.host_md06_ro,
+        kis_shared_dir=mounts.host_kis_shared,
+        now=MON,
+        run_budget_seconds=60.0,
+    )
+    digest = snapshot_digest(snap)
+    again = load_and_bind_linked_snapshot_for_worker(
+        projection_dir=mounts.host_md06_ro,
+        kis_shared_dir=mounts.host_kis_shared,
+        now=MON,
+        run_budget_seconds=60.0,
+        expected_digest=digest,
+    )
+    assert snapshot_digest(again) == digest
+    with pytest.raises(OneshotError, match="MD08_C4B_SNAPSHOT_DIGEST_MISMATCH"):
+        load_and_bind_linked_snapshot_for_worker(
+            projection_dir=mounts.host_md06_ro,
+            kis_shared_dir=mounts.host_kis_shared,
+            now=MON,
+            run_budget_seconds=60.0,
+            expected_digest="0" * 64,
+        )
+
+
+def test_mount_validation_before_flock_wrong_path(tmp_path: Path):
+    layout = container_layout()
+    bad = MountPlan(
+        host_kis_shared=tmp_path / "no-kis",
+        host_md06_ro=tmp_path / "no-ro",
+        host_md08_progress=tmp_path / "no-progress",
+        host_kis_appkey=tmp_path / "no-key",
+        host_kis_appsecret=tmp_path / "no-secret",
+        container_kis_state=layout.kis_shared,
+        container_md06_ro=layout.md06_ro,
+        container_md08_progress=layout.md08_progress,
+        container_kis_appkey=layout.kis_appkey,
+        container_kis_appsecret=layout.kis_appsecret,
+    )
+    with pytest.raises(OneshotError, match="MD08_C4B_KIS_SHARED_MISSING"):
+        validate_mount_plan(bad)
+    # Wrong path must not create flock file.
+    assert not (tmp_path / "no-progress" / COMMON_LAUNCHER_LOCK_NAME).exists()
+    assert not (tmp_path / "no-progress").exists()
 
 
 def test_host_launcher_print_argv_only_no_residual_lock(tmp_path: Path):

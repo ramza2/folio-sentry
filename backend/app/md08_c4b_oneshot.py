@@ -78,6 +78,12 @@ DOCKER_STOP_TIMEOUT_SEC = int(MAX_HARD_TIMEOUT_SECONDS) + int(TERM_GRACE_SEC) + 
 MAX_RUN_BUDGET_SECONDS = float(MD06_HEADROOM_SECONDS) - 1.0
 # ENTRYPOINT is fixed in Dockerfile.md08c4b; docker run supplies only these args.
 ENTRYPOINT_MODULE = "app.md08_c4b_entrypoint"
+# Digested linked ops snapshot bound into the oneshot container — worker must
+# not reload a different snapshot after PID1 validation.
+ENV_LINKED_SNAPSHOT_DIGEST = "FOLIOSENTRY_MD08_C4B_LINKED_SNAPSHOT_DIGEST"
+ENV_RUN_BUDGET_SECONDS = "FOLIOSENTRY_MD08_C4B_RUN_BUDGET_SECONDS"
+# Ops launcher unlock is C5 (not C4-C synthetic verification).
+MD08C4B_OPS_LAUNCHER_ACTIVATION_REQUIRES_C5: Literal[True] = True
 
 
 class OneshotError(RuntimeError):
@@ -431,16 +437,29 @@ def build_oneshot_launch_plan(
     )
 
 
-def entrypoint_argv(plan: OneshotLaunchPlan) -> list[str]:
+def entrypoint_argv(
+    plan: OneshotLaunchPlan,
+    *,
+    allow_synthetic_harness: bool = False,
+) -> list[str]:
     """Args after image — Dockerfile ENTRYPOINT already runs the module."""
-    return [
+    args = [
         "--confirm-owner-command",
         "--approval-id", plan.approval_id,
         "--hard-timeout-seconds", str(int(plan.hard_timeout_seconds)),
     ]
+    if allow_synthetic_harness:
+        args.append("--allow-synthetic-harness")
+    return args
 
 
-def docker_run_argv(plan: OneshotLaunchPlan) -> list[str]:
+def docker_run_argv(
+    plan: OneshotLaunchPlan,
+    *,
+    linked_snapshot_digest: str,
+    allow_synthetic_harness: bool = False,
+    synthetic_wall_clock: str | None = None,
+) -> list[str]:
     """Pure argv builder — does not execute Docker.
 
     Image ENTRYPOINT is ``python -m app.md08_c4b_entrypoint``; only argparse
@@ -449,6 +468,18 @@ def docker_run_argv(plan: OneshotLaunchPlan) -> list[str]:
     m = plan.mounts
     if plan.docker_stop_timeout_seconds != DOCKER_STOP_TIMEOUT_SEC:
         raise OneshotError("MD08_C4B_STOP_TIMEOUT_MISMATCH")
+    if not isinstance(linked_snapshot_digest, str) or len(linked_snapshot_digest) != 64:
+        raise OneshotError("MD08_C4B_SNAPSHOT_DIGEST_INVALID")
+    if any(c not in "0123456789abcdef" for c in linked_snapshot_digest):
+        raise OneshotError("MD08_C4B_SNAPSHOT_DIGEST_INVALID")
+    if allow_synthetic_harness:
+        if not synthetic_wall_clock:
+            raise OneshotError("MD08_C4B_SYNTHETIC_CLOCK_REQUIRED")
+        synth_flag = "yes"
+    else:
+        if synthetic_wall_clock:
+            raise OneshotError("MD08_C4B_SYNTHETIC_MIX_FORBIDDEN")
+        synth_flag = "no"
     args = [
         "docker", "run",
         "--name", plan.container_name,
@@ -495,13 +526,16 @@ def docker_run_argv(plan: OneshotLaunchPlan) -> list[str]:
         "-e", "FOLIOSENTRY_MD08_LONG_HISTORY_ENABLED=yes",
         "-e", "FOLIOSENTRY_MD08_OPS_LIVE_HTTPS_APPROVED=no",
         "-e", "FOLIOSENTRY_MD08_NEW_TOKEN_ISSUE_ALLOWED=no",
-        # Never pass synthetic clock into real ops containers.
-        "-e", "FOLIOSENTRY_MD08_C3_SYNTHETIC_INTEGRATION=no",
+        "-e", f"{ENV_LINKED_SNAPSHOT_DIGEST}={linked_snapshot_digest}",
+        "-e", f"{ENV_RUN_BUDGET_SECONDS}={plan.run_budget_seconds}",
+        "-e", f"FOLIOSENTRY_MD08_C3_SYNTHETIC_INTEGRATION={synth_flag}",
     ]
+    if synthetic_wall_clock:
+        args.extend(["-e", f"FOLIOSENTRY_MD08_C3_SYNTHETIC_WALL_CLOCK={synthetic_wall_clock}"])
     for key, value in plan.labels.items():
         args.extend(["--label", f"{key}={value}"])
     args.append(plan.image_digest)
-    args.extend(entrypoint_argv(plan))
+    args.extend(entrypoint_argv(plan, allow_synthetic_harness=allow_synthetic_harness))
     blob = " ".join(args)
     if "docker.sock" in blob:
         raise OneshotError("MD08_C4B_DOCKER_SOCKET_FORBIDDEN")
@@ -509,6 +543,32 @@ def docker_run_argv(plan: OneshotLaunchPlan) -> list[str]:
     if "python -m" in blob or ENTRYPOINT_MODULE in blob:
         raise OneshotError("MD08_C4B_ENTRYPOINT_ARGV_DUPLICATE")
     return args
+
+
+def load_and_bind_linked_snapshot_for_worker(
+    *,
+    projection_dir: Path,
+    kis_shared_dir: Path,
+    now: datetime,
+    run_budget_seconds: float,
+    expected_digest: str | None = None,
+) -> LinkedOpsSnapshot:
+    """PID1/worker: load once, gate, optionally match host-bound digest.
+
+    Callers must reuse this returned snapshot — do not reload a different one.
+    """
+    snapshot = load_linked_ops_snapshot(
+        projection_dir=projection_dir,
+        kis_shared_dir=kis_shared_dir,
+        now=now,
+    )
+    assert_linked_snapshot_allows_worker(
+        snapshot, now=now, run_budget_seconds=run_budget_seconds,
+    )
+    digest = snapshot_digest(snapshot)
+    if expected_digest is not None and digest != expected_digest:
+        raise OneshotError("MD08_C4B_SNAPSHOT_DIGEST_MISMATCH")
+    return snapshot
 
 
 def assert_launch_identity(plan: OneshotLaunchPlan) -> None:
@@ -766,6 +826,8 @@ __all__ = (
     "DEFAULT_OBSERVATION_MAX_AGE",
     "DOCKER_STOP_TIMEOUT_SEC",
     "ENTRYPOINT_MODULE",
+    "ENV_LINKED_SNAPSHOT_DIGEST",
+    "ENV_RUN_BUDGET_SECONDS",
     "LABEL_IMAGE",
     "LABEL_POLICY",
     "LABEL_PROJECT",
@@ -773,6 +835,7 @@ __all__ = (
     "MAX_HARD_TIMEOUT_SECONDS",
     "MAX_RUN_BUDGET_SECONDS",
     "MD08C4B_DOCKER_EXEC_COLLECT_WINDOW_STILL_BLOCKED",
+    "MD08C4B_OPS_LAUNCHER_ACTIVATION_REQUIRES_C5",
     "MD08C4B_OPS_LAUNCHER_EXECUTION_BLOCKED",
     "OPS_LINK_FILENAME",
     "POLICY_VERSION",
@@ -796,6 +859,7 @@ __all__ = (
     "entrypoint_argv",
     "estimate_run_budget_seconds",
     "hold_common_launcher_flock",
+    "load_and_bind_linked_snapshot_for_worker",
     "load_backup_fixture",
     "load_linked_ops_snapshot",
     "new_run_id",
