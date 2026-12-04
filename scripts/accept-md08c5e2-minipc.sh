@@ -176,6 +176,7 @@ def timeout_runner(args, timeout):
         cid = args[2]
         if not CID.fullmatch(cid):
             raise RuntimeError("START_ID_INVALID")
+        capture["cid"] = cid
         started = time.monotonic()
         proc = actual(["start", cid], min(timeout, 5.0))
         if proc.returncode:
@@ -204,15 +205,17 @@ def timeout_runner(args, timeout):
         print("A_LIVE_CONTAINER", json.dumps(capture, sort_keys=True), flush=True)
         raise subprocess.TimeoutExpired(args, timeout)
     if args[:2] == ["rm", "-f"]:
-        if args[2] != capture.get("cid"):
-            raise RuntimeError("FORCE_REMOVE_ID_MISMATCH")
-        capture["force_rm"] = True
+        # Do not obstruct the supervisor's independently verified cleanup
+        # if the diagnostic capture itself failed.
+        if args[2] == capture.get("cid"):
+            capture["force_rm"] = True
     return actual(args, timeout)
 
 a = execute(run_id, image, timeout_runner)
 print("A_RESULT", json.dumps(asdict(a), sort_keys=True), flush=True)
 if not (a.reason == "MD08_C5D_DOCKER_TIMEOUT" and a.cleanup_verified
-        and capture.get("force_rm") and a.container_id == capture.get("cid")):
+        and capture.get("force_rm") and "cgroup" in capture
+        and a.container_id == capture.get("cid")):
     raise RuntimeError("A_FORCE_CLEANUP_NOT_VERIFIED")
 check_absent(a.container_id)
 pid_stat = Path(f"/proc/{capture['pid']}/stat")
@@ -243,16 +246,21 @@ def refresh_runner(args, timeout):
         raise RuntimeError("STALE_SNAPSHOT_START_FORBIDDEN")
     p = actual(args, timeout)
     if args[0] == "create" and p.returncode == 0:
-        bindings = [args[i+1] for i, value in enumerate(args[:-1]) if value == "--mount"]
-        roots = [item.split("src=", 1)[1].split(",", 1)[0]
-                 for item in bindings if ",dst=/run/kis-state," in item]
-        if len(roots) != 1:
-            raise RuntimeError("SCRATCH_MOUNT_IDENTITY_UNVERIFIED")
-        kis = Path(roots[0]).resolve(strict=True)
-        if parent not in kis.parents or kis.name != "kis-shared":
-            raise RuntimeError("NOT_SCRATCH_STATE")
-        invalidate_ops_link(kis)
-        seen["invalidated"] = True
+        # Always return the actual full create ID even if fault injection
+        # fails; the supervisor must retain that identity for cleanup.
+        try:
+            bindings = [args[i+1] for i, value in enumerate(args[:-1]) if value == "--mount"]
+            roots = [item.split("src=", 1)[1].split(",", 1)[0]
+                     for item in bindings if ",dst=/run/kis-state," in item]
+            if len(roots) != 1:
+                raise RuntimeError("SCRATCH_MOUNT_IDENTITY_UNVERIFIED")
+            kis = Path(roots[0]).resolve(strict=True)
+            if parent not in kis.parents or kis.name != "kis-shared":
+                raise RuntimeError("NOT_SCRATCH_STATE")
+            invalidate_ops_link(kis)
+            seen["invalidated"] = True
+        except Exception:
+            seen["injection_error"] = True
     return p
 b = execute(run_id, image, refresh_runner)
 print("B_RESULT", json.dumps(asdict(b), sort_keys=True), flush=True)
@@ -278,7 +286,11 @@ def residual_runner(args, timeout):
         seen["removed"] = True
     return p
 try:
-    c = execute(run_id, image, residual_runner)
+    # Prevent simultaneous use of the real supervisor while C deliberately
+    # routes the fault record to a separate test registry.
+    with hold_common_launcher_flock(real_registry):
+        watchdog._require_no_pending(real_registry / "pending.json")
+        c = execute(run_id, image, residual_runner)
     print("C_RESULT", json.dumps(asdict(c), sort_keys=True), flush=True)
     pending = fault_registry / "pending.json"
     if not (seen["removed"] and seen["injected"] and not c.cleanup_verified
