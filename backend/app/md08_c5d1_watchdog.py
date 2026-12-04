@@ -105,6 +105,9 @@ def _verify_synthetic_credentials(mounts) -> None:
 def _assert_safe_parent(parent: Path) -> None:
     if not parent.is_absolute() or parent.resolve(strict=True) != parent or not parent.is_dir():
         raise OneshotError("MD08_C5D_SCRATCH_PARENT_INVALID")
+    info = parent.lstat()
+    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        raise OneshotError("MD08_C5D_SCRATCH_PARENT_NOT_PRIVATE")
     home = Path.home().resolve()
     for forbidden in (home / ".config" / "folio-sentry",
                       home / ".local" / "state" / "folio-sentry",
@@ -185,7 +188,9 @@ def execute_supervised_synthetic(
     started = mono_clock()
     deadline = started + plan.run_budget_seconds
     launch_deadline = deadline - CLEANUP_RESERVE_SECONDS
-    intent = root / "watchdog-intent.json"
+    # A fresh workspace cannot bypass a prior uncertain create for the
+    # same run ID in this private parent. Never delete this journal here.
+    intent = parent / f"md08c5d1-{run_id}.intent.json"
     evidence_path = root / "watchdog-result.json"
 
     def call(args, *, until=deadline, cap=5.0):
@@ -256,8 +261,12 @@ def execute_supervised_synthetic(
             ]
             if _fingerprint(mounts) != pinned:
                 raise OneshotError("MD08_C5D_MOUNT_IDENTITY_CHANGED")
-            _write_once(intent, {"run_id": run_id, "image_id": image_id,
-                                 "name": plan.container_name, "revision": expected_revision})
+            try:
+                _write_once(intent, {"run_id": run_id, "image_id": image_id,
+                                     "name": plan.container_name, "revision": expected_revision,
+                                     "scratch": str(root)})
+            except FileExistsError as exc:
+                raise OneshotError("MD08_C5D_PRIOR_RUN_INTENT") from exc
             raw_id = checked(create_args, until=launch_deadline).strip()
             if not _CID.fullmatch(raw_id):
                 raise OneshotError("MD08_C5D_CREATE_ID_UNKNOWN")
@@ -287,6 +296,8 @@ def execute_supervised_synthetic(
             reason = "PASS" if exit_code == 0 and outcome else "MD08_C5D_WORKER_FAILED"
         except OneshotError as exc:
             reason = str(exc)
+        except OSError:
+            reason = "MD08_C5D_LOCAL_IO_FAILED"
         finally:
             if cid is not None:
                 try:
