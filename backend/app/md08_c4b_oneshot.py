@@ -259,11 +259,17 @@ def validate_mount_plan(mounts: MountPlan) -> MountPlan:
 
 def _read_observation_bytes(path: Path) -> tuple[bytes, datetime]:
     validate_existing_private_file(path, code="MD08_C4B_OBS", max_bytes=MAX_OBS_BYTES)
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
-        raw = os.read(fd, MAX_OBS_BYTES + 1)
-    finally:
-        os.close(fd)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if not private_mode(info, stat.S_ISREG, 0o600) or info.st_nlink != 1:
+                raise OneshotError("MD08_C4B_OBS_PERMS_INVALID")
+            raw = os.read(fd, MAX_OBS_BYTES + 1)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise OneshotError("MD08_C4B_OBS_READ_FAILED") from exc
     if len(raw) > MAX_OBS_BYTES:
         raise OneshotError("MD08_C4B_OBS_TOO_LARGE")
     try:
@@ -320,10 +326,7 @@ def load_linked_ops_snapshot(
         link2 = read_ops_link(kis_shared_dir)
     except OpsRefreshError as exc:
         raise OneshotError(str(exc)) from exc
-    if (
-        link2.projection_generation_id != generation.generation_id
-        or link2.observation_written_at != obs_written
-    ):
+    if link2 != link:
         raise OneshotError("MD08_C4B_OPS_LINK_RACE")
     return LinkedOpsSnapshot(
         generation=generation,
