@@ -63,6 +63,34 @@ _TZ_ALIASES = {
     "PDT": "America/Los_Angeles",
 }
 _REQUIRED_KEYS = ("Id", "ActiveState", "SubState", "UnitFileState")
+# Known systemd ActiveState values only. Anything else → UNCLEAR.
+_KNOWN_ACTIVE_STATES = frozenset({
+    "active",
+    "inactive",
+    "activating",
+    "deactivating",
+    "failed",
+    "reloading",
+})
+# Conservative SubState allow-list for timer/service units we observe.
+# Unlisted combinations fail closed as UNCLEAR (MiniPC matrix = C4-C/D).
+_KNOWN_SUB_STATES = frozenset({
+    "dead",
+    "running",
+    "waiting",
+    "elapsed",
+    "exited",
+    "failed",
+    "start",
+    "stop",
+    "auto-restart",
+    "reload",
+    "listening",
+    "plugged",
+    "mounted",
+    "active",
+    "abandoned",
+})
 
 
 class ObservationWriterError(RuntimeError):
@@ -143,6 +171,10 @@ def _require_aware(now: datetime) -> datetime:
 
 def _active(state: str) -> bool:
     return state in {"active", "activating", "reloading"}
+
+
+def _known_state_pair(active: str, sub: str) -> bool:
+    return active in _KNOWN_ACTIVE_STATES and sub in _KNOWN_SUB_STATES
 
 
 def _unclear_facts(market: Literal["KR", "US"], now: datetime) -> SystemdTimerFacts:
@@ -229,6 +261,8 @@ def _require_unit_props(
         raise ObservationWriterError("MD08_C4A_SYSTEMCTL_STATE_UNKNOWN")
     if unit_file in {"", "unknown"}:
         raise ObservationWriterError("MD08_C4A_SYSTEMCTL_STATE_UNKNOWN")
+    if not _known_state_pair(active, sub):
+        raise ObservationWriterError("MD08_C4A_SYSTEMCTL_STATE_UNCLEAR")
     return unit_id, active, sub, unit_file
 
 

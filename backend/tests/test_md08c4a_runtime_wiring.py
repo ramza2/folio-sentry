@@ -32,7 +32,12 @@ from app.md08_md06_observation_writer import (
     parse_systemctl_show,
     write_observation_from_systemctl,
 )
-from app.md08_md06_ops_refresh import OpsRefreshError, refresh_projection_and_observation
+from app.md08_md06_ops_refresh import (
+    OPS_LINK_FILENAME,
+    OpsRefreshError,
+    read_ops_link,
+    refresh_projection_and_observation,
+)
 from app.md08_md06_ro_projection import (
     ALLOWED_NAMES,
     GENERATION_NAME,
@@ -206,6 +211,81 @@ def test_ro_projection_same_as_lock_rejected(tmp_path: Path):
         )
 
 
+def test_ro_projection_source_equals_dest_rejected(tmp_path: Path):
+    shared = _private_dir(tmp_path / "shared")
+    lock = _private_dir(tmp_path / "lock")
+    _seed_source(shared)
+    with pytest.raises(Md06RoProjectionError, match="MD08_C4A_PATH_ALIAS_OR_NESTED"):
+        publish_md06_ro_projection(
+            source_config_dir=shared,
+            projection_dir=shared,
+            lock_root=lock,
+            now=QUIET,
+        )
+
+
+def test_ro_projection_nested_paths_rejected(tmp_path: Path):
+    source = _private_dir(tmp_path / "config")
+    lock = _private_dir(tmp_path / "kis-shared")
+    _seed_source(source)
+    nested = source / "nested-ro"
+    with pytest.raises(Md06RoProjectionError, match="MD08_C4A_PATH_ALIAS_OR_NESTED"):
+        publish_md06_ro_projection(
+            source_config_dir=source,
+            projection_dir=nested,
+            lock_root=lock,
+            now=QUIET,
+        )
+
+
+def test_ro_projection_symlink_alias_rejected(tmp_path: Path):
+    source = _private_dir(tmp_path / "config")
+    lock = _private_dir(tmp_path / "kis-shared")
+    state = _private_dir(tmp_path / "state")
+    _seed_source(source)
+    alias = state / "ro-alias"
+    alias.symlink_to(source)
+    with pytest.raises(Md06RoProjectionError, match="PATH_SYMLINK|PATH_ALIAS"):
+        publish_md06_ro_projection(
+            source_config_dir=source,
+            projection_dir=alias,
+            lock_root=lock,
+            now=QUIET,
+        )
+
+
+def test_ro_projection_foreign_file_fail_closed_no_delete(tmp_path: Path):
+    source = _private_dir(tmp_path / "config")
+    lock = _private_dir(tmp_path / "kis-shared")
+    projection = _private_dir(tmp_path / "state") / "ro"
+    _seed_source(source)
+    publish_md06_ro_projection(
+        source_config_dir=source,
+        projection_dir=projection,
+        lock_root=lock,
+        now=QUIET,
+    )
+    foreign = projection / "unexpected.txt"
+    foreign.write_text("foreign", encoding="utf-8")
+    os.chmod(foreign, 0o600)
+    source_schedule = (source / "md06-schedule.json").read_bytes()
+    source_mtime = (source / "md06-schedule.json").stat().st_mtime_ns
+    with pytest.raises(Md06RoProjectionError, match="MD08_C4A_FOREIGN_FILE"):
+        publish_md06_ro_projection(
+            source_config_dir=source,
+            projection_dir=projection,
+            lock_root=lock,
+            now=QUIET + timedelta(seconds=1),
+        )
+    assert foreign.exists()
+    assert foreign.read_text(encoding="utf-8") == "foreign"
+    assert (source / "md06-schedule.json").read_bytes() == source_schedule
+    assert (source / "md06-schedule.json").stat().st_mtime_ns == source_mtime
+    assert not (projection / GENERATION_NAME).exists()
+    with pytest.raises(Md06RoProjectionError, match="FOREIGN_FILE"):
+        read_projection_generation(projection, now=QUIET + timedelta(seconds=1))
+
+
 def test_ro_projection_source_change_during_read(tmp_path: Path, monkeypatch):
     source = _private_dir(tmp_path / "config")
     lock = _private_dir(tmp_path / "kis-shared")
@@ -277,6 +357,43 @@ def test_provider_split_roots_requires_generation(tmp_path: Path):
         lock_root=lock,
         now=QUIET,
     )
+    provider = Md06RealtimeScheduleProvider(
+        lock,
+        schedule_directory=schedule,
+        require_split_roots=True,
+        timer_facts=lambda: synthetic_quiet_facts(QUIET),
+        active_target_counts=lambda: (0, 0),
+        now=lambda: QUIET,
+    )
+    kr, us = provider()
+    assert kr.schedule_clarity == "KNOWN"
+    assert us.schedule_clarity == "KNOWN"
+
+
+def test_provider_uses_same_generation_payloads(tmp_path: Path, monkeypatch):
+    """Validated generation payloads must be used; disk schedule re-read forbidden."""
+    lock = _private_dir(tmp_path / "kis-shared")
+    schedule = _private_dir(tmp_path / "md06-ro")
+    source = _private_dir(tmp_path / "config")
+    _seed_source(source, recorded_at=QUIET)
+    result = publish_md06_ro_projection(
+        source_config_dir=source,
+        projection_dir=schedule,
+        lock_root=lock,
+        now=QUIET,
+    )
+    gen = read_projection_generation(schedule, now=QUIET)
+    assert gen.payloads["md06-schedule.json"]
+    assert set(gen.payloads) == ALLOWED_NAMES
+    assert gen.generation_id == result.generation_id
+
+    import app.md08_md06_observation as obs_mod
+
+    def boom(*_a, **_k):
+        raise AssertionError("post-validation disk re-read is forbidden")
+
+    monkeypatch.setattr(obs_mod, "read_md06_schedule_config", boom)
+    monkeypatch.setattr(obs_mod, "read_md06_last_status", boom)
     provider = Md06RealtimeScheduleProvider(
         lock,
         schedule_directory=schedule,
@@ -635,6 +752,47 @@ def test_observation_writer_backup_unknown_blocks(tmp_path: Path):
     assert backup_blocks_md08(backup) is True
 
 
+def test_observation_writer_unknown_active_state_unclear(tmp_path: Path):
+    now = MON
+    kr_next = datetime(2026, 12, 1, 7, 0, tzinfo=ZoneInfo("Asia/Seoul")).astimezone(
+        timezone.utc
+    )
+    us_next = datetime(2026, 12, 1, 7, 0, tzinfo=ZoneInfo("America/New_York")).astimezone(
+        timezone.utc
+    )
+    table = _fake_show_factory(now=now, kr_next=kr_next, us_next=us_next)
+    table[TIMER_UNITS["KR"]]["ActiveState"] = "weird-state"
+    table[TIMER_UNITS["KR"]]["SubState"] = "waiting"
+    kis = _private_dir(tmp_path / "kis-shared")
+
+    def show(unit: str):
+        return table[unit]
+
+    facts = observe_unit_pair("KR", show=show, now=now, validate_fire=True)
+    assert facts.clarity == "UNCLEAR"
+
+
+def test_observation_writer_unknown_substate_unclear(tmp_path: Path):
+    now = MON
+    kr_next = datetime(2026, 12, 1, 7, 0, tzinfo=ZoneInfo("Asia/Seoul")).astimezone(
+        timezone.utc
+    )
+    us_next = datetime(2026, 12, 1, 7, 0, tzinfo=ZoneInfo("America/New_York")).astimezone(
+        timezone.utc
+    )
+    table = _fake_show_factory(now=now, kr_next=kr_next, us_next=us_next)
+    table[SERVICE_UNITS["US"]]["SubState"] = "mystery-substate"
+    kis = _private_dir(tmp_path / "kis-shared")
+
+    def show(unit: str):
+        return table[unit]
+
+    result = write_observation_from_systemctl(
+        kis, show=show, now=now, validate_fire=True,
+    )
+    assert result.us.clarity == "UNCLEAR"
+
+
 def test_linked_refresh_invalidates_obs_on_projection_failure(tmp_path: Path):
     source = _private_dir(tmp_path / "config")
     lock = _private_dir(tmp_path / "kis-shared")
@@ -697,6 +855,9 @@ def test_linked_refresh_success_then_provider_known(tmp_path: Path):
         now=now,
     )
     assert linked.observation.kr.clarity == "KNOWN"
+    link = read_ops_link(lock)
+    assert link.projection_generation_id == linked.projection.generation_id
+    assert link.observation_written_at == linked.observation.written_at
     provider = Md06RealtimeScheduleProvider(
         lock,
         schedule_directory=projection,
@@ -707,6 +868,98 @@ def test_linked_refresh_success_then_provider_known(tmp_path: Path):
     kr, us = provider()
     assert kr.schedule_clarity == "KNOWN"
     assert us.schedule_clarity == "KNOWN"
+
+
+def test_linked_refresh_oserror_fail_closed(tmp_path: Path, monkeypatch):
+    source = _private_dir(tmp_path / "config")
+    lock = _private_dir(tmp_path / "kis-shared")
+    projection = _private_dir(tmp_path / "state") / "ro"
+    _seed_source(source, recorded_at=MON)
+    now = MON
+    kr_next = datetime(2026, 12, 1, 7, 0, tzinfo=ZoneInfo("Asia/Seoul")).astimezone(
+        timezone.utc
+    )
+    us_next = datetime(2026, 12, 1, 7, 0, tzinfo=ZoneInfo("America/New_York")).astimezone(
+        timezone.utc
+    )
+    table = _fake_show_factory(now=now, kr_next=kr_next, us_next=us_next)
+
+    def show(unit: str):
+        return table[unit]
+
+    # Seed prior KNOWN observation that must be cleared on partial failure.
+    write_observation_from_systemctl(lock, show=show, now=now)
+    assert (lock / HOST_OBSERVATION_FILENAME).exists()
+
+    import app.md08_md06_ops_refresh as refresh_mod
+
+    def boom(*_a, **_k):
+        raise OSError("simulated observation write failure")
+
+    monkeypatch.setattr(refresh_mod, "write_observation_from_systemctl", boom)
+    with pytest.raises(OpsRefreshError):
+        refresh_projection_and_observation(
+            source_config_dir=source,
+            projection_dir=projection,
+            kis_shared_dir=lock,
+            lock_root=lock,
+            show=show,
+            now=now,
+        )
+    assert not (lock / HOST_OBSERVATION_FILENAME).exists()
+    assert not (lock / OPS_LINK_FILENAME).exists()
+    assert not (projection / GENERATION_NAME).exists()
+
+
+def test_provider_stale_ops_link_unclear(tmp_path: Path):
+    source = _private_dir(tmp_path / "config")
+    lock = _private_dir(tmp_path / "kis-shared")
+    projection = _private_dir(tmp_path / "state") / "ro"
+    _seed_source(source, recorded_at=MON)
+    now = MON
+    kr_next = datetime(2026, 12, 1, 7, 0, tzinfo=ZoneInfo("Asia/Seoul")).astimezone(
+        timezone.utc
+    )
+    us_next = datetime(2026, 12, 1, 7, 0, tzinfo=ZoneInfo("America/New_York")).astimezone(
+        timezone.utc
+    )
+    table = _fake_show_factory(now=now, kr_next=kr_next, us_next=us_next)
+
+    def show(unit: str):
+        return table[unit]
+
+    refresh_projection_and_observation(
+        source_config_dir=source,
+        projection_dir=projection,
+        kis_shared_dir=lock,
+        lock_root=lock,
+        show=show,
+        now=now,
+    )
+    # Break generation↔observation linkage.
+    (lock / OPS_LINK_FILENAME).write_text(
+        json.dumps(
+            {
+                "schema": "MD08C4A_OPS_LINK_V1",
+                "policy_version": "MD08C4A_OPS_REFRESH_V2",
+                "projection_generation_id": "not-the-real-generation",
+                "observation_written_at": now.isoformat(),
+                "written_at": now.isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(lock / OPS_LINK_FILENAME, 0o600)
+    provider = Md06RealtimeScheduleProvider(
+        lock,
+        schedule_directory=projection,
+        require_split_roots=True,
+        active_target_counts=lambda: (0, 0),
+        now=lambda: now,
+    )
+    kr, us = provider()
+    assert kr.schedule_clarity == "UNCLEAR"
+    assert us.schedule_clarity == "UNCLEAR"
 
 
 def test_stale_obs_without_generation_unclear(tmp_path: Path):
@@ -768,6 +1021,12 @@ def test_md06_collect_unit_templates_unchanged():
     assert "OnActiveSec=30s" in obs_timer
     assert "OnUnitActiveSec=30s" in obs_timer
     assert "Persistent=false" in obs_timer
+    obs_service = (
+        root / "ops/systemd/foliosentry-md06-observation.service"
+    ).read_text(encoding="utf-8")
+    assert "md06-ro-projection-publish.py" in obs_service
+    assert "--with-observation" in obs_service
+    assert "md06-host-observation-writer.py" not in obs_service
 
 
 def test_wrapper_blocks_collect_window_until_c4b():
@@ -783,20 +1042,31 @@ def test_wrapper_blocks_collect_window_until_c4b():
             assert "/var/foliosentry/" not in stripped
 
 
-def test_host_writer_module_avoids_sqlalchemy():
+def test_host_path_modules_stdlib_only():
     root = Path(__file__).resolve().parents[2]
-    text = (root / "backend/app/md08_md06_observation_writer.py").read_text(
-        encoding="utf-8"
-    )
-    imports = [
-        line for line in text.splitlines()
+    for rel in (
+        "backend/app/md08_md06_fs_contract.py",
+        "backend/app/md08_md06_ro_projection.py",
+        "backend/app/md08_md06_observation_writer.py",
+        "backend/app/md08_md06_ops_refresh.py",
+    ):
+        text = (root / rel).read_text(encoding="utf-8")
+        imports = [
+            line for line in text.splitlines()
+            if line.lstrip().startswith(("import ", "from "))
+        ]
+        blob = "\n".join(imports).lower()
+        assert "sqlalchemy" not in blob, rel
+        assert "portfolio_models" not in blob, rel
+        assert "md08_md06_observation import" not in blob, rel
+    writer_imports = [
+        line
+        for line in (root / "backend/app/md08_md06_observation_writer.py")
+        .read_text(encoding="utf-8")
+        .splitlines()
         if line.lstrip().startswith(("import ", "from "))
     ]
-    blob = "\n".join(imports).lower()
-    assert "sqlalchemy" not in blob
-    assert "portfolio_models" not in blob
-    assert "md08_md06_observation import" not in blob
-    assert any("md08_long_history_planner" in line for line in imports)
+    assert any("md08_long_history_planner" in line for line in writer_imports)
 
 
 def test_live_https_activation_still_false():

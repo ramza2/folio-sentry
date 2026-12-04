@@ -1,14 +1,15 @@
 [Unit]
-Description=FolioSentry MD06 host observation writer (MD08C4-A template)
+Description=FolioSentry MD06 RO projection + observation linked refresh (MD08C4-A template)
 ConditionPathIsDirectory=%h/folio-sentry
 # Template only — do not enable/start without separate owner approval.
 # Does not modify MD06 collect timers/services.
+# Runs linked refresh so projection generation and observation stay paired.
 
 [Service]
 Type=oneshot
 UMask=0077
 WorkingDirectory=%h/folio-sentry
-ExecStart=/usr/bin/python3 %h/folio-sentry/scripts/md06-host-observation-writer.py --confirm-owner-command
+ExecStart=/usr/bin/python3 %h/folio-sentry/scripts/md06-ro-projection-publish.py --confirm-owner-command --with-observation
 Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=6
