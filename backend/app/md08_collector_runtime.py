@@ -367,6 +367,7 @@ def build_ops_bundle(
     require_split_roots: bool = False,
     self_holds_lock: Callable[[], bool] | None = None,
     clock: Callable[[], datetime] | None = None,
+    expected_snapshot_digest: str | None = None,
 ) -> OpsCollectorBundle:
     validate_shared_state_directory(md06_dir)
     require_private_progress_dir(progress_dir)
@@ -397,6 +398,8 @@ def build_ops_bundle(
     holds = self_holds_lock or (
         lambda: getattr(controller, "_owner_thread_id", None) is not None
     )
+    if expected_snapshot_digest is not None and schedule_provider is not None:
+        raise RuntimeErrorCode("MD08_C5B_BOUND_PROVIDER_OVERRIDE")
     provider = schedule_provider or Md06RealtimeScheduleProvider(
         md06_dir,
         schedule_directory=md06_schedule_dir,
@@ -404,6 +407,7 @@ def build_ops_bundle(
         self_holds_lock=holds,
         active_target_counts=lambda: count_active_tracked_targets(session_factory),
         now=wall,
+        expected_snapshot_digest=expected_snapshot_digest,
     )
     resolver = make_session_factory_resolver(session_factory)
     assert_ops_resolver(resolver)
