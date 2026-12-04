@@ -32,6 +32,7 @@ from app.md08_collector_runtime import (
     ENV_SUPERVISOR_PERMIT,
     ENV_SYNTHETIC_INTEGRATION,
     ENV_SYNTHETIC_SQLITE,
+    ENV_SYNTHETIC_WALL_CLOCK,
     PILOT_SCOPE,
     RuntimeErrorCode,
     SupervisorPermit,
@@ -43,11 +44,13 @@ from app.md08_collector_runtime import (
     mint_supervisor_permit,
     plan_pilot_job,
     preview_pilot_plan,
+    resolve_ops_wall_clock,
     run_isolated_worker,
     safe_status_line,
     verify_runtime_gates,
     worker_argv_for_command,
 )
+from app.md08_long_history_planner import md06_collection_window_open
 from app.md08_execution_safety import (
     ENV_ALLOW_NEW_TOKEN,
     ENV_ENABLED,
@@ -111,7 +114,12 @@ APPROVAL = PilotApproval(
 KR_KEY = instrument_key("KR", "005930")
 US_KEY = instrument_key("US", "AAPL")
 QUIET = datetime(2026, 12, 1, 0, 0, tzinfo=ZoneInfo("Asia/Seoul"))
+# Tue 08:00 KST — KR MD06 collection window open (06:00–12:00); US still closed.
+MD06_OPEN = datetime(2026, 12, 1, 8, 0, tzinfo=ZoneInfo("Asia/Seoul"))
 CREDS = KisCredentials("synthetic-appkey", "synthetic-appsecret")
+assert md06_collection_window_open("KR", QUIET) is False
+assert md06_collection_window_open("US", QUIET) is False
+assert md06_collection_window_open("KR", MD06_OPEN) is True
 
 
 def _private_dirs(tmp_path: Path):
@@ -998,8 +1006,67 @@ def test_cli_collect_window_without_isolated_rejected(tmp_path: Path, monkeypatc
     assert code != 0
 
 
+def test_synthetic_wall_clock_ignored_without_synthetic_integration(monkeypatch):
+    """Production/default path must ignore frozen-clock env (no policy bypass)."""
+    monkeypatch.delenv(ENV_SYNTHETIC_INTEGRATION, raising=False)
+    monkeypatch.setenv(ENV_SYNTHETIC_WALL_CLOCK, QUIET.isoformat())
+    assert resolve_ops_wall_clock() is None
+    assert resolve_ops_wall_clock(environ={
+        ENV_SYNTHETIC_WALL_CLOCK: QUIET.isoformat(),
+    }) is None
+
+
+def test_synthetic_wall_clock_honored_only_with_integration(monkeypatch):
+    monkeypatch.setenv(ENV_SYNTHETIC_INTEGRATION, "yes")
+    monkeypatch.setenv(ENV_SYNTHETIC_WALL_CLOCK, QUIET.isoformat())
+    clock = resolve_ops_wall_clock()
+    assert clock is not None
+    assert clock() == QUIET
+    with pytest.raises(RuntimeErrorCode, match="MD08_C3_SYNTHETIC_WALL_CLOCK_INVALID"):
+        resolve_ops_wall_clock(environ={
+            ENV_SYNTHETIC_INTEGRATION: "yes",
+            ENV_SYNTHETIC_WALL_CLOCK: "not-a-timestamp",
+        })
+    with pytest.raises(RuntimeErrorCode, match="MD08_C3_SYNTHETIC_WALL_CLOCK_INVALID"):
+        resolve_ops_wall_clock(environ={
+            ENV_SYNTHETIC_INTEGRATION: "yes",
+            ENV_SYNTHETIC_WALL_CLOCK: "2026-12-01T00:00:00",  # naive
+        })
+
+
+def test_build_ops_bundle_production_ignores_synthetic_wall_clock_env(
+    tmp_path: Path, monkeypatch,
+):
+    """build_ops_bundle without synthetic integration keeps real wall clock."""
+    md06, md08 = _private_dirs(tmp_path)
+    _write_schedule(md06)
+    monkeypatch.setenv(ENV_ENABLED, "yes")
+    monkeypatch.delenv(ENV_SYNTHETIC_INTEGRATION, raising=False)
+    monkeypatch.setenv(ENV_SYNTHETIC_WALL_CLOCK, QUIET.isoformat())
+    monkeypatch.delenv(ENV_OPS_LIVE_HTTPS, raising=False)
+    session_factory = _seed_pilot_db(tmp_path)
+    bundle = build_ops_bundle(
+        md06_dir=md06,
+        progress_dir=md08,
+        session_factory=session_factory,
+        approval=APPROVAL,
+        outbound_https=False,
+        allow_new_token=True,
+        schedule_provider=lambda: _quiet_schedule(),
+    )
+    now = bundle.controller._now()  # noqa: SLF001 — production-clock proof
+    assert now != QUIET
+    # Within a few seconds of real UTC (not frozen QUIET).
+    delta = abs((datetime.now(now.tzinfo) - now).total_seconds())
+    assert delta < 5
+
+
 def test_synthetic_supervised_collect_empty_window(tmp_path: Path, monkeypatch):
-    """FD-adopted permit → C1/C2 collect → empty DB commit (sqlite) → advance."""
+    """FD-adopted permit → C1/C2 collect → empty DB commit (sqlite) → advance.
+
+    Controller recomputes MD06 windows from its wall clock (not schedule
+    provider flags alone), so synthetic collects must freeze a quiet clock.
+    """
     from app.md08_collector_runtime import (
         adopt_sealed_permit_in_process,
         seal_supervisor_channel,
@@ -1020,7 +1087,9 @@ def test_synthetic_supervised_collect_empty_window(tmp_path: Path, monkeypatch):
         outbound_https=False,
         allow_new_token=True,
         schedule_provider=lambda: _quiet_schedule(),
+        clock=lambda: QUIET,
     )
+    assert bundle.controller._now() == QUIET  # noqa: SLF001
     create_pilot_job(bundle.progress, approval=APPROVAL, target_end=date(2026, 12, 1))
     with bundle.controller.execution_lock():
         bundle.controller.start_or_resume_wait()
@@ -1038,6 +1107,44 @@ def test_synthetic_supervised_collect_empty_window(tmp_path: Path, monkeypatch):
     progress = bundle.progress.load_progress(KR_KEY)
     assert progress.http_intent_phase == "NONE"
     assert progress.next_window_index >= 1
+
+
+def test_synthetic_supervised_collect_blocked_when_md06_window_open(
+    tmp_path: Path, monkeypatch,
+):
+    """Same synthetic path with fixed MD06-open clock must fail closed."""
+    from app.md08_collector_runtime import (
+        adopt_sealed_permit_in_process,
+        seal_supervisor_channel,
+    )
+    md06, md08 = _private_dirs(tmp_path)
+    _write_schedule(md06)
+    monkeypatch.setenv(ENV_ENABLED, "yes")
+    monkeypatch.setenv(ENV_ALLOW_NEW_TOKEN, "yes")
+    monkeypatch.setenv(ENV_SYNTHETIC_INTEGRATION, "yes")
+    monkeypatch.delenv(ENV_OPS_LIVE_HTTPS, raising=False)
+    session_factory = _seed_pilot_db(tmp_path)
+    bundle = build_ops_bundle(
+        md06_dir=md06,
+        progress_dir=md08,
+        session_factory=session_factory,
+        approval=APPROVAL,
+        outbound_https=False,
+        allow_new_token=True,
+        # Provider claims quiet, but controller recomputes from MD06_OPEN.
+        schedule_provider=lambda: _quiet_schedule(),
+        clock=lambda: MD06_OPEN,
+    )
+    create_pilot_job(bundle.progress, approval=APPROVAL, target_end=date(2026, 12, 1))
+    with bundle.controller.execution_lock():
+        bundle.controller.start_or_resume_wait()
+    channel = seal_supervisor_channel(approval=APPROVAL, allow_synthetic=True)
+    permit = adopt_sealed_permit_in_process(channel, approval=APPROVAL)
+    with pytest.raises(CollectorError, match="MD08_MD06_WINDOW_OPEN"):
+        collect_one_window_ops(
+            bundle, KR_KEY, credentials=CREDS,
+            supervisor_permit=permit, transport=_StubTransport(),
+        )
 
 
 def test_host_wrapper_isolates_collect_and_start():
@@ -1255,13 +1362,9 @@ def test_https_loopback_delayed_and_trickle_real_server():
         server.shutdown()
 
 
-def test_subprocess_cli_supervisor_worker_synthetic_collect(tmp_path: Path, monkeypatch):
-    """Real CLI subprocess: collect-window --isolated → FD seal → worker → C1/C2."""
-    from app.md08_md06_observation import write_md06_host_observation_file
+def _seed_subprocess_pilot_db(tmp_path: Path) -> Path:
     from app.auth_models import AuthBase
 
-    md06, md08 = _private_dirs(tmp_path)
-    _write_schedule(md06)
     db_path = tmp_path / "synth.db"
     engine = create_engine(f"sqlite:///{db_path}")
     AuthBase.metadata.create_all(engine)
@@ -1284,29 +1387,35 @@ def test_subprocess_cli_supervisor_worker_synthetic_collect(tmp_path: Path, monk
         session.commit()
     finally:
         session.close()
+    return db_path
 
-    now = datetime.now(ZoneInfo("Asia/Seoul"))
-    facts = synthetic_quiet_facts(now, kr_timer_enabled=True, us_timer_enabled=True)
+
+def _subprocess_synth_env(tmp_path: Path, md06: Path, md08: Path, *, clock: datetime) -> dict[str, str]:
+    """Parent/child share the same frozen clock + observation timestamps."""
+    from app.md08_md06_observation import write_md06_host_observation_file
+
+    db_path = _seed_subprocess_pilot_db(tmp_path)
+    facts = synthetic_quiet_facts(clock, kr_timer_enabled=True, us_timer_enabled=True)
     write_md06_host_observation_file(
         md06 / "md06-host-observation.json",
-        kr=facts[0], us=facts[1], written_at=now,
+        kr=facts[0], us=facts[1], written_at=clock,
     )
-
     env = os.environ.copy()
     env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
     env[ENV_ENABLED] = "yes"
     env[ENV_ALLOW_NEW_TOKEN] = "yes"
     env[ENV_SYNTHETIC_INTEGRATION] = "yes"
     env[ENV_SYNTHETIC_SQLITE] = str(db_path)
+    env[ENV_SYNTHETIC_WALL_CLOCK] = clock.isoformat()
     env.pop(ENV_OPS_LIVE_HTTPS, None)
     env[ENV_OWNER_APPROVAL_ID] = APPROVAL.approval_id
+    return env
 
-    create = __import__("subprocess").run(
+
+def _run_cli(args: list[str], *, env: dict[str, str], md06: Path, md08: Path):
+    return __import__("subprocess").run(
         [
-            sys.executable, "-m", "app.md08_collector_cli", "plan-create",
-            "--approval-id", APPROVAL.approval_id,
-            "--confirm-owner-command",
-            "--target-end", "2026-12-01",
+            sys.executable, "-m", "app.md08_collector_cli", *args,
             "--md06-dir", str(md06),
             "--progress-dir", str(md08),
         ],
@@ -1315,50 +1424,103 @@ def test_subprocess_cli_supervisor_worker_synthetic_collect(tmp_path: Path, monk
         text=True,
         capture_output=True,
         check=False,
+    )
+
+
+def test_subprocess_cli_supervisor_worker_synthetic_collect(tmp_path: Path, monkeypatch):
+    """Real CLI subprocess: collect-window --isolated → FD seal → worker → C1/C2.
+
+    Parent observation write and child controller/provider share QUIET via
+    ENV_SYNTHETIC_WALL_CLOCK so Hosted CI cannot fail on wall-clock MD06 windows.
+    """
+    md06, md08 = _private_dirs(tmp_path)
+    _write_schedule(md06)
+    env = _subprocess_synth_env(tmp_path, md06, md08, clock=QUIET)
+
+    create = _run_cli(
+        [
+            "plan-create",
+            "--approval-id", APPROVAL.approval_id,
+            "--confirm-owner-command",
+            "--target-end", "2026-12-01",
+        ],
+        env=env, md06=md06, md08=md08,
     )
     assert create.returncode == 0, create.stdout + create.stderr
     assert "DURABLE=yes" in create.stdout
 
-    start = __import__("subprocess").run(
+    start = _run_cli(
         [
-            sys.executable, "-m", "app.md08_collector_cli", "start",
+            "start",
             "--approval-id", APPROVAL.approval_id,
             "--confirm-owner-command",
             "--isolated",
             "--hard-timeout-seconds", "30",
-            "--md06-dir", str(md06),
-            "--progress-dir", str(md08),
         ],
-        cwd=str(Path(__file__).resolve().parents[1]),
-        env=env,
-        text=True,
-        capture_output=True,
-        check=False,
+        env=env, md06=md06, md08=md08,
     )
     assert start.returncode == 0, start.stdout + start.stderr
 
-    collect = __import__("subprocess").run(
+    collect = _run_cli(
         [
-            sys.executable, "-m", "app.md08_collector_cli", "collect-window",
+            "collect-window",
             "--approval-id", APPROVAL.approval_id,
             "--confirm-owner-command",
             "--isolated",
             "--hard-timeout-seconds", "30",
             "--instrument", KR_KEY,
-            "--md06-dir", str(md06),
-            "--progress-dir", str(md08),
         ],
-        cwd=str(Path(__file__).resolve().parents[1]),
-        env=env,
-        text=True,
-        capture_output=True,
-        check=False,
+        env=env, md06=md06, md08=md08,
     )
     assert collect.returncode == 0, collect.stdout + collect.stderr
     assert "EMPTY_ADVANCED_UNVERIFIED" in collect.stdout
     assert "SYNTHETIC=yes" in collect.stdout
     # No live KIS hostname attempts — synthetic only.
     assert "openapi.koreainvestment.com" not in (collect.stdout + collect.stderr)
+
+
+def test_subprocess_cli_synthetic_collect_blocked_when_md06_window_open(tmp_path: Path):
+    """Subprocess inherits MD06-open frozen clock → fail closed (not skip)."""
+    md06, md08 = _private_dirs(tmp_path)
+    _write_schedule(md06)
+    env = _subprocess_synth_env(tmp_path, md06, md08, clock=MD06_OPEN)
+
+    create = _run_cli(
+        [
+            "plan-create",
+            "--approval-id", APPROVAL.approval_id,
+            "--confirm-owner-command",
+            "--target-end", "2026-12-01",
+        ],
+        env=env, md06=md06, md08=md08,
+    )
+    assert create.returncode == 0, create.stdout + create.stderr
+
+    start = _run_cli(
+        [
+            "start",
+            "--approval-id", APPROVAL.approval_id,
+            "--confirm-owner-command",
+            "--isolated",
+            "--hard-timeout-seconds", "30",
+        ],
+        env=env, md06=md06, md08=md08,
+    )
+    assert start.returncode == 0, start.stdout + start.stderr
+
+    collect = _run_cli(
+        [
+            "collect-window",
+            "--approval-id", APPROVAL.approval_id,
+            "--confirm-owner-command",
+            "--isolated",
+            "--hard-timeout-seconds", "30",
+            "--instrument", KR_KEY,
+        ],
+        env=env, md06=md06, md08=md08,
+    )
+    assert collect.returncode != 0
+    assert "MD08_MD06_WINDOW_OPEN" in (collect.stdout + collect.stderr)
 
 
 def test_cgroup_containment_not_claimed_in_cloud():

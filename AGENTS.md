@@ -549,8 +549,13 @@
 - MD06 observation **file contract** wired; live systemd observation generation, mount/credential paths, parent-death containment, runtime activation gate = MiniPC preflight → activation PR. No ops install/timer registration from this PR.
 - Preserve MD05/MD06D/SIG01–03/MD08B/C1/C2 policies. No live KIS/token, ops/DB migration, deploy, trade signals/alerts from MD08C3 alone.
 
+## MD08C3 test clock determinism (2026-12-04)
+- Hosted CI **#438** (`main@16cf718` MD08D merge) backend 2 failures: synthetic collect tests hit `MD08_MD06_WINDOW_OPEN` because `Md08ExecutionSafetyController` recomputes MD06 windows from wall clock (Tue–Sat 06–12 market-local), independent of quiet schedule-provider flags.
+- Fix branch (Draft, not yet merged): `FOLIOSENTRY_MD08_C3_SYNTHETIC_WALL_CLOCK` honored **only** with `FOLIOSENTRY_MD08_C3_SYNTHETIC_INTEGRATION=yes`; production/default ignores the env. Parent observation timestamps and child controller/provider share one frozen clock. Allowed (quiet) and blocked (window-open) synthetic cases both covered; no skip/xfail; collection-window policy unchanged; `MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED=False` retained.
+- **MD08C4-A MiniPC wiring remains blocked** until this fix merges and post-merge CI SUCCESS.
+
 ## MD08C3 merged / MD08D Owner 관리 UI (2026-12-03)
-- MD08D Draft PR **#59**: owner-only default-off `FOLIOSENTRY_MD08_OWNER_MANAGEMENT_ENABLED` (`compose.md08d.yml`). Capability / plan-preview / status GETs + command POST UI on 실제 종목 관리. Reuses planner/progress validators/C1–C3 gates — **no** duplicate KIS path, **no** HTTP `collect-window`, **no** DB migration.
+- MD08D PR **#59** merged `main@16cf718d7995758b5d48edcae38b8860a684df3f`. Post-merge Hosted CI **#438** backend FAIL (synthetic wall-clock / MD06 window) — see clock-determinism note above. Owner-only default-off `FOLIOSENTRY_MD08_OWNER_MANAGEMENT_ENABLED` (`compose.md08d.yml`). Capability / plan-preview / status GETs + command POST UI on 실제 종목 관리. Reuses planner/progress validators/C1–C3 gates — **no** duplicate KIS path, **no** HTTP `collect-window`, **no** DB migration.
 - Pilot fixed `PILOT_1Y_005930_AAPL` (삼성전자·Apple 1Y). Plan preview shows window 수·계획상 GET 추정(~8, coverage 보장 아님); status shows progress ratio, inserted/unchanged, Korean state, coverage 미확정. 완료율 ≠ coverage 확정.
 - Status GET is **read-only snapshot** (`read_state_snapshot_readonly`): no mkdir / lock create / state rewrite; `O_NOFOLLOW|O_NONBLOCK` + open-FD `fstat`/size limits. Path missing·permission·corrupt·lock busy·dangling symlink/FIFO are distinct 503s — never disguised as `has_job=false`; writer contracts unchanged. Lock busy is retry-recoverable.
 - FE: capability/status 실패 분리·재조회; capability 정상 시 status 실패와 무관하게 계획 미리보기 가능; 입력 변경 시 이전 plan 요청 abort/clear; parser는 `next_window_index===windows_done`, 유효 state enum, `processing_complete` 정합성 강제.

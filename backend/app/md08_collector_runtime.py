@@ -8,7 +8,7 @@ process isolation. No trade signals/alerts. Safe status/codes only.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 import os
 from pathlib import Path
 import secrets
@@ -82,6 +82,9 @@ ENV_HARD_TIMEOUT = "FOLIOSENTRY_MD08_PROCESS_HARD_TIMEOUT_SECONDS"
 ENV_SUPERVISOR_PERMIT = "FOLIOSENTRY_MD08_C3_SUPERVISOR_PERMIT"  # diagnostic only
 ENV_SYNTHETIC_INTEGRATION = "FOLIOSENTRY_MD08_C3_SYNTHETIC_INTEGRATION"
 ENV_SYNTHETIC_SQLITE = "FOLIOSENTRY_MD08_C3_SYNTHETIC_SQLITE_PATH"
+# Test-only frozen wall clock (ISO-8601 aware). Honored only when
+# ENV_SYNTHETIC_INTEGRATION=yes. Production/default path ignores this env.
+ENV_SYNTHETIC_WALL_CLOCK = "FOLIOSENTRY_MD08_C3_SYNTHETIC_WALL_CLOCK"
 PILOT_SCOPE: Literal["PILOT_1Y_005930_AAPL"] = "PILOT_1Y_005930_AAPL"
 ENABLED_VALUE = "yes"
 assert MAX_HARD_TIMEOUT_SECONDS < MD06_HEADROOM_SECONDS
@@ -89,6 +92,34 @@ assert MAX_HARD_TIMEOUT_SECONDS < MD06_HEADROOM_SECONDS
 
 class RuntimeErrorCode(RuntimeError):
     """Fixed error code only."""
+
+
+def resolve_ops_wall_clock(
+    *,
+    clock: Callable[[], datetime] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> Callable[[], datetime] | None:
+    """Resolve optional wall clock for MD06 window recomputation.
+
+    Explicit ``clock`` always wins. Otherwise a frozen clock is read from
+    ``ENV_SYNTHETIC_WALL_CLOCK`` **only** when ``ENV_SYNTHETIC_INTEGRATION=yes``.
+    Without synthetic integration the env is ignored (production default).
+    """
+    if clock is not None:
+        return clock
+    env = environ if environ is not None else os.environ
+    if env.get(ENV_SYNTHETIC_INTEGRATION, "").strip().lower() != "yes":
+        return None
+    raw = env.get(ENV_SYNTHETIC_WALL_CLOCK, "").strip()
+    if not raw:
+        return None
+    try:
+        frozen = datetime.fromisoformat(raw)
+    except ValueError as exc:
+        raise RuntimeErrorCode("MD08_C3_SYNTHETIC_WALL_CLOCK_INVALID") from exc
+    if frozen.tzinfo is None or frozen.utcoffset() is None:
+        raise RuntimeErrorCode("MD08_C3_SYNTHETIC_WALL_CLOCK_INVALID")
+    return lambda: frozen
 
 
 @dataclass(frozen=True, slots=True)
@@ -333,6 +364,7 @@ def build_ops_bundle(
     outbound_https: bool = False,
     schedule_provider: ScheduleProvider | None = None,
     self_holds_lock: Callable[[], bool] | None = None,
+    clock: Callable[[], datetime] | None = None,
 ) -> OpsCollectorBundle:
     validate_shared_state_directory(md06_dir)
     require_private_progress_dir(progress_dir)
@@ -340,8 +372,13 @@ def build_ops_bundle(
     if approval.scope != PILOT_SCOPE or approval.approved_depth != "1Y":
         raise RuntimeErrorCode("MD08_C3_APPROVAL_SCOPE_INVALID")
 
+    wall = resolve_ops_wall_clock(clock=clock)
     shared = KisSharedState(md06_dir)
-    progress = Md08ProgressStore(progress_dir)
+    progress = (
+        Md08ProgressStore(progress_dir, clock=wall)
+        if wall is not None
+        else Md08ProgressStore(progress_dir)
+    )
     enabled = _env_yes(ENV_ENABLED)
     token_flag = (
         _env_yes(ENV_ALLOW_NEW_TOKEN) if allow_new_token is None else bool(allow_new_token)
@@ -353,6 +390,7 @@ def build_ops_bundle(
         approval=approval,
         enabled=enabled,
         allow_new_token=token_flag,
+        clock=wall,
     )
     holds = self_holds_lock or (
         lambda: getattr(controller, "_owner_thread_id", None) is not None
@@ -361,6 +399,7 @@ def build_ops_bundle(
         md06_dir,
         self_holds_lock=holds,
         active_target_counts=lambda: count_active_tracked_targets(session_factory),
+        now=wall,
     )
     resolver = make_session_factory_resolver(session_factory)
     assert_ops_resolver(resolver)
@@ -544,6 +583,7 @@ __all__ = (
     "ENV_SUPERVISOR_PERMIT",
     "ENV_SYNTHETIC_INTEGRATION",
     "ENV_SYNTHETIC_SQLITE",
+    "ENV_SYNTHETIC_WALL_CLOCK",
     "PILOT_SCOPE",
     "POLICY_VERSION",
     "OpsCollectorBundle",
@@ -564,6 +604,7 @@ __all__ = (
     "require_private_progress_dir",
     "require_supervisor_permit",
     "resolve_hard_timeout_seconds",
+    "resolve_ops_wall_clock",
     "run_isolated_worker",
     "safe_status_line",
     "seal_supervisor_channel",
