@@ -463,8 +463,10 @@ class Md06RealtimeScheduleProvider:
         self._dir = validate_shared_state_directory(state_directory)
         if schedule_directory is None:
             self._schedule_dir = self._dir
+            self._split_schedule = False
         else:
             self._schedule_dir = validate_shared_state_directory(schedule_directory)
+            self._split_schedule = True
         if require_split_roots:
             if self._schedule_dir.resolve() == self._dir.resolve():
                 raise Md06ObservationError("MD08_C4A_SPLIT_ROOTS_REQUIRED")
@@ -498,6 +500,16 @@ class Md06RealtimeScheduleProvider:
 
     def observe(self) -> tuple[Md06ScheduleInput, Md06ScheduleInput]:
         now = _require_aware(self._now())
+        # Split-root RO projection must present a complete fresh generation.
+        if self._split_schedule and self._require_config:
+            try:
+                from app.md08_md06_ro_projection import (
+                    Md06RoProjectionError,
+                    read_projection_generation,
+                )
+                read_projection_generation(self._schedule_dir, now=now)
+            except Md06RoProjectionError:
+                return self._unclear("KR", now), self._unclear("US", now)
         try:
             if self._require_config:
                 cfg = read_md06_schedule_config(self._schedule_dir)
@@ -564,11 +576,9 @@ class Md06RealtimeScheduleProvider:
                 # pressure only when targets==0; otherwise unclear for safety.
                 if targets > 0 and next_fire is None:
                     return self._unclear(market, now)
+            # C4-A real observation path: never invent next-fire for enabled timers.
             if next_fire is None and (facts.timer_active or facts.unit_file_state == "enabled"):
-                try:
-                    next_fire = next_scheduled_fire(market, now)
-                except Md06ObservationError:
-                    return self._unclear(market, now)
+                return self._unclear(market, now)
             if next_fire is not None:
                 try:
                     next_fire = validate_next_fire(market, now, next_fire)

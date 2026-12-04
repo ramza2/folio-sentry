@@ -11,11 +11,11 @@ writes, container reads at ``/run/kis-state/...``). This wrapper does not invent
 facts; it only forwards a pre-written private observation file when present.
 
 Path contracts (MD08C4-A): secrets ``/run/kis/appkey|appsecret``, progress
-``/run/md08-progress``, schedule RO ``/run/md06-ro``. Live docker-exec collect
-and dedicated collector containment remain MD08C4-B / activation items.
+``/run/md08-progress``, schedule RO ``/run/md06-ro``.
 
-Credential files use the existing absolute 0600 KIS secret paths.
-Live HTTPS remains gated by separate private env approval.
+**C4-A hard block:** ``collect-window`` via this docker-exec wrapper is refused
+until MD08C4-B dedicated collector. Do not treat path alignment as collect
+authorization. Live HTTPS remains gated separately.
 """
 from __future__ import annotations
 
@@ -126,6 +126,10 @@ def main(argv=None) -> int:
         return 2
     if os.geteuid() == 0:
         print("MD08C3_ERROR=ROOT_FORBIDDEN")
+        return 2
+    # C4-A: docker-exec collect-window is not an authorized ops path.
+    if args.command == "collect-window":
+        print("MD08C3_ERROR=MD08_C4A_COLLECT_WINDOW_BLOCKED_UNTIL_C4B")
         return 2
     directory = Path.home() / ".config" / "folio-sentry"
     try:

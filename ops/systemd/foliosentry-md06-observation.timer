@@ -2,9 +2,11 @@
 Description=FolioSentry MD06 observation refresh timer (MD08C4-A template)
 ConditionPathIsDirectory=%h/folio-sentry
 # Template only — do not enable without separate owner approval.
-# Cadence 30s supports ≤60s observation freshness. Persistent=false.
+# OnActiveSec covers the first fire after enable; OnUnitActiveSec covers
+# cadence after each oneshot. Persistent=false (no catch-up).
 
 [Timer]
+OnActiveSec=30s
 OnUnitActiveSec=30s
 AccuracySec=1s
 Persistent=false

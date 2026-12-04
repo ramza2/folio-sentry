@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Host-only MD06 observation writer (MD08C4-A). Not installed/enabled by merge.
 
-Reads systemctl --user show for collect KR/US timer+service and backup guard,
-then atomically writes md06-host-observation.json under kis-shared.
-Requires ``--confirm-owner-command``. Templates live under ops/systemd/.
+Stdlib + backend pure modules only (no SQLAlchemy). Requires
+``--confirm-owner-command``. Templates live under ops/systemd/.
 """
 from __future__ import annotations
 

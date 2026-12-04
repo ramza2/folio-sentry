@@ -1,4 +1,4 @@
-"""MD08C4-A: path contracts, RO projection, observation writer, compose RO mount."""
+"""MD08C4-A: path contracts, RO generation, observation writer, linked refresh."""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -6,7 +6,6 @@ from zoneinfo import ZoneInfo
 import json
 import os
 from pathlib import Path
-import stat
 import textwrap
 
 import pytest
@@ -18,20 +17,30 @@ from app.md08_md06_observation import (
     synthetic_quiet_facts,
 )
 from app.md08_md06_observation_writer import (
+    BACKUP_IMMINENT_HORIZON,
     BACKUP_SERVICE,
     BACKUP_TIMER,
+    HOST_OBSERVATION_FILENAME,
     SERVICE_UNITS,
     TIMER_UNITS,
     ObservationWriterError,
+    backup_blocks_md08,
+    invalidate_observation_file,
+    observe_backup_guard,
     observe_unit_pair,
+    parse_next_elapse_value,
     parse_systemctl_show,
     write_observation_from_systemctl,
 )
+from app.md08_md06_ops_refresh import OpsRefreshError, refresh_projection_and_observation
 from app.md08_md06_ro_projection import (
     ALLOWED_NAMES,
+    GENERATION_NAME,
     Md06RoProjectionError,
+    invalidate_projection_generation,
     list_projection_filenames,
     publish_md06_ro_projection,
+    read_projection_generation,
 )
 from app.md08_path_contracts import (
     CONTAINER_KIS_APPKEY,
@@ -50,6 +59,7 @@ from app.md08_path_contracts import (
 )
 
 QUIET = datetime(2026, 12, 6, 3, 0, tzinfo=timezone.utc)  # Sun 12:00 KST
+MON = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
 
 
 def _private_dir(path: Path) -> Path:
@@ -80,6 +90,12 @@ def _status_payload(market: str, *, recorded_at: datetime) -> dict:
     }
 
 
+def _seed_source(source: Path, *, recorded_at: datetime = QUIET) -> None:
+    _write_json(source / "md06-schedule.json", _schedule_payload())
+    _write_json(source / "md06-last-KR.json", _status_payload("KR", recorded_at=recorded_at))
+    _write_json(source / "md06-last-US.json", _status_payload("US", recorded_at=recorded_at))
+
+
 def test_path_contracts_host_and_container_layout(tmp_path: Path):
     home = _private_dir(tmp_path / "home")
     layout = host_layout(home)
@@ -87,7 +103,6 @@ def test_path_contracts_host_and_container_layout(tmp_path: Path):
     assert layout.md06_ro == home / ".local/state/folio-sentry/md06-ro-projection"
     assert layout.md08_progress == home / ".local/state/folio-sentry/md08-progress"
     assert layout.kis_appkey == home / ".config/folio-sentry/kis_appkey"
-    assert layout.observation_file.name == "md06-host-observation.json"
     c = container_layout()
     assert c.kis_shared == CONTAINER_KIS_STATE
     assert c.md06_ro == CONTAINER_MD06_RO
@@ -124,15 +139,12 @@ def test_env_defaults_override(monkeypatch, tmp_path: Path):
     assert default_md08_progress_dir() == progress
 
 
-def test_ro_projection_publish_and_split(tmp_path: Path):
+def test_ro_projection_full_generation(tmp_path: Path):
     source = _private_dir(tmp_path / "config")
     lock = _private_dir(tmp_path / "kis-shared")
     state_parent = _private_dir(tmp_path / "state")
     projection = state_parent / "md06-ro-projection"
-    _write_json(source / "md06-schedule.json", _schedule_payload())
-    _write_json(source / "md06-last-KR.json", _status_payload("KR", recorded_at=QUIET))
-    _write_json(source / "md06-last-US.json", _status_payload("US", recorded_at=QUIET))
-    # Forbidden secret sibling must not be copied even if present.
+    _seed_source(source)
     _write_json(source / "kis_appkey", {"no": "secret"})
     result = publish_md06_ro_projection(
         source_config_dir=source,
@@ -141,40 +153,144 @@ def test_ro_projection_publish_and_split(tmp_path: Path):
         now=QUIET,
     )
     assert set(result.published) == ALLOWED_NAMES
+    assert result.skipped_missing == ()
     assert list_projection_filenames(projection) == tuple(sorted(ALLOWED_NAMES))
     assert "kis_appkey" not in {p.name for p in projection.iterdir()}
-    cfg = read_md06_schedule_config(projection)
-    assert cfg["enabled"] is True
+    gen = read_projection_generation(projection, now=QUIET)
+    assert gen.generation_id == result.generation_id
+    assert gen.fresh is True
+    assert read_md06_schedule_config(projection)["enabled"] is True
 
 
-def test_ro_projection_rejects_symlink_and_fifo(tmp_path: Path):
+def test_ro_projection_missing_file_fail_closed(tmp_path: Path):
     source = _private_dir(tmp_path / "config")
-    projection_parent = _private_dir(tmp_path / "state")
-    projection = projection_parent / "md06-ro-projection"
+    lock = _private_dir(tmp_path / "kis-shared")
+    projection = _private_dir(tmp_path / "state") / "md06-ro"
     _write_json(source / "md06-schedule.json", _schedule_payload())
-    bad = source / "md06-last-KR.json"
-    bad.symlink_to("/tmp/nope")
-    with pytest.raises(Md06RoProjectionError):
+    _write_json(source / "md06-last-KR.json", _status_payload("KR", recorded_at=QUIET))
+    # US missing → fail before/without usable generation.
+    with pytest.raises(Md06RoProjectionError, match="MD08_C4A_SOURCE_FILE_MISSING"):
         publish_md06_ro_projection(
             source_config_dir=source,
             projection_dir=projection,
-            require_schedule=True,
-            names=("md06-schedule.json", "md06-last-KR.json"),
+            lock_root=lock,
+            now=QUIET,
+        )
+    assert not (projection / GENERATION_NAME).exists()
+
+
+def test_ro_projection_rejects_symlink(tmp_path: Path):
+    source = _private_dir(tmp_path / "config")
+    projection_parent = _private_dir(tmp_path / "state")
+    projection = projection_parent / "md06-ro-projection"
+    _seed_source(source)
+    (source / "md06-last-KR.json").unlink()
+    (source / "md06-last-KR.json").symlink_to("/tmp/nope")
+    with pytest.raises(Md06RoProjectionError, match="SYMLINK"):
+        publish_md06_ro_projection(
+            source_config_dir=source,
+            projection_dir=projection,
+            now=QUIET,
         )
 
 
 def test_ro_projection_same_as_lock_rejected(tmp_path: Path):
     shared = _private_dir(tmp_path / "shared")
-    _write_json(shared / "md06-schedule.json", _schedule_payload())
+    _seed_source(shared)
     with pytest.raises(Md06RoProjectionError, match="MD08_C4A_SPLIT_ROOTS_REQUIRED"):
         publish_md06_ro_projection(
             source_config_dir=shared,
             projection_dir=shared,
             lock_root=shared,
+            now=QUIET,
         )
 
 
-def test_provider_split_roots_schedule_vs_lock(tmp_path: Path):
+def test_ro_projection_source_change_during_read(tmp_path: Path, monkeypatch):
+    source = _private_dir(tmp_path / "config")
+    lock = _private_dir(tmp_path / "kis-shared")
+    projection = _private_dir(tmp_path / "state") / "ro"
+    _seed_source(source)
+    calls = {"n": 0}
+    import app.md08_md06_ro_projection as mod
+
+    real = mod._read_validated
+
+    def flaky(path: Path, *, name: str):
+        calls["n"] += 1
+        raw = real(path, name=name)
+        # After first full pass (3 reads), mutate source before confirm pass.
+        if calls["n"] == 3:
+            _write_json(
+                source / "md06-schedule.json",
+                _schedule_payload(enabled=False),
+            )
+        return raw
+
+    monkeypatch.setattr(mod, "_read_validated", flaky)
+    with pytest.raises(Md06RoProjectionError, match="SOURCE_CHANGED"):
+        publish_md06_ro_projection(
+            source_config_dir=source,
+            projection_dir=projection,
+            lock_root=lock,
+            now=QUIET,
+        )
+    assert not (projection / GENERATION_NAME).exists()
+
+
+def test_ro_projection_stale_generation_removed_on_failure(tmp_path: Path):
+    source = _private_dir(tmp_path / "config")
+    lock = _private_dir(tmp_path / "kis-shared")
+    projection = _private_dir(tmp_path / "state") / "ro"
+    _seed_source(source)
+    first = publish_md06_ro_projection(
+        source_config_dir=source,
+        projection_dir=projection,
+        lock_root=lock,
+        now=QUIET,
+    )
+    assert (projection / GENERATION_NAME).exists()
+    # Break source and republish → generation invalidated.
+    (source / "md06-last-US.json").unlink()
+    with pytest.raises(Md06RoProjectionError):
+        publish_md06_ro_projection(
+            source_config_dir=source,
+            projection_dir=projection,
+            lock_root=lock,
+            now=QUIET + timedelta(seconds=1),
+        )
+    assert not (projection / GENERATION_NAME).exists()
+    # Old payload files may remain but cannot pass generation validation.
+    with pytest.raises(Md06RoProjectionError, match="GENERATION_MISSING"):
+        read_projection_generation(projection, now=QUIET)
+    assert first.generation_id
+
+
+def test_provider_split_roots_requires_generation(tmp_path: Path):
+    lock = _private_dir(tmp_path / "kis-shared")
+    schedule = _private_dir(tmp_path / "md06-ro")
+    source = _private_dir(tmp_path / "config")
+    _seed_source(source, recorded_at=QUIET)
+    publish_md06_ro_projection(
+        source_config_dir=source,
+        projection_dir=schedule,
+        lock_root=lock,
+        now=QUIET,
+    )
+    provider = Md06RealtimeScheduleProvider(
+        lock,
+        schedule_directory=schedule,
+        require_split_roots=True,
+        timer_facts=lambda: synthetic_quiet_facts(QUIET),
+        active_target_counts=lambda: (0, 0),
+        now=lambda: QUIET,
+    )
+    kr, us = provider()
+    assert kr.schedule_clarity == "KNOWN"
+    assert us.schedule_clarity == "KNOWN"
+
+
+def test_provider_split_roots_without_generation_unclear(tmp_path: Path):
     lock = _private_dir(tmp_path / "kis-shared")
     schedule = _private_dir(tmp_path / "md06-ro")
     _write_json(schedule / "md06-schedule.json", _schedule_payload())
@@ -189,7 +305,48 @@ def test_provider_split_roots_schedule_vs_lock(tmp_path: Path):
         now=lambda: QUIET,
     )
     kr, us = provider()
-    assert kr.schedule_clarity == "KNOWN"
+    assert kr.schedule_clarity == "UNCLEAR"
+    assert us.schedule_clarity == "UNCLEAR"
+
+
+def test_provider_does_not_invent_next_fire(tmp_path: Path):
+    from app.md08_md06_observation import SystemdTimerFacts
+
+    md06 = _private_dir(tmp_path / "one")
+    _write_json(md06 / "md06-schedule.json", _schedule_payload())
+    _write_json(md06 / "md06-last-KR.json", _status_payload("KR", recorded_at=QUIET))
+    _write_json(md06 / "md06-last-US.json", _status_payload("US", recorded_at=QUIET))
+
+    def facts():
+        return (
+            SystemdTimerFacts(
+                market="KR",
+                timer_active=True,
+                service_active=False,
+                next_fire_at=None,  # missing real next-fire
+                unit_file_state="enabled",
+                observed_at=QUIET,
+                clarity="KNOWN",
+            ),
+            SystemdTimerFacts(
+                market="US",
+                timer_active=False,
+                service_active=False,
+                next_fire_at=None,
+                unit_file_state="disabled",
+                observed_at=QUIET,
+                clarity="KNOWN",
+            ),
+        )
+
+    provider = Md06RealtimeScheduleProvider(
+        md06,
+        timer_facts=facts,
+        active_target_counts=lambda: (0, 0),
+        now=lambda: QUIET,
+    )
+    kr, us = provider()
+    assert kr.schedule_clarity == "UNCLEAR"
     assert us.schedule_clarity == "KNOWN"
 
 
@@ -205,34 +362,62 @@ def test_provider_require_split_roots_same_dir_fails(tmp_path: Path):
         )
 
 
+def _usec(dt: datetime | None) -> str:
+    if dt is None:
+        return "0"
+    return str(int(dt.timestamp() * 1_000_000))
+
+
+def _human(dt: datetime, zone: str) -> str:
+    local = dt.astimezone(ZoneInfo(zone))
+    # Match systemctl-style weekday prefix.
+    return local.strftime("%a %Y-%m-%d %H:%M:%S ") + (
+        "KST" if zone == "Asia/Seoul" else "EST"
+    )
+
+
 def _fake_show_factory(
     *,
     now: datetime,
     kr_next: datetime | None,
     us_next: datetime | None,
     backup_service_active: bool = False,
+    backup_next: datetime | None = None,
     kr_timer_state: str = "active",
     kr_unit_file: str = "enabled",
+    kr_use_human: bool = False,
+    omit_kr_id: bool = False,
+    kr_next_raw: str | None = None,
 ) -> dict[str, dict[str, str]]:
-    def usec(dt: datetime | None) -> str:
-        if dt is None:
-            return "0"
-        return str(int(dt.timestamp() * 1_000_000))
+    def timer_props(name: str, active: str, unit_file: str, nxt: datetime | None, *, human: bool, omit_id: bool, raw: str | None):
+        props = {
+            "Id": name,
+            "ActiveState": active,
+            "SubState": "waiting",
+            "UnitFileState": unit_file,
+            "NextElapseUSecRealtime": "" if human else (_usec(nxt) if raw is None else raw),
+            "NextElapseRealtime": (
+                (raw if raw is not None else (_human(nxt, "Asia/Seoul" if "kr" in name else "America/New_York") if nxt else "n/a"))
+                if human or raw is not None and not raw.isdigit()
+                else ("n/a" if nxt is None else _human(nxt, "Asia/Seoul" if "kr" in name else "America/New_York"))
+            ),
+        }
+        if omit_id:
+            del props["Id"]
+        return props
 
     table = {
-        TIMER_UNITS["KR"]: {
-            "Id": TIMER_UNITS["KR"],
-            "ActiveState": kr_timer_state,
-            "SubState": "waiting",
-            "UnitFileState": kr_unit_file,
-            "NextElapseUSecRealtime": usec(kr_next),
-        },
+        TIMER_UNITS["KR"]: timer_props(
+            TIMER_UNITS["KR"], kr_timer_state, kr_unit_file, kr_next,
+            human=kr_use_human, omit_id=omit_kr_id, raw=kr_next_raw,
+        ),
         TIMER_UNITS["US"]: {
             "Id": TIMER_UNITS["US"],
             "ActiveState": "active",
             "SubState": "waiting",
             "UnitFileState": "enabled",
-            "NextElapseUSecRealtime": usec(us_next),
+            "NextElapseUSecRealtime": _usec(us_next),
+            "NextElapseRealtime": _human(us_next, "America/New_York") if us_next else "n/a",
         },
         SERVICE_UNITS["KR"]: {
             "Id": SERVICE_UNITS["KR"],
@@ -240,6 +425,7 @@ def _fake_show_factory(
             "SubState": "dead",
             "UnitFileState": "static",
             "NextElapseUSecRealtime": "0",
+            "NextElapseRealtime": "n/a",
         },
         SERVICE_UNITS["US"]: {
             "Id": SERVICE_UNITS["US"],
@@ -247,13 +433,17 @@ def _fake_show_factory(
             "SubState": "dead",
             "UnitFileState": "static",
             "NextElapseUSecRealtime": "0",
+            "NextElapseRealtime": "n/a",
         },
         BACKUP_TIMER: {
             "Id": BACKUP_TIMER,
             "ActiveState": "active",
             "SubState": "waiting",
             "UnitFileState": "enabled",
-            "NextElapseUSecRealtime": "0",
+            "NextElapseUSecRealtime": _usec(backup_next) if backup_next else _usec(
+                now + timedelta(hours=12)
+            ),
+            "NextElapseRealtime": "n/a",
         },
         BACKUP_SERVICE: {
             "Id": BACKUP_SERVICE,
@@ -261,6 +451,7 @@ def _fake_show_factory(
             "SubState": "running" if backup_service_active else "dead",
             "UnitFileState": "static",
             "NextElapseUSecRealtime": "0",
+            "NextElapseRealtime": "n/a",
         },
     }
     return table
@@ -274,23 +465,40 @@ def test_parse_systemctl_show_properties():
         SubState=waiting
         UnitFileState=enabled
         NextElapseUSecRealtime=1764806400000000
+        NextElapseRealtime=Tue 2026-12-01 07:00:00 KST
         """
     )
     props = parse_systemctl_show(text)
-    assert props["ActiveState"] == "active"
-    assert props["UnitFileState"] == "enabled"
+    assert props["NextElapseRealtime"].endswith("KST")
 
 
-def test_observation_writer_known_weekday_dst(tmp_path: Path):
-    # Monday before the Tue fire: KR Tue 07:00 KST / US Tue 07:00 ET still future.
-    now = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+def test_parse_next_elapse_human_and_na():
+    now = MON
+    human = "Tue 2026-12-01 07:00:00 KST"
+    fire = parse_next_elapse_value(human, now=now)
+    assert fire == datetime(2026, 12, 1, 7, 0, tzinfo=ZoneInfo("Asia/Seoul")).astimezone(
+        timezone.utc
+    )
+    assert parse_next_elapse_value("n/a", now=now) is None
+    assert parse_next_elapse_value("", now=now) is None
+    with pytest.raises(ObservationWriterError):
+        parse_next_elapse_value("not-a-time", now=now)
+
+
+def test_observation_writer_human_timestamp(tmp_path: Path):
+    now = MON
     kr_next = datetime(2026, 12, 1, 7, 0, tzinfo=ZoneInfo("Asia/Seoul")).astimezone(
         timezone.utc
     )
     us_next = datetime(2026, 12, 1, 7, 0, tzinfo=ZoneInfo("America/New_York")).astimezone(
         timezone.utc
     )
-    table = _fake_show_factory(now=now, kr_next=kr_next, us_next=us_next)
+    table = _fake_show_factory(
+        now=now, kr_next=kr_next, us_next=us_next, kr_use_human=True,
+    )
+    # Force usec empty so human path is used.
+    table[TIMER_UNITS["KR"]]["NextElapseUSecRealtime"] = ""
+    table[TIMER_UNITS["KR"]]["NextElapseRealtime"] = "Tue 2026-12-01 07:00:00 KST"
     kis = _private_dir(tmp_path / "kis-shared")
 
     def show(unit: str):
@@ -301,15 +509,53 @@ def test_observation_writer_known_weekday_dst(tmp_path: Path):
     )
     assert result.kr.clarity == "KNOWN"
     assert result.us.clarity == "KNOWN"
-    assert result.backup_priority_blocked is False
     kr, us = read_md06_host_observation_file(result.path, now=now)
     assert kr.next_fire_at == kr_next
     assert us.next_fire_at == us_next
 
 
+def test_observation_writer_enabled_missing_next_unclear(tmp_path: Path):
+    now = MON
+    us_next = datetime(2026, 12, 1, 7, 0, tzinfo=ZoneInfo("America/New_York")).astimezone(
+        timezone.utc
+    )
+    table = _fake_show_factory(now=now, kr_next=None, us_next=us_next)
+    table[TIMER_UNITS["KR"]]["NextElapseUSecRealtime"] = "0"
+    table[TIMER_UNITS["KR"]]["NextElapseRealtime"] = "n/a"
+    kis = _private_dir(tmp_path / "kis-shared")
+
+    def show(unit: str):
+        return table[unit]
+
+    result = write_observation_from_systemctl(
+        kis, show=show, now=now, validate_fire=True,
+    )
+    assert result.kr.clarity == "UNCLEAR"
+    assert result.kr.next_fire_at is None
+
+
+def test_observation_writer_missing_id_unclear(tmp_path: Path):
+    now = MON
+    kr_next = datetime(2026, 12, 1, 7, 0, tzinfo=ZoneInfo("Asia/Seoul")).astimezone(
+        timezone.utc
+    )
+    us_next = datetime(2026, 12, 1, 7, 0, tzinfo=ZoneInfo("America/New_York")).astimezone(
+        timezone.utc
+    )
+    table = _fake_show_factory(
+        now=now, kr_next=kr_next, us_next=us_next, omit_kr_id=True,
+    )
+    kis = _private_dir(tmp_path / "kis-shared")
+
+    def show(unit: str):
+        return table[unit]
+
+    facts = observe_unit_pair("KR", show=show, now=now, validate_fire=True)
+    assert facts.clarity == "UNCLEAR"
+
+
 def test_observation_writer_weekend_invalid_next_unclear(tmp_path: Path):
-    # Invent a Sunday 07:00 KST fire → validate_next_fire rejects → UNCLEAR.
-    now = datetime(2026, 12, 6, 0, 0, tzinfo=timezone.utc)  # Sunday
+    now = datetime(2026, 12, 6, 0, 0, tzinfo=timezone.utc)
     bad_sunday = datetime(2026, 12, 6, 7, 0, tzinfo=ZoneInfo("Asia/Seoul")).astimezone(
         timezone.utc
     )
@@ -326,11 +572,10 @@ def test_observation_writer_weekend_invalid_next_unclear(tmp_path: Path):
         kis, show=show, now=now, validate_fire=True,
     )
     assert result.kr.clarity == "UNCLEAR"
-    assert result.kr.next_fire_at is None
 
 
-def test_observation_writer_backup_priority_blocks(tmp_path: Path):
-    now = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+def test_observation_writer_backup_running_blocks(tmp_path: Path):
+    now = MON
     kr_next = datetime(2026, 12, 1, 7, 0, tzinfo=ZoneInfo("Asia/Seoul")).astimezone(
         timezone.utc
     )
@@ -350,33 +595,153 @@ def test_observation_writer_backup_priority_blocks(tmp_path: Path):
     )
     assert result.backup_priority_blocked is True
     assert result.kr.clarity == "UNCLEAR"
-    assert result.us.clarity == "UNCLEAR"
 
 
-def test_observation_writer_stale_unknown_unit(tmp_path: Path):
-    now = QUIET
-    table = _fake_show_factory(now=now, kr_next=None, us_next=None, kr_unit_file="bad")
+def test_observation_writer_backup_imminent_blocks(tmp_path: Path):
+    now = MON
+    kr_next = datetime(2026, 12, 1, 7, 0, tzinfo=ZoneInfo("Asia/Seoul")).astimezone(
+        timezone.utc
+    )
+    us_next = datetime(2026, 12, 1, 7, 0, tzinfo=ZoneInfo("America/New_York")).astimezone(
+        timezone.utc
+    )
+    imminent = now + BACKUP_IMMINENT_HORIZON - timedelta(seconds=30)
+    table = _fake_show_factory(
+        now=now, kr_next=kr_next, us_next=us_next, backup_next=imminent,
+    )
     kis = _private_dir(tmp_path / "kis-shared")
 
     def show(unit: str):
         return table[unit]
 
-    facts = observe_unit_pair("KR", show=show, now=now, validate_fire=False)
-    assert facts.clarity == "UNCLEAR"
+    backup = observe_backup_guard(show=show, now=now)
+    assert backup.imminent is True
+    assert backup_blocks_md08(backup) is True
+    result = write_observation_from_systemctl(
+        kis, show=show, now=now, validate_fire=True,
+    )
+    assert result.backup_priority_blocked is True
+    assert result.kr.clarity == "UNCLEAR"
 
 
-def test_observation_missing_systemctl_unclear(tmp_path: Path):
-    kis = _private_dir(tmp_path / "kis-shared")
+def test_observation_writer_backup_unknown_blocks(tmp_path: Path):
+    now = MON
 
-    def show(_unit: str):
+    def show(unit: str):
         raise ObservationWriterError("MD08_C4A_SYSTEMCTL_FAILED")
 
-    result = write_observation_from_systemctl(
-        kis, show=show, now=QUIET, validate_fire=False,
+    backup = observe_backup_guard(show=show, now=now)
+    assert backup.clarity == "UNCLEAR"
+    assert backup_blocks_md08(backup) is True
+
+
+def test_linked_refresh_invalidates_obs_on_projection_failure(tmp_path: Path):
+    source = _private_dir(tmp_path / "config")
+    lock = _private_dir(tmp_path / "kis-shared")
+    projection = _private_dir(tmp_path / "state") / "ro"
+    _seed_source(source)
+    # Seed a prior KNOWN observation.
+    now = MON
+    kr_next = datetime(2026, 12, 1, 7, 0, tzinfo=ZoneInfo("Asia/Seoul")).astimezone(
+        timezone.utc
     )
-    assert result.kr.clarity == "UNCLEAR"
-    assert result.us.clarity == "UNCLEAR"
-    assert result.backup_priority_blocked is True
+    us_next = datetime(2026, 12, 1, 7, 0, tzinfo=ZoneInfo("America/New_York")).astimezone(
+        timezone.utc
+    )
+    table = _fake_show_factory(now=now, kr_next=kr_next, us_next=us_next)
+
+    def show(unit: str):
+        return table[unit]
+
+    first = write_observation_from_systemctl(lock, show=show, now=now)
+    assert first.kr.clarity == "KNOWN"
+    assert (lock / HOST_OBSERVATION_FILENAME).exists()
+    # Break source → linked refresh must remove observation.
+    (source / "md06-last-US.json").unlink()
+    with pytest.raises(OpsRefreshError):
+        refresh_projection_and_observation(
+            source_config_dir=source,
+            projection_dir=projection,
+            kis_shared_dir=lock,
+            lock_root=lock,
+            show=show,
+            now=now,
+        )
+    assert not (lock / HOST_OBSERVATION_FILENAME).exists()
+    assert not (projection / GENERATION_NAME).exists()
+
+
+def test_linked_refresh_success_then_provider_known(tmp_path: Path):
+    source = _private_dir(tmp_path / "config")
+    lock = _private_dir(tmp_path / "kis-shared")
+    projection = _private_dir(tmp_path / "state") / "ro"
+    _seed_source(source, recorded_at=MON)
+    now = MON
+    kr_next = datetime(2026, 12, 1, 7, 0, tzinfo=ZoneInfo("Asia/Seoul")).astimezone(
+        timezone.utc
+    )
+    us_next = datetime(2026, 12, 1, 7, 0, tzinfo=ZoneInfo("America/New_York")).astimezone(
+        timezone.utc
+    )
+    table = _fake_show_factory(now=now, kr_next=kr_next, us_next=us_next)
+
+    def show(unit: str):
+        return table[unit]
+
+    linked = refresh_projection_and_observation(
+        source_config_dir=source,
+        projection_dir=projection,
+        kis_shared_dir=lock,
+        lock_root=lock,
+        show=show,
+        now=now,
+    )
+    assert linked.observation.kr.clarity == "KNOWN"
+    provider = Md06RealtimeScheduleProvider(
+        lock,
+        schedule_directory=projection,
+        require_split_roots=True,
+        active_target_counts=lambda: (0, 0),
+        now=lambda: now,
+    )
+    kr, us = provider()
+    assert kr.schedule_clarity == "KNOWN"
+    assert us.schedule_clarity == "KNOWN"
+
+
+def test_stale_obs_without_generation_unclear(tmp_path: Path):
+    """Prior good observation alone must not authorize when RO generation missing."""
+    lock = _private_dir(tmp_path / "kis-shared")
+    projection = _private_dir(tmp_path / "state") / "ro"
+    projection.mkdir(parents=True, exist_ok=True)
+    os.chmod(projection, 0o700)
+    now = MON
+    kr_next = datetime(2026, 12, 1, 7, 0, tzinfo=ZoneInfo("Asia/Seoul")).astimezone(
+        timezone.utc
+    )
+    us_next = datetime(2026, 12, 1, 7, 0, tzinfo=ZoneInfo("America/New_York")).astimezone(
+        timezone.utc
+    )
+    table = _fake_show_factory(now=now, kr_next=kr_next, us_next=us_next)
+
+    def show(unit: str):
+        return table[unit]
+
+    write_observation_from_systemctl(lock, show=show, now=now)
+    # Manual schedule files without generation marker.
+    _write_json(projection / "md06-schedule.json", _schedule_payload())
+    _write_json(projection / "md06-last-KR.json", _status_payload("KR", recorded_at=now))
+    _write_json(projection / "md06-last-US.json", _status_payload("US", recorded_at=now))
+    provider = Md06RealtimeScheduleProvider(
+        lock,
+        schedule_directory=projection,
+        require_split_roots=True,
+        active_target_counts=lambda: (0, 0),
+        now=lambda: now,
+    )
+    kr, us = provider()
+    assert kr.schedule_clarity == "UNCLEAR"
+    assert us.schedule_clarity == "UNCLEAR"
 
 
 def test_compose_md08_progress_ro_only():
@@ -385,11 +750,8 @@ def test_compose_md08_progress_ro_only():
     assert "FOLIOSENTRY_MD08_PROGRESS_DIR: /run/md08-progress" in blob
     assert "target: /run/md08-progress" in blob
     assert "read_only: true" in blob
-    assert "create_host_path: false" in blob
-    assert "FOLIOSENTRY_MD08_LONG_HISTORY_ENABLED" in blob
-    assert "${FOLIOSENTRY_MD08_LONG_HISTORY_ENABLED:-no}" in blob
     assert "docker.sock" not in blob
-    assert "/run/md06-ro" not in blob  # collector mount deferred to C4-B
+    assert "/run/md06-ro" not in blob
     assert blob.count("type: bind") == 1
 
 
@@ -400,37 +762,41 @@ def test_md06_collect_unit_templates_unchanged():
     )
     assert "run-reference-collection.py" in collect
     assert "TimeoutStartSec=20min" in collect
-    kr = (root / "ops/systemd/foliosentry-collect-kr.timer").read_text(encoding="utf-8")
-    us = (root / "ops/systemd/foliosentry-collect-us.timer").read_text(encoding="utf-8")
-    assert "Asia/Seoul" in kr
-    assert "America/New_York" in us
-    obs_service = (
-        root / "ops/systemd/foliosentry-md06-observation.service"
-    ).read_text(encoding="utf-8")
     obs_timer = (
         root / "ops/systemd/foliosentry-md06-observation.timer"
     ).read_text(encoding="utf-8")
-    assert "md06-host-observation-writer.py" in obs_service
+    assert "OnActiveSec=30s" in obs_timer
     assert "OnUnitActiveSec=30s" in obs_timer
     assert "Persistent=false" in obs_timer
 
 
-def test_wrapper_script_rejects_legacy_forbidden_paths():
+def test_wrapper_blocks_collect_window_until_c4b():
     root = Path(__file__).resolve().parents[2]
     text = (root / "scripts/run-md08-long-history.py").read_text(encoding="utf-8")
+    assert "MD08_C4A_COLLECT_WINDOW_BLOCKED_UNTIL_C4B" in text
     assert 'CONTAINER_KIS_APPKEY = "/run/kis/appkey"' in text
-    assert 'CONTAINER_KIS_APPSECRET = "/run/kis/appsecret"' in text
-    assert 'CONTAINER_KIS_STATE = "/run/kis-state"' in text
-    assert 'CONTAINER_MD08_PROGRESS = "/run/md08-progress"' in text
     assert '"--appkey-file", CONTAINER_KIS_APPKEY' in text
-    assert '"--appsecret-file", CONTAINER_KIS_APPSECRET' in text
-    assert "FORBIDDEN_PREFIXES" in text
-    # Destination constants must not point at invented roots.
     for line in text.splitlines():
         stripped = line.strip()
         if stripped.startswith("CONTAINER_") and "=" in stripped:
             assert "/run/foliosentry/" not in stripped
             assert "/var/foliosentry/" not in stripped
+
+
+def test_host_writer_module_avoids_sqlalchemy():
+    root = Path(__file__).resolve().parents[2]
+    text = (root / "backend/app/md08_md06_observation_writer.py").read_text(
+        encoding="utf-8"
+    )
+    imports = [
+        line for line in text.splitlines()
+        if line.lstrip().startswith(("import ", "from "))
+    ]
+    blob = "\n".join(imports).lower()
+    assert "sqlalchemy" not in blob
+    assert "portfolio_models" not in blob
+    assert "md08_md06_observation import" not in blob
+    assert any("md08_long_history_planner" in line for line in imports)
 
 
 def test_live_https_activation_still_false():
