@@ -13,6 +13,7 @@ import json
 import math
 import time
 from typing import Callable
+from zoneinfo import ZoneInfo
 
 from app.md08_c4b_oneshot import (
     DEFAULT_OBSERVATION_MAX_AGE,
@@ -144,6 +145,17 @@ def validate_host_admission(
     for market in ("KR", "US"):
         if md06_collection_window_open(market, first) or md06_collection_window_open(market, last):
             raise OneshotError("MD08_MD06_WINDOW_OPEN")
+        # The 06:00 collection window starts before the 07:00 timer.
+        # Check the future boundary as well as the current open window.
+        zone = ZoneInfo("Asia/Seoul" if market == "KR" else "America/New_York")
+        local = last.astimezone(zone)
+        for offset in range(8):
+            day = local.date() + timedelta(days=offset)
+            start = datetime(day.year, day.month, day.day, 6, tzinfo=zone)
+            if day.weekday() in (1, 2, 3, 4, 5) and start > last:
+                if (start - last).total_seconds() <= MD06_HEADROOM_SECONDS:
+                    raise OneshotError("MD08_C5C2_HOST_PRIORITY_BLOCKED")
+                break
     # Keep startup headroom; the worker still checks freshness and the bound
     # digest at every request. This does not reserve the whole refresh period.
     if (last - snap.observation_written_at >
