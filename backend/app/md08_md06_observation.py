@@ -375,7 +375,6 @@ def read_md06_host_observation_file(
     """Read host-delivered observation; freshness/perms/both markets required."""
     if not isinstance(path, Path) or not path.is_absolute():
         raise Md06ObservationError("MD08_C3_OBS_PATH_INVALID")
-    now_a = _require_aware(now)
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as exc:
@@ -386,10 +385,24 @@ def read_md06_host_observation_file(
             raise Md06ObservationError("MD08_C3_OBS_FILE_PERMS_INVALID")
         if info.st_size > 16_384:
             raise Md06ObservationError("MD08_C3_OBS_FILE_TOO_LARGE")
-        try:
-            data = json.load(stream)
-        except (ValueError, UnicodeError) as exc:
-            raise Md06ObservationError("MD08_C3_OBS_FILE_INVALID") from exc
+        raw = stream.read(16_385)
+    return timer_facts_from_observation_bytes(raw, now=now, max_age=max_age)
+
+
+def timer_facts_from_observation_bytes(
+    raw: bytes,
+    *,
+    now: datetime,
+    max_age: timedelta = DEFAULT_OBSERVATION_MAX_AGE,
+) -> tuple[SystemdTimerFacts, SystemdTimerFacts]:
+    """Parse exactly the observation bytes already validated by the caller."""
+    now_a = _require_aware(now)
+    if len(raw) > 16_384:
+        raise Md06ObservationError("MD08_C3_OBS_FILE_TOO_LARGE")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeError) as exc:
+        raise Md06ObservationError("MD08_C3_OBS_FILE_INVALID") from exc
     if not isinstance(data, dict) or data.get("schema") != HOST_OBSERVATION_SCHEMA:
         raise Md06ObservationError("MD08_C3_OBS_FILE_INVALID")
     written_raw = data.get("written_at")
@@ -537,6 +550,7 @@ class Md06RealtimeScheduleProvider:
         require_split_roots: bool = False,
         status_max_age: timedelta = DEFAULT_STATUS_MAX_AGE,
         observation_max_age: timedelta = DEFAULT_OBSERVATION_MAX_AGE,
+        expected_snapshot_digest: str | None = None,
     ):
         self._dir = validate_shared_state_directory(state_directory)
         if schedule_directory is None:
@@ -567,6 +581,15 @@ class Md06RealtimeScheduleProvider:
             self._require_ops_link = bool(self._split_schedule)
         else:
             self._timer_facts = timer_facts
+        self._expected_snapshot_digest = expected_snapshot_digest
+        if expected_snapshot_digest is not None:
+            if (
+                not self._require_ops_link
+                or not self._require_config
+                or len(expected_snapshot_digest) != 64
+                or any(c not in "0123456789abcdef" for c in expected_snapshot_digest)
+            ):
+                raise Md06ObservationError("MD08_C5B_BOUND_PROVIDER_INVALID")
 
     def _unclear(self, market: Literal["KR", "US"], now: datetime) -> Md06ScheduleInput:
         return observe_md06_schedule(
@@ -581,28 +604,55 @@ class Md06RealtimeScheduleProvider:
     def observe(self) -> tuple[Md06ScheduleInput, Md06ScheduleInput]:
         now = _require_aware(self._now())
         generation_payloads: dict[str, bytes] | None = None
-        # Split-root RO projection must present a complete fresh generation.
-        # Consume the same validated payloads (no post-validation re-read mix).
+        linked_facts: tuple[SystemdTimerFacts, SystemdTimerFacts] | None = None
+        linked_snapshot = None
+        # A bound worker revalidates the same digest on every observation.
+        # Never mix a verified generation with a later observation file read.
         if self._split_schedule and self._require_config:
+            from app.md08_md06_ro_projection import (
+                Md06RoProjectionError,
+                read_projection_generation,
+            )
             try:
-                from app.md08_md06_ops_refresh import (
-                    OpsRefreshError,
-                    read_ops_link,
-                )
-                from app.md08_md06_ro_projection import (
-                    Md06RoProjectionError,
-                    read_projection_generation,
-                )
-                generation = read_projection_generation(self._schedule_dir, now=now)
-                generation_payloads = dict(generation.payloads)
                 if self._require_ops_link:
-                    link = read_ops_link(self._dir)
-                    if link.projection_generation_id != generation.generation_id:
+                    from app.md08_c4b_oneshot import (
+                        OneshotError,
+                        load_linked_ops_snapshot,
+                        snapshot_digest,
+                    )
+                    # The linked snapshot contract uses the canonical observation
+                    # path; an override must not redirect a bound reader.
+                    if resolve_host_observation_path(self._dir) != self._dir / HOST_OBSERVATION_FILENAME:
                         return self._unclear("KR", now), self._unclear("US", now)
-                    obs_written = peek_host_observation_written_at(self._dir)
-                    if link.observation_written_at != obs_written:
+                    try:
+                        snapshot = load_linked_ops_snapshot(
+                            projection_dir=self._schedule_dir,
+                            kis_shared_dir=self._dir,
+                            now=now,
+                            observation_max_age=self._observation_max_age,
+                        )
+                    except OneshotError:
                         return self._unclear("KR", now), self._unclear("US", now)
-            except (Md06RoProjectionError, OpsRefreshError, Md06ObservationError):
+                    if (
+                        self._expected_snapshot_digest is not None
+                        and snapshot_digest(snapshot) != self._expected_snapshot_digest
+                    ):
+                        return self._unclear("KR", now), self._unclear("US", now)
+                    generation_payloads = {
+                        "md06-schedule.json": snapshot.schedule_payload,
+                        "md06-last-KR.json": snapshot.last_kr_payload,
+                        "md06-last-US.json": snapshot.last_us_payload,
+                    }
+                    linked_facts = timer_facts_from_observation_bytes(
+                        snapshot.observation_raw, now=now,
+                        max_age=self._observation_max_age,
+                    )
+                    linked_snapshot = snapshot
+                else:
+                    # Explicit injected facts keep the existing test contract.
+                    generation = read_projection_generation(self._schedule_dir, now=now)
+                    generation_payloads = dict(generation.payloads)
+            except (Md06RoProjectionError, Md06ObservationError, OSError):
                 return self._unclear("KR", now), self._unclear("US", now)
         try:
             if self._require_config:
@@ -639,7 +689,9 @@ class Md06RealtimeScheduleProvider:
             return self._unclear("KR", now), self._unclear("US", now)
 
         try:
-            kr_facts, us_facts = self._timer_facts()
+            kr_facts, us_facts = (
+                linked_facts if linked_facts is not None else self._timer_facts()
+            )
         except Exception:
             return self._unclear("KR", now), self._unclear("US", now)
 
@@ -701,7 +753,19 @@ class Md06RealtimeScheduleProvider:
                 next_timer_fire_at=next_fire,
             )
 
-        return one("KR", kr_facts, kr_targets), one("US", us_facts, us_targets)
+        result = one("KR", kr_facts, kr_targets), one("US", us_facts, us_targets)
+        if linked_snapshot is not None:
+            # Publisher invalidates the old link before changing any payloads.
+            # Detect refresh during target-count/lock/status evaluation without
+            # substituting later-generation facts into this result.
+            from app.md08_md06_ops_refresh import OpsRefreshError, read_ops_link
+
+            try:
+                if read_ops_link(self._dir) != linked_snapshot.ops_link:
+                    return self._unclear("KR", now), self._unclear("US", now)
+            except (OpsRefreshError, OSError):
+                return self._unclear("KR", now), self._unclear("US", now)
+        return result
 
     def __call__(self) -> tuple[Md06ScheduleInput, Md06ScheduleInput]:
         return self.observe()
