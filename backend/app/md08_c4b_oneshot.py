@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -343,7 +344,7 @@ def load_linked_ops_snapshot(
 
 def estimate_run_budget_seconds(hard_timeout_seconds: float) -> float:
     timeout = float(hard_timeout_seconds)
-    if timeout <= 0 or timeout > MAX_HARD_TIMEOUT_SECONDS:
+    if not math.isfinite(timeout) or timeout <= 0 or timeout > MAX_HARD_TIMEOUT_SECONDS:
         raise OneshotError("MD08_C4B_HARD_TIMEOUT_INVALID")
     budget = timeout + TERM_GRACE_SEC + KILL_WAIT_SEC + 30.0
     if budget >= MD06_HEADROOM_SECONDS:
@@ -361,6 +362,8 @@ def assert_md06_headroom_allows(
 ) -> None:
     """Immediate pre-start MD06 headroom check (C4-B required)."""
     now_a = _require_aware(now)
+    if not math.isfinite(run_budget_seconds) or run_budget_seconds <= 0:
+        raise OneshotError("MD08_C5C2_RUN_BUDGET_INVALID")
     if run_budget_seconds >= MD06_HEADROOM_SECONDS:
         raise OneshotError("MD08_C4B_RUN_BUDGET_EXCEEDS_MD06_HEADROOM")
     if next_pressure_at is None:
@@ -465,6 +468,7 @@ def docker_run_argv(
     linked_snapshot_digest: str,
     allow_synthetic_harness: bool = False,
     synthetic_wall_clock: str | None = None,
+    host_deadline_monotonic: float | None = None,
 ) -> list[str]:
     """Pure argv builder — does not execute Docker.
 
@@ -541,6 +545,14 @@ def docker_run_argv(
         "-e", f"{ENV_RUN_BUDGET_SECONDS}={plan.run_budget_seconds}",
         "-e", f"FOLIOSENTRY_MD08_C3_SYNTHETIC_INTEGRATION={synth_flag}",
     ]
+    if host_deadline_monotonic is not None:
+        from app.md08_c5c2_host_admission import ENV_HOST_DEADLINE_MONOTONIC
+
+        if allow_synthetic_harness:
+            raise OneshotError("MD08_C5C2_SYNTHETIC_HOST_DEADLINE_FORBIDDEN")
+        if not math.isfinite(host_deadline_monotonic) or host_deadline_monotonic <= 0:
+            raise OneshotError("MD08_C5C2_HOST_DEADLINE_INVALID")
+        args.extend(["-e", f"{ENV_HOST_DEADLINE_MONOTONIC}={host_deadline_monotonic}"])
     if synthetic_wall_clock:
         args.extend(["-e", f"FOLIOSENTRY_MD08_C3_SYNTHETIC_WALL_CLOCK={synthetic_wall_clock}"])
     if allow_synthetic_harness:
