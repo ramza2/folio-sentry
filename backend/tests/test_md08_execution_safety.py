@@ -614,3 +614,40 @@ def test_schedule_provider_missing_fail_closed(tmp_path: Path):
                 schedule_provider=lambda: None,  # type: ignore[arg-type,return-value]
                 live_enabled=True,
             )
+
+
+@pytest.mark.parametrize("blocked_debit,expected_calls,error_code", [
+    (1, [], "KIS_SHARED_TOKEN_REQUEST_FAILED"),
+    (2, [("POST", TOKEN_PATH)], "KIS_SHARED_QUOTE_REQUEST_FAILED"),
+])
+def test_c5c_priority_change_after_durable_debit_before_transport(
+    tmp_path, monkeypatch, blocked_debit, expected_calls, error_code,
+):
+    ctrl, store, shared, md06, wall = _controller(tmp_path)
+    stub = StubTransport()
+    original_reserve = shared._reserve
+    debits = []
+
+    def reserve(state, now):
+        original_reserve(state, now)
+        debits.append(now)
+
+    def schedules():
+        if len(debits) >= blocked_debit:
+            return _sched("KR", timer=True), _sched("US")
+        return _provider()()
+
+    monkeypatch.setattr(shared, "_reserve", reserve)
+    with ctrl.execution_lock():
+        ctrl.start_or_resume_wait()
+        with pytest.raises(ExecutionSafetyError, match=error_code):
+            ctrl.authorized_http_get(
+                key=KR_KEY, credentials=KEY, transport=stub,
+                exchange_mic="XKRX", schedule_provider=schedules, live_enabled=True,
+            )
+        assert stub.calls == expected_calls
+        assert len(debits) == blocked_debit
+        assert store.load_progress(KR_KEY).http_intent_phase == "REQUEST_ATTEMPTED"
+        # The reserved-but-blocked request is conservatively retained. No
+        # automatic retry or unsafe intent clearing after durable reservation.
+        assert ctrl.advisory_preflight(KEY).used_requests_24h == blocked_debit
