@@ -1530,3 +1530,25 @@ def test_cgroup_containment_not_claimed_in_cloud():
     )
     assert C3_CGROUP_CONTAINMENT_VERIFIED_IN_CLOUD is False
     assert C3_MINIPC_CGROUP_PREFLIGHT_REQUIRED is True
+
+
+@pytest.mark.parametrize("bad_base", [
+    "https://openapi.koreainvestment.com:94430",
+    "https://openapi.koreainvestment.com:9443@other.invalid",
+    "https://openapi.koreainvestment.com:9443/redirect",
+])
+def test_md08c5d2_exact_kis_endpoint_required(monkeypatch, bad_base):
+    from app import md08_https_adapter as module
+    monkeypatch.setattr(module, "KIS_BASE", bad_base)
+
+    def forbidden_factory(*args, **kwargs):
+        pytest.fail("invalid endpoint must not create a connection")
+
+    adapter = Md08KisHttpsAdapter(
+        outbound_enabled=True, connection_factory=forbidden_factory,
+    )
+    with pytest.raises(HttpsAdapterError, match="MD08_C3_HOSTNAME_INVALID"):
+        adapter("POST", TOKEN_PATH, {}, body={
+            "grant_type": "client_credentials", "appkey": "x", "appsecret": "y",
+        })
+    assert adapter.call_count == 0

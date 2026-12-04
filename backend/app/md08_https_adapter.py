@@ -208,7 +208,7 @@ class Md08KisHttpsAdapter:
         ):
             raise HttpsAdapterError("MD08_C3_INVALID_BODY")
         # Host must remain the fixed production endpoint (no caller override).
-        if not KIS_BASE.startswith(f"https://{KIS_HOSTNAME}:{KIS_PORT}"):
+        if KIS_BASE != f"https://{KIS_HOSTNAME}:{KIS_PORT}":
             raise HttpsAdapterError("MD08_C3_HOSTNAME_INVALID")
 
         self._require_not_cancelled()

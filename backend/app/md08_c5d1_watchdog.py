@@ -22,6 +22,7 @@ from app.md08_c4b_oneshot import (
     LABEL_POLICY, LABEL_PROJECT, LABEL_RUN_ID,
     MD08C4B_OPS_LAUNCHER_EXECUTION_BLOCKED,
     OneshotError, build_oneshot_launch_plan, docker_run_argv,
+    estimate_run_budget_seconds,
     hold_common_launcher_flock, load_and_bind_linked_snapshot_for_worker,
     snapshot_digest, validate_mount_plan, validate_image_digest,
 )
@@ -155,10 +156,70 @@ def _assert_container_policy(item: dict, plan) -> None:
         raise OneshotError("MD08_C5D_CONTAINER_MOUNT_MISMATCH")
 
 
+def _registry_root() -> Path:
+    # Fixed per-user namespace, independent of scratch parent/run ID.
+    # Provision this private directory explicitly during approved acceptance.
+    return Path.home() / ".local" / "state" / "folio-sentry-md08-watchdog"
+
+
+def _require_no_pending(path: Path) -> None:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return
+    # A malformed, empty or symlink journal is also unresolved.
+    raise OneshotError("MD08_C5D2_UNRESOLVED_RUN")
+
+
+def _clear_verified_pending(path: Path, identity: tuple[int, int]) -> None:
+    current = path.lstat()
+    if (not stat.S_ISREG(current.st_mode) or current.st_nlink != 1
+            or current.st_uid != os.geteuid() or stat.S_IMODE(current.st_mode) != 0o600
+            or (current.st_dev, current.st_ino) != identity):
+        raise OneshotError("MD08_C5D2_PENDING_IDENTITY_CHANGED")
+    path.unlink()
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def execute_supervised_synthetic(
     *, parent: Path, image_id: str, expected_revision: str, run_id: str,
     hard_timeout_seconds: float = 30.0, now: datetime = QUIET,
     runner: Callable = _local_run, mono_clock: Callable[[], float] = time.monotonic,
+) -> WatchdogEvidence:
+    """Hold a per-user registry flock before scratch setup through cleanup.
+
+    Pending create intent survives process death and blocks every subsequent
+    run through this supervisor, even with another run ID or scratch parent.
+    Registry is separately provisioned, never implicitly created or repaired.
+    """
+    started = mono_clock()
+    budget = estimate_run_budget_seconds(hard_timeout_seconds)
+    if not math.isfinite(started):
+        raise OneshotError("MD08_C5D2_CLOCK_INVALID")
+    registry = _registry_root()
+    try:
+        _assert_safe_parent(registry)
+    except OSError as exc:
+        raise OneshotError("MD08_C5D2_REGISTRY_UNAVAILABLE") from exc
+    pending = registry / "pending.json"
+    with hold_common_launcher_flock(registry):
+        _require_no_pending(pending)
+        return _execute_supervised_synthetic(
+            parent=parent, image_id=image_id, expected_revision=expected_revision,
+            run_id=run_id, hard_timeout_seconds=hard_timeout_seconds, now=now,
+            runner=runner, mono_clock=mono_clock, started=started,
+            deadline=started + budget, pending=pending,
+        )
+
+
+def _execute_supervised_synthetic(
+    *, parent: Path, image_id: str, expected_revision: str, run_id: str,
+    hard_timeout_seconds: float, now: datetime, runner: Callable,
+    mono_clock: Callable[[], float], started: float, deadline: float, pending: Path,
 ) -> WatchdogEvidence:
     """Create a fresh scratch workspace and supervise one synthetic worker.
 
@@ -185,9 +246,8 @@ def execute_supervised_synthetic(
     cleanup = False
     outcome = False
     reason = "MD08_C5D_NOT_STARTED"
-    started = mono_clock()
-    deadline = started + plan.run_budget_seconds
     launch_deadline = deadline - CLEANUP_RESERVE_SECONDS
+    pending_identity = None
     # A fresh workspace cannot bypass a prior uncertain create for the
     # same run ID in this private parent. Never delete this journal here.
     intent = parent / f"md08c5d1-{run_id}.intent.json"
@@ -220,9 +280,10 @@ def execute_supervised_synthetic(
         except (ValueError, TypeError) as exc:
             raise OneshotError("MD08_C5D_INSPECT_INVALID") from exc
 
-    def list_run(*, until=deadline):
+    def list_run(*, until=deadline, all_oneshot=False):
+        label = f"{LABEL_PROJECT}=oneshot" if all_oneshot else f"{LABEL_RUN_ID}={run_id}"
         raw = checked(["ps", "-a", "--no-trunc", "--filter",
-                       f"label={LABEL_RUN_ID}={run_id}", "--format", "{{.ID}}"],
+                       f"label={label}", "--format", "{{.ID}}"],
                       until=until)
         ids = raw.splitlines()
         if any(not _CID.fullmatch(x) for x in ids):
@@ -243,7 +304,7 @@ def execute_supervised_synthetic(
                     or image.get("Config", {}).get("Entrypoint") !=
                     ["python", "-m", "app.md08_c4b_entrypoint"]):
                 raise OneshotError("MD08_C5D_IMAGE_IDENTITY_MISMATCH")
-            if list_run(until=launch_deadline):
+            if list_run(until=launch_deadline, all_oneshot=True) or list_run(until=launch_deadline):
                 raise OneshotError("MD08_C5D_RESIDUAL_RUN_BLOCKED")
             snap = load_and_bind_linked_snapshot_for_worker(
                 projection_dir=mounts.host_md06_ro, kis_shared_dir=mounts.host_kis_shared,
@@ -267,10 +328,20 @@ def execute_supervised_synthetic(
                                      "scratch": str(root)})
             except FileExistsError as exc:
                 raise OneshotError("MD08_C5D_PRIOR_RUN_INTENT") from exc
+            # Persist global pending before Docker can observe a create.
+            _write_once(pending, {"schema": "MD08C5D2_PENDING_V1",
+                                  "run_id": run_id, "image_id": image_id,
+                                  "name": plan.container_name,
+                                  "revision": expected_revision, "scratch": str(root)})
+            info = pending.lstat()
+            pending_identity = (info.st_dev, info.st_ino)
             raw_id = checked(create_args, until=launch_deadline).strip()
             if not _CID.fullmatch(raw_id):
                 raise OneshotError("MD08_C5D_CREATE_ID_UNKNOWN")
             cid = raw_id
+            _write_once(root / "watchdog-container-id.json", {
+                "run_id": run_id, "container_id": cid, "image_id": image_id,
+            })
             item = inspect(cid, until=launch_deadline)
             _container_identity(item, plan, cid)
             _assert_container_policy(item, plan)
@@ -309,7 +380,8 @@ def execute_supervised_synthetic(
                     # Verify using a successful full-ID query, not an
                     # arbitrary nonzero inspect response or short prefix.
                     remaining = checked(["ps", "-a", "--no-trunc", "--format", "{{.ID}}"]).splitlines()
-                    if any(not _CID.fullmatch(x) for x in remaining) or cid in remaining or list_run():
+                    if (any(not _CID.fullmatch(x) for x in remaining) or cid in remaining
+                            or list_run() or list_run(all_oneshot=True)):
                         raise OneshotError("MD08_C5D_RESIDUAL_CONTAINER")
                     cleanup = True
                 except OneshotError:
@@ -319,4 +391,9 @@ def execute_supervised_synthetic(
                 mono_clock() - started, reason,
             )
             _write_once(evidence_path, asdict(evidence))
+            # Only a verified cleanup with durable result can release pending.
+            # A failure writing evidence or removing the journal propagates;
+            # never fabricate successful reconciliation.
+            if pending_identity is not None and cleanup:
+                _clear_verified_pending(pending, pending_identity)
     return evidence
