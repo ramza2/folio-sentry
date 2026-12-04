@@ -567,5 +567,11 @@ Figma Make 시안 승인 이후에만 `AGENTS.md`와 `docs/API_CONTRACT.md`를 �
 - [x] **MD08C2** PR #57 merged `main@e87d8b7` (reported hosted CI success on that lineage).
 
 ## MD08C3 collector CLI + HTTPS adapter + process safety (2026-12-03)
-- [x] **Offline runtime** (Draft PR #58): default-OFF CLI; `MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED=False` (env/permit/outbound_enabled alone cannot unlock real MD08 HTTPS); synthetic/loopback OK; MD05/MD06 untouched; supervisor FD seal; process hard timeout; MD06 observation file contract; subprocess synthetic collect — `docs/MD08C3_COLLECTOR_RUNTIME.md`.
+- [x] **Offline runtime** (PR #58 merged `main@8fdcc2c`; post-merge CI #434 SUCCESS): default-OFF CLI; `MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED=False` (env/permit/outbound_enabled alone cannot unlock real MD08 HTTPS); synthetic/loopback OK; MD05/MD06 untouched; supervisor FD seal; process hard timeout; MD06 observation file contract; subprocess synthetic collect — `docs/MD08C3_COLLECTOR_RUNTIME.md`.
 - [ ] MiniPC read-only preflight then **separate activation PR** (cgroup/containment, systemd observation, mount/credentials, runtime activation gate, flip activation constant); live 1Y pilot; 3Y/5Y / more instruments; SIG03 input-bound — each separate. No cap relaxation or trade/alert enablement by default.
+
+## MD08D owner long-history management UI (2026-12-03)
+- [x] Owner-only default-off management API + 한국어 UI: capability / plan preview / status; pilot 005930·AAPL 1Y; window·계획상 GET 추정(~8)·진행률·inserted/unchanged·coverage 미확정; command UI prepared but server-blocked pre-activation — `docs/MD08D_OWNER_HISTORY_MANAGEMENT.md`.
+- [x] Reuse planner/progress validators/C1–C3; read-only status snapshot (O_NOFOLLOW/O_NONBLOCK + FD fstat/size; no mkdir/lock create); path/permission/corrupt/lock-busy/symlink/FIFO discrimination; lock-busy recovery; plan independent of status failure; FE retry + input-change abort; `execution_allowed=false` disables FE buttons + handlers; parser `next_window_index===windows_done` / state enum / processing_complete consistency; negative/recovery tests.
+- [x] Draft PR #59 Hosted CI #435 SUCCESS on initial HEAD; final-close hardening push + re-verify CI before HEAD freeze.
+- [ ] Owner review; separate activation before any live collect / MiniPC enablement / main merge.

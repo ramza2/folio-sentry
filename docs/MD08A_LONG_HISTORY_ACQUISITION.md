@@ -480,8 +480,9 @@ Split for reviewability:
   until live approval.
 
 ### Phase MD08D — Owner UI progress (optional)
-- Per-instrument progress/quality/`UNVERIFIED_COVERAGE` labels; no auto poll of
-  KIS; capability GET.
+- Implemented as owner management UI (default OFF): capability / plan preview /
+  status + blocked command surface. See `docs/MD08D_OWNER_HISTORY_MANAGEMENT.md`.
+- Per-instrument progress/`UNVERIFIED_COVERAGE` labels; no auto poll of KIS.
 - Chart range expansion beyond 90d is a **separate** MD07+ decision.
 
 ### Phase MD08E — Approved limited live backfill
