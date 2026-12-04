@@ -555,8 +555,9 @@
 - Post-merge Hosted CI **#440** API-verified `status=completed` / `conclusion=success` (run `47236902271`, attempt 2).
 
 ## MD08C4-A MiniPC offline ops wiring (2026-12-04)
-- Draft: path contracts (`/run/kis-state`, `/run/kis/appkey|appsecret`, `/run/md08-progress`, `/run/md06-ro`), MD06 RO projection publisher (schedule/last only; no full config mount), host observation writer + **uninstalled** systemd templates (30s / ≤60s freshness; backup-service priority → UNCLEAR), `compose.md08.yml` backend progress **RO** only (no Docker socket). Dedicated collector = **MD08C4-B**.
-- Split schedule root vs lock root; reject invented `/run/foliosentry/**` and `/var/foliosentry/**`. CLI/wrapper defaults aligned; live docker-exec / MiniPC enablement / KIS / deploy / main merge forbidden by this PR alone.
+- Draft PR **#61** (`feat/md08c4a-runtime-wiring`): path contracts (`/run/kis-state`, `/run/kis/appkey|appsecret`, `/run/md08-progress`, `/run/md06-ro`); **complete RO generation** + digests (no generation mix); host observation writer **stdlib-only** (human/`n/a`/usec NextElapse; missing props → UNCLEAR; **no invented next-fire**); backup missing/unknown/running/imminent → block; linked projection↔observation refresh invalidates on failure; `compose.md08.yml` backend progress **RO only**; docker-exec **`collect-window` blocked until C4-B**.
+- Hosted CI **#441** 8/8 SUCCESS on initial wiring; follow-up boundary fixes on same Draft. Keep `MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED=False`. Pre-HTTP backup/MD06 re-check = **C4-B/C5 required**. Docs: `docs/MD08C4A_RUNTIME_WIRING.md`.
+- Split schedule root vs lock root; reject invented `/run/foliosentry/**` and `/var/foliosentry/**`. MiniPC enablement / KIS / deploy / main merge forbidden by this PR alone.
 - Docs: `docs/MD08C4A_RUNTIME_WIRING.md`. Keep `MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED=False`.
 
 ## MD08C3 merged / MD08D Owner 관리 UI (2026-12-03)
