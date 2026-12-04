@@ -13,9 +13,11 @@ facts; it only forwards a pre-written private observation file when present.
 Path contracts (MD08C4-A): secrets ``/run/kis/appkey|appsecret``, progress
 ``/run/md08-progress``, schedule RO ``/run/md06-ro``.
 
-**C4-A hard block:** ``collect-window`` via this docker-exec wrapper is refused
-until MD08C4-B dedicated collector. Do not treat path alignment as collect
-authorization. Live HTTPS remains gated separately.
+**Hard block (C4-A/C4-B):** ``collect-window`` via this docker-exec wrapper remains
+refused. Dedicated oneshot collector is MD08C4-B
+(``scripts/run-md08-oneshot-collector.py``) and is itself code-blocked until
+C4-C. Do not treat path alignment as collect authorization. Live HTTPS remains
+gated separately.
 """
 from __future__ import annotations
 
