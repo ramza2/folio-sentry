@@ -439,6 +439,52 @@ def backup_blocks_md08(backup: BackupGuardSnapshot) -> bool:
     return False
 
 
+def assert_backup_observation_allows(
+    raw: bytes, *, now: datetime, max_age: timedelta = timedelta(seconds=60),
+) -> None:
+    """Re-evaluate backup priority using the same linked bytes, at current time.
+
+    A prior 'not imminent' boolean is insufficient: time can enter the
+    five-minute guard while the observation is still fresh. Missing, malformed,
+    stale, active, or overdue backup facts must not authorize an MD08 request.
+    No systemctl/socket or new lock is accessed from the collector.
+    """
+    code = "MD08_C5C_BACKUP_OBSERVATION_BLOCKED"
+    now_a = _require_aware(now)
+    try:
+        if len(raw) > 16_384:
+            raise ValueError
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict) or data.get("schema") != HOST_OBSERVATION_SCHEMA:
+            raise ValueError
+        block = data["backup"]
+        if not isinstance(block, dict) or block.get("clarity") != "KNOWN":
+            raise ValueError
+        for key in ("timer_active", "service_active", "imminent"):
+            if type(block.get(key)) is not bool:
+                raise ValueError
+        if block["service_active"] or block["imminent"]:
+            raise ValueError
+        observed = _require_aware(datetime.fromisoformat(block["observed_at"]))
+        if not timedelta(0) <= now_a - observed <= max_age:
+            raise ValueError
+        unit = block.get("unit_file_state")
+        if unit not in ("enabled", "disabled", "static"):
+            raise ValueError
+        if unit == "disabled" and block["timer_active"]:
+            raise ValueError
+        next_raw = block["next_fire_at"]
+        if next_raw is None:
+            if unit == "enabled" or block["timer_active"]:
+                raise ValueError
+        else:
+            fire = _require_aware(datetime.fromisoformat(next_raw))
+            if fire - now_a <= BACKUP_IMMINENT_HORIZON:
+                raise ValueError
+    except (ValueError, TypeError, KeyError, UnicodeError, ObservationWriterError) as exc:
+        raise ObservationWriterError(code) from exc
+
+
 def _apply_backup_priority(
     facts: SystemdTimerFacts,
     backup: BackupGuardSnapshot,
@@ -462,6 +508,7 @@ def write_observation_file(
     kr: SystemdTimerFacts,
     us: SystemdTimerFacts,
     written_at: datetime,
+    backup: BackupGuardSnapshot | None = None,
 ) -> Path:
     """Atomic 0600 write; stdlib-only (no sqlalchemy path)."""
     if not isinstance(path, Path) or not path.is_absolute():
@@ -496,6 +543,18 @@ def write_observation_file(
         "KR": facts_dict(kr),
         "US": facts_dict(us),
     }
+    if backup is not None:
+        payload["backup"] = {
+            "timer_active": backup.timer_active,
+            "service_active": backup.service_active,
+            "unit_file_state": backup.unit_file_state,
+            "next_fire_at": (
+                backup.next_fire_at.isoformat() if backup.next_fire_at is not None else None
+            ),
+            "observed_at": backup.observed_at.isoformat(),
+            "clarity": backup.clarity,
+            "imminent": backup.imminent,
+        }
     raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     if len(raw) > 16_384:
         raise ObservationWriterError("MD08_C3_OBS_FILE_TOO_LARGE")
@@ -546,7 +605,7 @@ def write_observation_from_systemctl(
         kr = _apply_backup_priority(kr, backup)
         us = _apply_backup_priority(us, backup)
     path = Path(kis_shared_dir) / HOST_OBSERVATION_FILENAME
-    write_observation_file(path, kr=kr, us=us, written_at=written_at)
+    write_observation_file(path, kr=kr, us=us, written_at=written_at, backup=backup)
     return ObservationWriteResult(
         path=path,
         written_at=written_at,
