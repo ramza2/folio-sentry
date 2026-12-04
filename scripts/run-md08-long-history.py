@@ -5,11 +5,14 @@ Always routes mutating collect through ``--isolated`` so the in-container CLI
 supervises a worker process group. Outer ``timeout(1)`` and inner MD08 hard
 timeout both target process groups. Caps align with MD06 headroom.
 
-MD06 timer/service/next-fire observation is delivered via the existing private
-MD06 shared-state directory file ``md06-host-observation.json`` (host writes,
-container reads). This wrapper does not invent facts; it only forwards a
-pre-written private observation file when present. Live systemd collection and
-cgroup containment remain MiniPC read-only preflight items.
+MD06 timer/service/next-fire observation is delivered via
+``~/.local/state/folio-sentry/kis-shared/md06-host-observation.json`` (host
+writes, container reads at ``/run/kis-state/...``). This wrapper does not invent
+facts; it only forwards a pre-written private observation file when present.
+
+Path contracts (MD08C4-A): secrets ``/run/kis/appkey|appsecret``, progress
+``/run/md08-progress``, schedule RO ``/run/md06-ro``. Live docker-exec collect
+and dedicated collector containment remain MD08C4-B / activation items.
 
 Credential files use the existing absolute 0600 KIS secret paths.
 Live HTTPS remains gated by separate private env approval.
@@ -43,6 +46,13 @@ OBS_NAME = "md06-host-observation.json"
 # Existing KIS secret path contract (docs/KIS_FIRST_READONLY_PROBE.md).
 KIS_APPKEY_NAME = "kis_appkey"
 KIS_APPSECRET_NAME = "kis_appsecret"
+# Container destinations aligned with MiniPC MD05 binds + MD08C4-A progress.
+CONTAINER_KIS_STATE = "/run/kis-state"
+CONTAINER_KIS_APPKEY = "/run/kis/appkey"
+CONTAINER_KIS_APPSECRET = "/run/kis/appsecret"
+CONTAINER_MD08_PROGRESS = "/run/md08-progress"
+CONTAINER_MD06_RO = "/run/md06-ro"
+FORBIDDEN_PREFIXES = ("/run/foliosentry/", "/var/foliosentry/")
 
 
 def private(info, kind, mode):
@@ -148,26 +158,34 @@ def main(argv=None) -> int:
         print("MD08C3_ERROR=BACKEND_IDENTITY_MISMATCH")
         return 1
 
-    # Observation delivery: existing MD06 shared-state dir on host (already mounted).
-    kis_shared = directory / "kis-shared"
+    # Observation delivery: real MiniPC kis-shared under ~/.local/state (MD05 mount).
+    state_root = Path.home() / ".local" / "state" / "folio-sentry"
+    kis_shared = state_root / "kis-shared"
     obs_host = kis_shared / OBS_NAME
-    env_extra: list[str] = []
+    for bad in FORBIDDEN_PREFIXES:
+        if CONTAINER_KIS_APPKEY.startswith(bad) or CONTAINER_KIS_STATE.startswith(bad):
+            print("MD08C3_ERROR=MD08_C4A_FORBIDDEN_PATH")
+            return 1
+    env_extra: list[str] = [
+        "-e", f"FOLIOSENTRY_MD06_STATE_DIR={CONTAINER_KIS_STATE}",
+        "-e", f"FOLIOSENTRY_MD06_RO_DIR={CONTAINER_MD06_RO}",
+        "-e", f"FOLIOSENTRY_MD08_PROGRESS_DIR={CONTAINER_MD08_PROGRESS}",
+        "-e", f"FOLIOSENTRY_MD08_MD06_OBSERVATION_FILE={CONTAINER_KIS_STATE}/{OBS_NAME}",
+    ]
     if obs_host.exists():
         try:
             validate_observation_file(obs_host)
         except (OSError, ValueError) as exc:
             print(f"MD08C3_ERROR={exc}")
             return 1
-        # Container path convention matches FOLIOSENTRY_MD06_STATE_DIR default.
-        env_extra.extend([
-            "-e",
-            "FOLIOSENTRY_MD08_MD06_OBSERVATION_FILE="
-            f"/var/foliosentry/kis-shared/{OBS_NAME}",
-        ])
 
     cli = [
         "python", "-m", "app.md08_collector_cli", args.command,
         "--approval-id", config["approval_id"],
+        "--md06-dir", CONTAINER_KIS_STATE,
+        "--md06-ro-dir", CONTAINER_MD06_RO,
+        "--progress-dir", CONTAINER_MD08_PROGRESS,
+        "--require-split-roots",
     ]
     if args.command not in ("plan", "status"):
         cli.append("--confirm-owner-command")
@@ -192,8 +210,8 @@ def main(argv=None) -> int:
             return 1
         # Paths inside the container must match existing RO binds (MiniPC preflight).
         cli.extend([
-            "--appkey-file", f"/run/foliosentry/secrets/{KIS_APPKEY_NAME}",
-            "--appsecret-file", f"/run/foliosentry/secrets/{KIS_APPSECRET_NAME}",
+            "--appkey-file", CONTAINER_KIS_APPKEY,
+            "--appsecret-file", CONTAINER_KIS_APPSECRET,
         ])
 
     cmd = [

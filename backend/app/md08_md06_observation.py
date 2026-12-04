@@ -438,28 +438,43 @@ def load_timer_facts_from_host_delivery(
 
 
 class Md06RealtimeScheduleProvider:
-    """Build dual-market ScheduleProvider inputs from real host observations."""
+    """Build dual-market ScheduleProvider inputs from real host observations.
+
+    ``state_directory`` is the lock/marker/observation root (``/run/kis-state``).
+    ``schedule_directory`` is the RO projection root (``/run/md06-ro``) holding
+    schedule + last-status only. When omitted, schedule files are read from the
+    same state directory (legacy single-root tests).
+    """
 
     def __init__(
         self,
         state_directory: Path,
         *,
+        schedule_directory: Path | None = None,
         timer_facts: Callable[[], tuple[SystemdTimerFacts, SystemdTimerFacts]] | None = None,
         active_target_counts: Callable[[], tuple[int, int]] | None = None,
         self_holds_lock: Callable[[], bool] | None = None,
         now: Callable[[], datetime] | None = None,
         require_schedule_config: bool = True,
+        require_split_roots: bool = False,
         status_max_age: timedelta = DEFAULT_STATUS_MAX_AGE,
         observation_max_age: timedelta = DEFAULT_OBSERVATION_MAX_AGE,
     ):
         self._dir = validate_shared_state_directory(state_directory)
+        if schedule_directory is None:
+            self._schedule_dir = self._dir
+        else:
+            self._schedule_dir = validate_shared_state_directory(schedule_directory)
+        if require_split_roots:
+            if self._schedule_dir.resolve() == self._dir.resolve():
+                raise Md06ObservationError("MD08_C4A_SPLIT_ROOTS_REQUIRED")
         self._targets = active_target_counts or (lambda: (0, 0))
         self._self_holds = self_holds_lock or (lambda: False)
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._require_config = bool(require_schedule_config)
         self._status_max_age = status_max_age
         self._observation_max_age = observation_max_age
-        # Default ops provider: host-delivered observation file in MD06 state dir.
+        # Default ops provider: host-delivered observation file in lock/state dir.
         if timer_facts is None:
             def _from_host() -> tuple[SystemdTimerFacts, SystemdTimerFacts]:
                 return load_timer_facts_from_host_delivery(
@@ -485,7 +500,7 @@ class Md06RealtimeScheduleProvider:
         now = _require_aware(self._now())
         try:
             if self._require_config:
-                cfg = read_md06_schedule_config(self._dir)
+                cfg = read_md06_schedule_config(self._schedule_dir)
                 # Disabled MD06 schedule config → fail closed (not "quiet allow").
                 if cfg["enabled"] is not True:
                     return self._unclear("KR", now), self._unclear("US", now)
@@ -533,7 +548,7 @@ class Md06RealtimeScheduleProvider:
             # Last-status freshness is independent (36h). Stale → fail closed.
             try:
                 snap = read_md06_last_status(
-                    self._dir, market, now=now, max_age=self._status_max_age,
+                    self._schedule_dir, market, now=now, max_age=self._status_max_age,
                 )
             except Md06ObservationError:
                 return self._unclear(market, now)

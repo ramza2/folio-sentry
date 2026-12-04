@@ -220,11 +220,10 @@ def _block_fields() -> tuple[str, str]:
 
 
 def _configured_progress_dir() -> Path | None:
-    raw = os.environ.get("FOLIOSENTRY_MD08_PROGRESS_DIR", "").strip()
-    if raw:
-        return Path(raw)
-    # Default private path used by CLI; absence is PATH_MISSING not unconfigured.
-    return Path.home() / ".config" / "folio-sentry" / "md08-progress"
+    from app.md08_path_contracts import default_md08_progress_dir
+
+    # Default private path used by CLI/container contract; absence is PATH_MISSING.
+    return default_md08_progress_dir()
 
 
 def _ratio(done: int, total: int) -> str:

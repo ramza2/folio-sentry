@@ -551,8 +551,13 @@
 
 ## MD08C3 test clock determinism (2026-12-04)
 - Hosted CI **#438** (`main@16cf718` MD08D merge) backend 2 failures: synthetic collect tests hit `MD08_MD06_WINDOW_OPEN` because `Md08ExecutionSafetyController` recomputes MD06 windows from wall clock (Tue–Sat 06–12 market-local), independent of quiet schedule-provider flags.
-- Fix branch (Draft, not yet merged): `FOLIOSENTRY_MD08_C3_SYNTHETIC_WALL_CLOCK` honored **only** with `FOLIOSENTRY_MD08_C3_SYNTHETIC_INTEGRATION=yes`; production/default ignores the env. Parent observation timestamps and child controller/provider share one frozen clock. Allowed (quiet) and blocked (window-open) synthetic cases both covered; no skip/xfail; collection-window policy unchanged; `MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED=False` retained.
-- **MD08C4-A MiniPC wiring remains blocked** until this fix merges and post-merge CI SUCCESS.
+- Fix PR **#60** merged `main@e66644c`: `FOLIOSENTRY_MD08_C3_SYNTHETIC_WALL_CLOCK` honored **only** with `FOLIOSENTRY_MD08_C3_SYNTHETIC_INTEGRATION=yes`; production/default ignores the env. Parent observation timestamps and child controller/provider share one frozen clock. Allowed (quiet) and blocked (window-open) synthetic cases both covered; no skip/xfail; collection-window policy unchanged; `MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED=False` retained.
+- Post-merge Hosted CI **#440** API-verified `status=completed` / `conclusion=success` (run `47236902271`, attempt 2).
+
+## MD08C4-A MiniPC offline ops wiring (2026-12-04)
+- Draft: path contracts (`/run/kis-state`, `/run/kis/appkey|appsecret`, `/run/md08-progress`, `/run/md06-ro`), MD06 RO projection publisher (schedule/last only; no full config mount), host observation writer + **uninstalled** systemd templates (30s / ≤60s freshness; backup-service priority → UNCLEAR), `compose.md08.yml` backend progress **RO** only (no Docker socket). Dedicated collector = **MD08C4-B**.
+- Split schedule root vs lock root; reject invented `/run/foliosentry/**` and `/var/foliosentry/**`. CLI/wrapper defaults aligned; live docker-exec / MiniPC enablement / KIS / deploy / main merge forbidden by this PR alone.
+- Docs: `docs/MD08C4A_RUNTIME_WIRING.md`. Keep `MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED=False`.
 
 ## MD08C3 merged / MD08D Owner 관리 UI (2026-12-03)
 - MD08D PR **#59** merged `main@16cf718d7995758b5d48edcae38b8860a684df3f`. Post-merge Hosted CI **#438** backend FAIL (synthetic wall-clock / MD06 window) — see clock-determinism note above. Owner-only default-off `FOLIOSENTRY_MD08_OWNER_MANAGEMENT_ENABLED` (`compose.md08d.yml`). Capability / plan-preview / status GETs + command POST UI on 실제 종목 관리. Reuses planner/progress validators/C1–C3 gates — **no** duplicate KIS path, **no** HTTP `collect-window`, **no** DB migration.

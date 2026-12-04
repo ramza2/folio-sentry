@@ -1,0 +1,14 @@
+[Unit]
+Description=FolioSentry MD06 observation refresh timer (MD08C4-A template)
+ConditionPathIsDirectory=%h/folio-sentry
+# Template only — do not enable without separate owner approval.
+# Cadence 30s supports ≤60s observation freshness. Persistent=false.
+
+[Timer]
+OnUnitActiveSec=30s
+AccuracySec=1s
+Persistent=false
+Unit=foliosentry-md06-observation.service
+
+[Install]
+WantedBy=timers.target

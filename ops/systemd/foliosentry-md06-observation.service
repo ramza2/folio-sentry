@@ -1,0 +1,15 @@
+[Unit]
+Description=FolioSentry MD06 host observation writer (MD08C4-A template)
+ConditionPathIsDirectory=%h/folio-sentry
+# Template only — do not enable/start without separate owner approval.
+# Does not modify MD06 collect timers/services.
+
+[Service]
+Type=oneshot
+UMask=0077
+WorkingDirectory=%h/folio-sentry
+ExecStart=/usr/bin/python3 %h/folio-sentry/scripts/md06-host-observation-writer.py --confirm-owner-command
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+Restart=no

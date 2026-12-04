@@ -1,6 +1,10 @@
-# MD08C3 long-history collector — default OFF overlay only.
+# MD08C3/C4-A long-history overlay — default OFF.
 # Not installed/activated by merge. Separate owner approval required for any
 # MiniPC enablement, live HTTPS, new token, or timer registration.
+#
+# C4-A: backend receives MD08 progress as RO only (MD08D status / plan preview).
+# Dedicated collector image + RW progress / md06-ro mounts = MD08C4-B.
+# Do not expose the Docker socket. Do not mount ~/.config/folio-sentry whole.
 services:
   backend:
     environment:
@@ -10,3 +14,11 @@ services:
       FOLIOSENTRY_MD08_OWNER_APPROVAL_ID: "${FOLIOSENTRY_MD08_OWNER_APPROVAL_ID:-}"
       # Clamped by MD08C3 to ≤90s (< MD06 120s headroom); cannot raise unbounded.
       FOLIOSENTRY_MD08_PROCESS_HARD_TIMEOUT_SECONDS: "${FOLIOSENTRY_MD08_PROCESS_HARD_TIMEOUT_SECONDS:-90}"
+      FOLIOSENTRY_MD08_PROGRESS_DIR: /run/md08-progress
+    volumes:
+      - type: bind
+        source: ${FOLIOSENTRY_MD08_PROGRESS_HOST_DIR:?Set private md08-progress directory}
+        target: /run/md08-progress
+        read_only: true
+        bind:
+          create_host_path: false

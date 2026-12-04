@@ -363,6 +363,8 @@ def build_ops_bundle(
     allow_new_token: bool | None = None,
     outbound_https: bool = False,
     schedule_provider: ScheduleProvider | None = None,
+    md06_schedule_dir: Path | None = None,
+    require_split_roots: bool = False,
     self_holds_lock: Callable[[], bool] | None = None,
     clock: Callable[[], datetime] | None = None,
 ) -> OpsCollectorBundle:
@@ -397,6 +399,8 @@ def build_ops_bundle(
     )
     provider = schedule_provider or Md06RealtimeScheduleProvider(
         md06_dir,
+        schedule_directory=md06_schedule_dir,
+        require_split_roots=require_split_roots,
         self_holds_lock=holds,
         active_target_counts=lambda: count_active_tracked_targets(session_factory),
         now=wall,
