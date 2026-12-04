@@ -52,11 +52,11 @@ from app.md08_path_contracts import container_layout  # noqa: E402
 def _mount_plan_from_args(args: argparse.Namespace) -> MountPlan:
     layout = container_layout()
     return MountPlan(
-        host_kis_shared=Path(args.kis_shared).resolve(),
-        host_md06_ro=Path(args.md06_ro).resolve(),
-        host_md08_progress=Path(args.progress).resolve(),
-        host_kis_appkey=Path(args.appkey).resolve(),
-        host_kis_appsecret=Path(args.appsecret).resolve(),
+        host_kis_shared=Path(args.kis_shared),
+        host_md06_ro=Path(args.md06_ro),
+        host_md08_progress=Path(args.progress),
+        host_kis_appkey=Path(args.appkey),
+        host_kis_appsecret=Path(args.appsecret),
         container_kis_state=layout.kis_shared,
         container_md06_ro=layout.md06_ro,
         container_md08_progress=layout.md08_progress,
