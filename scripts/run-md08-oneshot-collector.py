@@ -41,10 +41,10 @@ from app.md08_c4b_oneshot import (  # noqa: E402
     validate_image_digest,
     validate_mount_plan,
 )
+from app.md08_c5c2_host_admission import validate_host_admission  # noqa: E402
 from app.md08_https_adapter import MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED  # noqa: E402
 from app.md08_md06_observation_writer import (  # noqa: E402
     default_systemctl_show,
-    observe_backup_guard,
 )
 from app.md08_path_contracts import container_layout  # noqa: E402
 
@@ -119,18 +119,9 @@ def main(argv: list[str] | None = None) -> int:
         validated = validate_mount_plan(mounts)
         from datetime import datetime, timezone
 
-        now = datetime.now(timezone.utc)
-        if args.backup_fixture:
-            backup = load_backup_fixture(
-                Path(args.backup_fixture).resolve(), now=now,
-            )
-        else:
-            # Required keyword show= — live systemctl --user show adapter.
-            backup = observe_backup_guard(
-                show=default_systemctl_show,
-                now=now,
-            )
-        # Common flock held only for the critical section; always released.
+        # Read authoritative host facts only INSIDE the common flock. The
+        # offline launcher never executes Docker; a future execution path
+        # must keep this flock held through bounded teardown and cleanup.
         with hold_common_launcher_flock(validated.host_md08_progress):
             plan = build_oneshot_launch_plan(
                 image_digest=digest,
@@ -139,14 +130,27 @@ def main(argv: list[str] | None = None) -> int:
                 hard_timeout_seconds=args.hard_timeout_seconds,
             )
             assert_launch_identity(plan)
-            snapshot = revalidate_pre_launch(
-                mounts=validated,
-                now=now,
-                backup=backup,
-                run_budget_seconds=plan.run_budget_seconds,
-            )
+            host_deadline = None
+            if args.backup_fixture:
+                now = datetime.now(timezone.utc)
+                backup = load_backup_fixture(Path(args.backup_fixture).resolve(), now=now)
+                snapshot = revalidate_pre_launch(
+                    mounts=validated, now=now, backup=backup,
+                    run_budget_seconds=plan.run_budget_seconds,
+                )
+            else:
+                admission = validate_host_admission(
+                    mounts=validated, run_budget_seconds=plan.run_budget_seconds,
+                    show=default_systemctl_show,
+                )
+                snapshot = admission.snapshot
+                host_deadline = admission.deadline_monotonic
+                print("MD08C5C2_STATUS=HOST_ADMISSION_READONLY_PASS")
             snap_hex = snapshot_digest(snapshot)
-            argv = docker_run_argv(plan, linked_snapshot_digest=snap_hex)
+            argv = docker_run_argv(
+                plan, linked_snapshot_digest=snap_hex,
+                host_deadline_monotonic=host_deadline,
+            )
             print(
                 "MD08C4B_STATUS=PLAN_READY "
                 f"RUN_ID={plan.run_id} "
