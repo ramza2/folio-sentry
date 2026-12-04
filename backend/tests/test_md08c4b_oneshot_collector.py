@@ -712,7 +712,9 @@ def test_cleanup_refuses_container_name_mismatch(monkeypatch):
     expected_name = f"foliosentry-md08-collector-{run_id[:12]}"
     wrong_name = f"foliosentry-md08-collector-{'e' * 12}"
     short = "abc123def456"
-    full = "sha256:" + ("a" * 64)
+    # Real Docker container .Id: 64-hex, no sha256: prefix.
+    full = "a" * 64
+    image_id = "sha256:" + ("b" * 64)
     calls: list[list[str]] = []
 
     def fake_run(argv, **kwargs):
@@ -722,11 +724,11 @@ def test_cleanup_refuses_container_name_mismatch(monkeypatch):
             return _completed(0, stdout=f"{short}\n")
         if cmd[:2] == ["docker", "inspect"] and short in cmd:
             return _completed(
-                0, stdout=f"{full}|/{wrong_name}|oneshot|{run_id}\n",
+                0, stdout=f"{full}|/{wrong_name}|{image_id}|oneshot|{run_id}\n",
             )
         if cmd[:2] == ["docker", "rm"]:
             raise AssertionError(f"rm must not run on name mismatch: {cmd}")
-        return _completed(1, stderr="No such object")
+        return _completed(1, stderr="Error: No such object")
 
     monkeypatch.setattr("app.md08_c4b_harness.subprocess.run", fake_run)
     with pytest.raises(OneshotError, match="MD08_C4B_CLEANUP_CONTAINER_NAME_MISMATCH"):
@@ -737,11 +739,55 @@ def test_cleanup_refuses_container_name_mismatch(monkeypatch):
     assert not any(c[:2] == ["docker", "rm"] for c in calls)
 
 
+def test_cleanup_rejects_sha256_container_id_format():
+    run_id = "e" * 16
+    name = f"foliosentry-md08-collector-{run_id[:12]}"
+    with pytest.raises(OneshotError, match="MD08_C4B_CLEANUP_CONTAINER_ID_INVALID"):
+        cleanup_synthetic_docker_assets(
+            run_id=run_id,
+            container_name=name,
+            container_id="sha256:" + ("a" * 64),
+        )
+
+
+def test_cleanup_refuses_container_image_mismatch(monkeypatch):
+    run_id = "1" * 16
+    name = f"foliosentry-md08-collector-{run_id[:12]}"
+    short = "abc123def456"
+    full = "c" * 64
+    bound_image = "sha256:" + ("d" * 64)
+    expected_image = "sha256:" + ("e" * 64)
+    calls: list[list[str]] = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        cmd = list(argv)
+        if cmd[:3] == ["docker", "ps", "-a"]:
+            return _completed(0, stdout=f"{short}\n")
+        if cmd[:2] == ["docker", "inspect"] and short in cmd:
+            return _completed(
+                0, stdout=f"{full}|/{name}|{bound_image}|oneshot|{run_id}\n",
+            )
+        if cmd[:2] == ["docker", "rm"]:
+            raise AssertionError(f"rm must not run on image mismatch: {cmd}")
+        return _completed(1, stderr="Error: No such object")
+
+    monkeypatch.setattr("app.md08_c4b_harness.subprocess.run", fake_run)
+    with pytest.raises(OneshotError, match="MD08_C4B_CLEANUP_CONTAINER_IMAGE_MISMATCH"):
+        cleanup_synthetic_docker_assets(
+            run_id=run_id,
+            container_name=name,
+            container_id=full,
+            image_id=expected_image,
+        )
+    assert not any(c[:2] == ["docker", "rm"] for c in calls)
+
+
 def test_cleanup_verified_ids_only_and_confirms_gone(monkeypatch):
     run_id = "f" * 16
     name = f"foliosentry-md08-collector-{run_id[:12]}"
     short = "feedfacedead"
-    full_cid = "sha256:" + ("f" * 64)
+    full_cid = "f" * 64
     image_id = "sha256:" + ("9" * 64)
     tag = f"foliosentry-md08c4b-synth:local-{run_id[:12]}"
     calls: list[list[str]] = []
@@ -759,9 +805,9 @@ def test_cleanup_verified_ids_only_and_confirms_gone(monkeypatch):
             ref = cmd[2]
             if ref not in containers and ref != short:
                 return _completed(1, stderr="Error: No such object")
-            if "index .Config.Labels" in joined:
+            if "{{.Image}}" in joined or ".Image" in joined:
                 return _completed(
-                    0, stdout=f"{full_cid}|/{name}|oneshot|{run_id}\n",
+                    0, stdout=f"{full_cid}|/{name}|{image_id}|oneshot|{run_id}\n",
                 )
             if full_cid not in containers:
                 return _completed(1, stderr="Error: No such object")
@@ -797,3 +843,15 @@ def test_cleanup_verified_ids_only_and_confirms_gone(monkeypatch):
     assert not any(c[:2] == ["docker", "rm"] and name in c for c in calls)
     assert not any(c[:2] == ["docker", "rmi"] and tag in c for c in calls)
     assert not containers and not images
+
+
+def test_cleanup_rejects_prefix_container_id(monkeypatch):
+    """Short/prefix IDs are invalid — only the verified full 64-hex Id."""
+    run_id = "2" * 16
+    name = f"foliosentry-md08-collector-{run_id[:12]}"
+    with pytest.raises(OneshotError, match="MD08_C4B_CLEANUP_CONTAINER_ID_INVALID"):
+        cleanup_synthetic_docker_assets(
+            run_id=run_id,
+            container_name=name,
+            container_id="feedfacedead",
+        )

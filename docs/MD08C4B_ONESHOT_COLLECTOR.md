@@ -48,8 +48,12 @@ Related: `docs/MD08C4A_RUNTIME_WIRING.md`.
 5. One successful synthetic collect-window; cleanup only after container/image
    ID + exact name + `foliosentry.md08c4b`/`run_id` label match (no name-only
    `docker rm -f`); mismatch/inspect failure → explicit FAIL; residual check.
+   Container `.Id` = 64-hex (no `sha256:`); image `.Id` / container `.Image` =
+   `sha256:`+64-hex; compare full IDs only (no prefix).
 6. Negative: missing clock, digest mismatch, SQLite missing, synthetic+ops-live mix;
    mocked cleanup rejects foreign tag/name and never deletes unverified assets.
+7. `execute_cleanup_identity_smoke` — unique labeled network=none create→cleanup
+   residual-empty proof (MiniPC; does not re-run collect-window).
 
 ## Explicit non-goals
 
