@@ -423,6 +423,9 @@ def build_oneshot_launch_plan(
     uid: int | None = None,
     gid: int | None = None,
 ) -> OneshotLaunchPlan:
+    # Offline plan only. A Docker bridge is not a KIS-only egress policy.
+    if network_mode != "none":
+        raise OneshotError("MD08_C5D2_LIVE_NETWORK_BLOCKED")
     digest = validate_image_digest(image_digest)
     approval = validate_approval_id(approval_id)
     validated = validate_mount_plan(mounts)
@@ -495,6 +498,8 @@ def docker_run_argv(
     Image ENTRYPOINT is ``python -m app.md08_c4b_entrypoint``; only argparse
     flags follow the image digest (no duplicated ``python -m``).
     """
+    if plan.network_mode != "none":
+        raise OneshotError("MD08_C5D2_LIVE_NETWORK_BLOCKED")
     m = plan.mounts
     if plan.docker_stop_timeout_seconds != DOCKER_STOP_TIMEOUT_SEC:
         raise OneshotError("MD08_C4B_STOP_TIMEOUT_MISMATCH")
