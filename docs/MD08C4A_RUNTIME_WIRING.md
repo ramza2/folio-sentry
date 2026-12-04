@@ -1,13 +1,13 @@
 # MD08C4-A — MiniPC offline ops wiring (paths, RO projection, observation)
 
-Status: **offline wiring only** (Draft). Default OFF.
-`MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED=False` retained.
+Status: **merged on main** (`9a3b112`, Hosted CI **#445** 8/8 PASS).
+Default OFF. `MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED=False` retained.
 No MiniPC install/enable, no live KIS/token, no DB migration, no deploy,
-no main merge, no trade signals/alerts.
+no trade signals/alerts from C4-A alone.
 
-Base gate: `main@e66644c` + Hosted CI **#440** SUCCESS; branch CI **#443**
-8/8 PASS on `fe1e313` before final closeout. Follow-up closeout lands on the
-same Draft PR #61.
+Follow-on: **MD08C4-B** dedicated oneshot collector
+(`docs/MD08C4B_ONESHOT_COLLECTOR.md`) — docker-exec `collect-window` remains
+blocked; ops launcher execution blocked until C4-C.
 
 Related design (store, read-only):
 `md08c3-minipc-readonly-preflight.md`,
@@ -32,9 +32,9 @@ Related design (store, read-only):
 ## Explicitly deferred
 
 ### MD08C4-B / C5
-- Dedicated one-shot collector image/compose (RW progress, `/run/md06-ro` mount).
-- Unblocking docker-exec / collector `collect-window`.
-- **Immediate pre-HTTP backup/MD06 re-validation** at collect start.
+- Dedicated one-shot collector image/compose (RW progress, `/run/md06-ro` mount) — see `docs/MD08C4B_ONESHOT_COLLECTOR.md` (ops launcher still blocked).
+- Unblocking docker-exec / collector `collect-window` (C4-C only after containment PASS).
+- **Immediate pre-HTTP backup/MD06 re-validation** at collect start (C4-B contracts offline; live MiniPC = C4-C).
 - Live HTTPS activation flip; cgroup containment PASS claims.
 
 ### MD08C4-C / C4-D (MiniPC compatibility — not claimed by C4-A)

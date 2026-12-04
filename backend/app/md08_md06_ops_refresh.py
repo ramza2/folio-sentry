@@ -16,7 +16,12 @@ import os
 from pathlib import Path
 import secrets
 import stat
-from app.md08_md06_fs_contract import FsContractError, private_mode
+from app.md08_md06_fs_contract import (
+    FsContractError,
+    assert_ops_path_separation,
+    private_mode,
+    validate_private_dir_0700,
+)
 from app.md08_md06_observation_writer import (
     HOST_OBSERVATION_FILENAME,
     ObservationWriterError,
@@ -30,6 +35,7 @@ from app.md08_md06_ro_projection import (
     ProjectionPublishResult,
     invalidate_projection_generation,
     publish_md06_ro_projection,
+    validate_source_config_directory,
 )
 
 POLICY_VERSION = "MD08C4A_OPS_REFRESH_V2"
@@ -218,8 +224,23 @@ def refresh_projection_and_observation(
     clock = now if now is not None else datetime.now(timezone.utc)
     projection: ProjectionPublishResult | None = None
     observation: ObservationWriteResult | None = None
+    # Path contracts BEFORE any invalidate/mkdir/cleanup so a wrong path cannot
+    # mutate existing files (C4-B residual boundary).
     try:
-        # Drop prior link first so a partial refresh cannot keep a stale pair.
+        validate_source_config_directory(source_config_dir)
+        validate_private_dir_0700(Path(kis_shared_dir), code_prefix="MD08_C3_STATE")
+        if not isinstance(projection_dir, Path) or not projection_dir.is_absolute():
+            raise OpsRefreshError("MD08_C4A_PROJECTION_PATH_INVALID")
+        lock = lock_root if lock_root is not None else Path(kis_shared_dir)
+        assert_ops_path_separation(
+            source_config_dir=Path(source_config_dir),
+            projection_dir=Path(projection_dir),
+            lock_root=Path(lock),
+        )
+    except (Md06RoProjectionError, FsContractError) as exc:
+        raise OpsRefreshError(str(exc)) from exc
+    try:
+        # Drop prior link only after path validation succeeds.
         invalidate_ops_link(kis_shared_dir)
         projection = publish_md06_ro_projection(
             source_config_dir=source_config_dir,

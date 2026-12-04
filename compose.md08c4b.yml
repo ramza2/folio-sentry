@@ -1,0 +1,77 @@
+# MD08C4-B dedicated oneshot collector overlay — default OFF / never auto-started.
+# Not installed or activated by merge. Real docker run remains code-blocked until C4-C.
+# profile "md08c4b-oneshot" must be selected explicitly; restart is forbidden.
+#
+# Mounts (C4-A contracts):
+#   host kis-shared     → /run/kis-state (RW)
+#   host md06-ro        → /run/md06-ro (RO)
+#   host md08-progress  → /run/md08-progress (RW for collector; backend stays RO via compose.md08.yml)
+#   host kis_appkey     → /run/kis/appkey (RO)
+#   host kis_appsecret  → /run/kis/appsecret (RO)
+#
+# Never mount the Docker socket. Never mount ~/.config/folio-sentry whole.
+# Backend docker-exec collect-window remains blocked (scripts/run-md08-long-history.py).
+services:
+  md08-collector:
+    profiles: ["md08c4b-oneshot"]
+    image: ${FOLIOSENTRY_MD08_COLLECTOR_IMAGE:?Pin exact collector image sha256}
+    container_name: ${FOLIOSENTRY_MD08_COLLECTOR_NAME:-foliosentry-md08-collector}
+    restart: "no"
+    user: "${FOLIOSENTRY_MD08_COLLECTOR_UID:?non-root uid}:${FOLIOSENTRY_MD08_COLLECTOR_GID:?non-root gid}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 512m
+    cpus: 0.5
+    network_mode: "none"
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    environment:
+      FOLIOSENTRY_MD06_STATE_DIR: /run/kis-state
+      FOLIOSENTRY_MD06_RO_DIR: /run/md06-ro
+      FOLIOSENTRY_MD08_PROGRESS_DIR: /run/md08-progress
+      FOLIOSENTRY_MD08_MD06_OBSERVATION_FILE: /run/kis-state/md06-host-observation.json
+      FOLIOSENTRY_MD08_LONG_HISTORY_ENABLED: "${FOLIOSENTRY_MD08_LONG_HISTORY_ENABLED:-no}"
+      FOLIOSENTRY_MD08_NEW_TOKEN_ISSUE_ALLOWED: "${FOLIOSENTRY_MD08_NEW_TOKEN_ISSUE_ALLOWED:-no}"
+      FOLIOSENTRY_MD08_OPS_LIVE_HTTPS_APPROVED: "${FOLIOSENTRY_MD08_OPS_LIVE_HTTPS_APPROVED:-no}"
+      FOLIOSENTRY_MD08_OWNER_APPROVAL_ID: "${FOLIOSENTRY_MD08_OWNER_APPROVAL_ID:-}"
+      FOLIOSENTRY_MD08_PROCESS_HARD_TIMEOUT_SECONDS: "${FOLIOSENTRY_MD08_PROCESS_HARD_TIMEOUT_SECONDS:-90}"
+      FOLIOSENTRY_MD08_C3_SYNTHETIC_INTEGRATION: "no"
+    volumes:
+      - type: bind
+        source: ${FOLIOSENTRY_MD08_KIS_SHARED_HOST_DIR:?Set private kis-shared directory}
+        target: /run/kis-state
+        read_only: false
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${FOLIOSENTRY_MD08_MD06_RO_HOST_DIR:?Set private md06-ro-projection directory}
+        target: /run/md06-ro
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${FOLIOSENTRY_MD08_PROGRESS_HOST_DIR:?Set private md08-progress directory}
+        target: /run/md08-progress
+        read_only: false
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${FOLIOSENTRY_KIS_APPKEY_HOST_FILE:?Set private kis_appkey file}
+        target: /run/kis/appkey
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${FOLIOSENTRY_KIS_APPSECRET_HOST_FILE:?Set private kis_appsecret file}
+        target: /run/kis/appsecret
+        read_only: true
+        bind:
+          create_host_path: false
+    labels:
+      foliosentry.md08c4b: oneshot
+      foliosentry.md08c4b.service: md08-collector
+      foliosentry.md08c4b.policy: MD08C4B_ONESHOT_V1

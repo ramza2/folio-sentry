@@ -1,0 +1,19 @@
+# MD08C4-B dedicated oneshot collector image (offline / default OFF).
+# Not built or pushed by merge. Pin sha256 only after owner-approved offline build.
+# LIVE HTTPS remains gated by MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED=False.
+FROM python:3.12-slim
+WORKDIR /app
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+COPY pyproject.toml ./
+COPY app/ ./app/
+COPY alembic.ini ./
+COPY migrations/ ./migrations/
+RUN pip install --no-cache-dir . \
+    && useradd --create-home --uid 1000 --user-group --shell /usr/sbin/nologin folio \
+    && mkdir -p /tmp \
+    && chown folio:folio /tmp
+USER 1000:1000
+# PID1 = C4-B supervisor entrypoint (seal FD → isolated collect-window worker).
+ENTRYPOINT ["python", "-m", "app.md08_c4b_entrypoint"]
+# Args supplied by host launcher (approval / timeout). No default collect.
+CMD ["--help"]

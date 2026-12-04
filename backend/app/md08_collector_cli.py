@@ -36,6 +36,7 @@ from app.md08_collector_runtime import (
     require_private_progress_dir,
     require_supervisor_permit,
     resolve_hard_timeout_seconds,
+    resolve_ops_wall_clock,
     run_isolated_worker,
     safe_status_line,
     seal_supervisor_channel,
@@ -105,17 +106,29 @@ def _session_factory_from_env() -> Callable[[], Session]:
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
 
+    synthetic = (
+        os.environ.get(ENV_SYNTHETIC_INTEGRATION, "").strip().lower() == "yes"
+    )
     synth = os.environ.get(ENV_SYNTHETIC_SQLITE, "").strip()
-    if synth:
-        if os.environ.get(ENV_SYNTHETIC_INTEGRATION, "").strip().lower() != "yes":
-            raise RuntimeErrorCode("MD08_C3_SYNTHETIC_SQLITE_WITHOUT_INTEGRATION")
-        if ops_live_https_authorized():
+    if synthetic:
+        # Synthetic must never fall back to the production/engine DB.
+        if not synth:
+            raise RuntimeErrorCode("MD08_C3_SYNTHETIC_SQLITE_REQUIRED")
+        # Env ops-live flag or activation path both count as mix (fail closed).
+        if (
+            os.environ.get(ENV_OPS_LIVE_HTTPS, "").strip().lower() == "yes"
+            or ops_live_https_authorized()
+        ):
             raise RuntimeErrorCode("MD08_C3_SYNTHETIC_LIVE_MIX_FORBIDDEN")
         path = Path(synth)
         if not path.is_absolute():
             raise RuntimeErrorCode("MD08_C3_SYNTHETIC_SQLITE_PATH_INVALID")
+        if not path.is_file():
+            raise RuntimeErrorCode("MD08_C3_SYNTHETIC_SQLITE_MISSING")
         engine = create_engine(f"sqlite:///{path}")
         return sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    if synth:
+        raise RuntimeErrorCode("MD08_C3_SYNTHETIC_SQLITE_WITHOUT_INTEGRATION")
 
     from app.database import get_engine
 
@@ -362,6 +375,35 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         schedule_dir = md06_ro_dir if md06_ro_dir.exists() else None
+        wall = resolve_ops_wall_clock()
+        # When PID1 bound a linked snapshot digest, worker must re-validate the
+        # same payload (no second-mix) before any mutating collect path.
+        expected_digest = os.environ.get(
+            "FOLIOSENTRY_MD08_C4B_LINKED_SNAPSHOT_DIGEST", "",
+        ).strip()
+        if expected_digest:
+            from datetime import datetime, timezone
+
+            from app.md08_c4b_oneshot import (
+                ENV_RUN_BUDGET_SECONDS,
+                OneshotError,
+                load_and_bind_linked_snapshot_for_worker,
+            )
+
+            now = wall() if wall is not None else datetime.now(timezone.utc)
+            budget_raw = os.environ.get(ENV_RUN_BUDGET_SECONDS, "").strip()
+            if not budget_raw:
+                return _print_code("MD08_C4B_RUN_BUDGET_REQUIRED")
+            try:
+                load_and_bind_linked_snapshot_for_worker(
+                    projection_dir=md06_ro_dir,
+                    kis_shared_dir=md06_dir,
+                    now=now,
+                    run_budget_seconds=float(budget_raw),
+                    expected_digest=expected_digest,
+                )
+            except OneshotError as exc:
+                return _print_code(str(exc))
         bundle = build_ops_bundle(
             md06_dir=md06_dir,
             progress_dir=progress_dir,
@@ -370,6 +412,7 @@ def main(argv: list[str] | None = None) -> int:
             outbound_https=outbound,
             md06_schedule_dir=schedule_dir,
             require_split_roots=bool(args.require_split_roots),
+            clock=wall,
         )
 
         if command == "status":

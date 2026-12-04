@@ -232,12 +232,26 @@ def publish_md06_ro_projection(
     """Publish one complete RO generation. Never mutates source files."""
     _ = require_schedule
     source = validate_source_config_directory(source_config_dir)
-    dest = ensure_projection_directory(projection_dir)
+    # Path identity/separation MUST precede mkdir, invalidation, or writes so a
+    # mis-pointed projection_dir cannot create or clear files.
+    if not isinstance(projection_dir, Path) or not projection_dir.is_absolute():
+        raise Md06RoProjectionError("MD08_C4A_PROJECTION_PATH_INVALID")
+    try:
+        assert_ops_path_separation(
+            source_config_dir=source,
+            projection_dir=projection_dir,
+            lock_root=lock_root,
+        )
+    except FsContractError as exc:
+        raise Md06RoProjectionError(str(exc)) from exc
     if lock_root is not None:
         try:
-            assert_split_roots(lock_root, dest)
+            # Compare against intended projection path before ensure/mkdir.
+            assert_split_roots(lock_root, projection_dir)
         except PathContractError as exc:
             raise Md06RoProjectionError(str(exc)) from exc
+    dest = ensure_projection_directory(projection_dir)
+    # Re-check after ensure in case of race/alias.
     try:
         assert_ops_path_separation(
             source_config_dir=source,

@@ -3,8 +3,9 @@
 # MiniPC enablement, live HTTPS, new token, or timer registration.
 #
 # C4-A: backend receives MD08 progress as RO only (MD08D status / plan preview).
-# Dedicated collector image + RW progress / md06-ro mounts = MD08C4-B.
+# Dedicated collector image + RW progress / md06-ro mounts = compose.md08c4b.yml.
 # Do not expose the Docker socket. Do not mount ~/.config/folio-sentry whole.
+# Backend docker-exec collect-window remains blocked (C4-B ops launcher also blocked).
 services:
   backend:
     environment:
