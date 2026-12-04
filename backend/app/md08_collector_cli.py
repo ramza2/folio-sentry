@@ -48,6 +48,13 @@ from app.md08_md06_observation import (
     Md06ObservationError,
     validate_shared_state_directory,
 )
+from app.md08_path_contracts import (
+    PathContractError,
+    default_md06_lock_dir,
+    default_md06_ro_dir as path_default_md06_ro_dir,
+    default_md08_progress_dir,
+    reject_forbidden_container_path,
+)
 from app.md08_progress_store import Md08ProgressStore, ProgressStoreError, instrument_key
 from app.md08_process_isolation import ProcessIsolationError
 
@@ -78,17 +85,15 @@ class _SyntheticEmptyTransport:
 
 
 def _default_md06_dir() -> Path:
-    return Path(os.environ.get(
-        "FOLIOSENTRY_MD06_STATE_DIR",
-        str(Path.home() / ".config" / "folio-sentry" / "kis-shared"),
-    ))
+    return default_md06_lock_dir()
+
+
+def _default_md06_ro_dir() -> Path:
+    return path_default_md06_ro_dir()
 
 
 def _default_progress_dir() -> Path:
-    return Path(os.environ.get(
-        "FOLIOSENTRY_MD08_PROGRESS_DIR",
-        str(Path.home() / ".config" / "folio-sentry" / "md08-progress"),
-    ))
+    return default_md08_progress_dir()
 
 
 def _print_code(code: str, exit_code: int = 1) -> int:
@@ -133,8 +138,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--target-end", default="")
     parser.add_argument("--instrument", default="")
-    parser.add_argument("--md06-dir", default="")
-    parser.add_argument("--progress-dir", default="")
+    parser.add_argument(
+        "--md06-dir",
+        default="",
+        help="Lock/marker/observation root (container default /run/kis-state)",
+    )
+    parser.add_argument(
+        "--md06-ro-dir",
+        default="",
+        help="Schedule/last-status RO projection (container default /run/md06-ro)",
+    )
+    parser.add_argument(
+        "--progress-dir",
+        default="",
+        help="MD08 progress dir (container default /run/md08-progress)",
+    )
+    parser.add_argument(
+        "--require-split-roots",
+        action="store_true",
+        help="Fail closed unless schedule RO root differs from lock root",
+    )
     parser.add_argument("--confirm-owner-command", action="store_true")
     parser.add_argument(
         "--isolated",
@@ -179,11 +202,24 @@ def main(argv: list[str] | None = None) -> int:
         print("MD08C3_WORKER_ECHO_OK")
         return 0
 
-    md06_dir = Path(args.md06_dir) if args.md06_dir else _default_md06_dir()
-    progress_dir = Path(args.progress_dir) if args.progress_dir else _default_progress_dir()
+    try:
+        md06_dir = Path(args.md06_dir) if args.md06_dir else _default_md06_dir()
+        md06_ro_dir = Path(args.md06_ro_dir) if args.md06_ro_dir else _default_md06_ro_dir()
+        progress_dir = (
+            Path(args.progress_dir) if args.progress_dir else _default_progress_dir()
+        )
+        reject_forbidden_container_path(md06_dir)
+        reject_forbidden_container_path(md06_ro_dir)
+        reject_forbidden_container_path(progress_dir)
+    except PathContractError as exc:
+        return _print_code(str(exc))
 
     try:
         validate_shared_state_directory(md06_dir)
+        if md06_ro_dir.exists():
+            validate_shared_state_directory(md06_ro_dir)
+        elif args.require_split_roots:
+            raise RuntimeErrorCode("MD08_C4A_MD06_RO_MISSING")
         if progress_dir.exists():
             require_private_progress_dir(progress_dir)
         elif command not in {"plan", "plan-create"}:
@@ -236,13 +272,24 @@ def main(argv: list[str] | None = None) -> int:
             "--approval-id", approval.approval_id,
             "--confirm-owner-command",
             "--md06-dir", str(md06_dir),
+            "--md06-ro-dir", str(md06_ro_dir),
             "--progress-dir", str(progress_dir),
         ]
+        if args.require_split_roots:
+            child_args.append("--require-split-roots")
         if args.instrument:
             child_args.extend(["--instrument", args.instrument])
         if args.appkey_file:
+            try:
+                reject_forbidden_container_path(Path(args.appkey_file))
+            except PathContractError as exc:
+                return _print_code(str(exc))
             child_args.extend(["--appkey-file", args.appkey_file])
         if args.appsecret_file:
+            try:
+                reject_forbidden_container_path(Path(args.appsecret_file))
+            except PathContractError as exc:
+                return _print_code(str(exc))
             child_args.extend(["--appsecret-file", args.appsecret_file])
         try:
             result = run_isolated_worker(
@@ -314,12 +361,15 @@ def main(argv: list[str] | None = None) -> int:
                 os.environ.get(ENV_SYNTHETIC_INTEGRATION, "").strip().lower() == "yes"
             )
         )
+        schedule_dir = md06_ro_dir if md06_ro_dir.exists() else None
         bundle = build_ops_bundle(
             md06_dir=md06_dir,
             progress_dir=progress_dir,
             session_factory=session_factory,
             approval=approval,
             outbound_https=outbound,
+            md06_schedule_dir=schedule_dir,
+            require_split_roots=bool(args.require_split_roots),
         )
 
         if command == "status":

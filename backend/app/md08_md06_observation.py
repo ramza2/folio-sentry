@@ -437,29 +437,125 @@ def load_timer_facts_from_host_delivery(
     return read_md06_host_observation_file(path, now=now, max_age=max_age)
 
 
+def peek_host_observation_written_at(state_directory: Path) -> datetime:
+    """Read observation written_at only (for ops-link matching)."""
+    path = resolve_host_observation_path(state_directory)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        raise Md06ObservationError("MD08_C3_OBS_FILE_MISSING") from exc
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not _private(info, stat.S_ISREG, 0o600) or info.st_nlink != 1:
+            raise Md06ObservationError("MD08_C3_OBS_FILE_PERMS_INVALID")
+        try:
+            data = json.load(stream)
+        except (ValueError, UnicodeError) as exc:
+            raise Md06ObservationError("MD08_C3_OBS_FILE_INVALID") from exc
+    if not isinstance(data, dict) or data.get("schema") != HOST_OBSERVATION_SCHEMA:
+        raise Md06ObservationError("MD08_C3_OBS_FILE_INVALID")
+    written_raw = data.get("written_at")
+    if not isinstance(written_raw, str):
+        raise Md06ObservationError("MD08_C3_OBS_FILE_INVALID")
+    try:
+        written = datetime.fromisoformat(written_raw)
+    except ValueError as exc:
+        raise Md06ObservationError("MD08_C3_OBS_FILE_INVALID") from exc
+    if written.tzinfo is None or written.utcoffset() is None:
+        raise Md06ObservationError("MD08_C3_OBS_FILE_INVALID")
+    return written
+
+
+def status_snapshot_from_bytes(
+    raw: bytes,
+    market: Literal["KR", "US"],
+    *,
+    now: datetime,
+    max_age: timedelta = DEFAULT_STATUS_MAX_AGE,
+) -> Md06StatusSnapshot:
+    """Parse last-status from an already-validated generation payload."""
+    now_a = _require_aware(now)
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeError) as exc:
+        raise Md06ObservationError("MD08_C3_STATUS_INVALID") from exc
+    if not isinstance(data, dict):
+        raise Md06ObservationError("MD08_C3_STATUS_INVALID")
+    if "market" in data and data.get("market") != market:
+        raise Md06ObservationError("MD08_C3_STATUS_INVALID")
+    recorded_raw = data.get("recorded_at")
+    status = data.get("status")
+    if not isinstance(recorded_raw, str) or not isinstance(status, str):
+        raise Md06ObservationError("MD08_C3_STATUS_INVALID")
+    try:
+        recorded = datetime.fromisoformat(recorded_raw)
+    except ValueError as exc:
+        raise Md06ObservationError("MD08_C3_STATUS_INVALID") from exc
+    if recorded.tzinfo is None or recorded.utcoffset() is None:
+        raise Md06ObservationError("MD08_C3_STATUS_INVALID")
+    age = now_a - recorded
+    fresh = timedelta(0) <= age <= max_age
+    return Md06StatusSnapshot(
+        market=market, recorded_at=recorded, status=status, fresh=fresh,
+    )
+
+
+def schedule_config_from_bytes(raw: bytes) -> dict[str, object]:
+    """Parse schedule JSON from an already-validated generation payload."""
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeError) as exc:
+        raise Md06ObservationError("MD08_C3_SCHEDULE_INVALID") from exc
+    if not isinstance(data, dict) or set(data.keys()) != SCHEDULE_KEYS:
+        raise Md06ObservationError("MD08_C3_SCHEDULE_INVALID")
+    if type(data["enabled"]) is not bool or type(data["allow_new_token"]) is not bool:
+        raise Md06ObservationError("MD08_C3_SCHEDULE_INVALID")
+    if not isinstance(data["backend_image"], str) or not data["backend_image"]:
+        raise Md06ObservationError("MD08_C3_SCHEDULE_INVALID")
+    return data
+
+
 class Md06RealtimeScheduleProvider:
-    """Build dual-market ScheduleProvider inputs from real host observations."""
+    """Build dual-market ScheduleProvider inputs from real host observations.
+
+    ``state_directory`` is the lock/marker/observation root (``/run/kis-state``).
+    ``schedule_directory`` is the RO projection root (``/run/md06-ro``) holding
+    schedule + last-status only. When omitted, schedule files are read from the
+    same state directory (legacy single-root tests).
+    """
 
     def __init__(
         self,
         state_directory: Path,
         *,
+        schedule_directory: Path | None = None,
         timer_facts: Callable[[], tuple[SystemdTimerFacts, SystemdTimerFacts]] | None = None,
         active_target_counts: Callable[[], tuple[int, int]] | None = None,
         self_holds_lock: Callable[[], bool] | None = None,
         now: Callable[[], datetime] | None = None,
         require_schedule_config: bool = True,
+        require_split_roots: bool = False,
         status_max_age: timedelta = DEFAULT_STATUS_MAX_AGE,
         observation_max_age: timedelta = DEFAULT_OBSERVATION_MAX_AGE,
     ):
         self._dir = validate_shared_state_directory(state_directory)
+        if schedule_directory is None:
+            self._schedule_dir = self._dir
+            self._split_schedule = False
+        else:
+            self._schedule_dir = validate_shared_state_directory(schedule_directory)
+            self._split_schedule = True
+        if require_split_roots:
+            if self._schedule_dir.resolve() == self._dir.resolve():
+                raise Md06ObservationError("MD08_C4A_SPLIT_ROOTS_REQUIRED")
         self._targets = active_target_counts or (lambda: (0, 0))
         self._self_holds = self_holds_lock or (lambda: False)
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._require_config = bool(require_schedule_config)
         self._status_max_age = status_max_age
         self._observation_max_age = observation_max_age
-        # Default ops provider: host-delivered observation file in MD06 state dir.
+        # Default ops provider: host-delivered observation file in lock/state dir.
+        self._require_ops_link = False
         if timer_facts is None:
             def _from_host() -> tuple[SystemdTimerFacts, SystemdTimerFacts]:
                 return load_timer_facts_from_host_delivery(
@@ -468,6 +564,7 @@ class Md06RealtimeScheduleProvider:
                     max_age=self._observation_max_age,
                 )
             self._timer_facts = _from_host
+            self._require_ops_link = bool(self._split_schedule)
         else:
             self._timer_facts = timer_facts
 
@@ -483,9 +580,38 @@ class Md06RealtimeScheduleProvider:
 
     def observe(self) -> tuple[Md06ScheduleInput, Md06ScheduleInput]:
         now = _require_aware(self._now())
+        generation_payloads: dict[str, bytes] | None = None
+        # Split-root RO projection must present a complete fresh generation.
+        # Consume the same validated payloads (no post-validation re-read mix).
+        if self._split_schedule and self._require_config:
+            try:
+                from app.md08_md06_ops_refresh import (
+                    OpsRefreshError,
+                    read_ops_link,
+                )
+                from app.md08_md06_ro_projection import (
+                    Md06RoProjectionError,
+                    read_projection_generation,
+                )
+                generation = read_projection_generation(self._schedule_dir, now=now)
+                generation_payloads = dict(generation.payloads)
+                if self._require_ops_link:
+                    link = read_ops_link(self._dir)
+                    if link.projection_generation_id != generation.generation_id:
+                        return self._unclear("KR", now), self._unclear("US", now)
+                    obs_written = peek_host_observation_written_at(self._dir)
+                    if link.observation_written_at != obs_written:
+                        return self._unclear("KR", now), self._unclear("US", now)
+            except (Md06RoProjectionError, OpsRefreshError, Md06ObservationError):
+                return self._unclear("KR", now), self._unclear("US", now)
         try:
             if self._require_config:
-                cfg = read_md06_schedule_config(self._dir)
+                if generation_payloads is not None:
+                    cfg = schedule_config_from_bytes(
+                        generation_payloads["md06-schedule.json"],
+                    )
+                else:
+                    cfg = read_md06_schedule_config(self._schedule_dir)
                 # Disabled MD06 schedule config → fail closed (not "quiet allow").
                 if cfg["enabled"] is not True:
                     return self._unclear("KR", now), self._unclear("US", now)
@@ -532,9 +658,17 @@ class Md06RealtimeScheduleProvider:
                 return self._unclear(market, now)
             # Last-status freshness is independent (36h). Stale → fail closed.
             try:
-                snap = read_md06_last_status(
-                    self._dir, market, now=now, max_age=self._status_max_age,
-                )
+                if generation_payloads is not None:
+                    snap = status_snapshot_from_bytes(
+                        generation_payloads[f"md06-last-{market}.json"],
+                        market,
+                        now=now,
+                        max_age=self._status_max_age,
+                    )
+                else:
+                    snap = read_md06_last_status(
+                        self._schedule_dir, market, now=now, max_age=self._status_max_age,
+                    )
             except Md06ObservationError:
                 return self._unclear(market, now)
             if snap is not None and not snap.fresh:
@@ -549,11 +683,9 @@ class Md06RealtimeScheduleProvider:
                 # pressure only when targets==0; otherwise unclear for safety.
                 if targets > 0 and next_fire is None:
                     return self._unclear(market, now)
+            # C4-A real observation path: never invent next-fire for enabled timers.
             if next_fire is None and (facts.timer_active or facts.unit_file_state == "enabled"):
-                try:
-                    next_fire = next_scheduled_fire(market, now)
-                except Md06ObservationError:
-                    return self._unclear(market, now)
+                return self._unclear(market, now)
             if next_fire is not None:
                 try:
                     next_fire = validate_next_fire(market, now, next_fire)
@@ -621,11 +753,14 @@ __all__ = (
     "count_active_tracked_targets",
     "load_timer_facts_from_host_delivery",
     "next_scheduled_fire",
+    "peek_host_observation_written_at",
     "probe_md06_collector_lock_held_by_other",
     "read_md06_host_observation_file",
     "read_md06_last_status",
     "read_md06_schedule_config",
     "resolve_host_observation_path",
+    "schedule_config_from_bytes",
+    "status_snapshot_from_bytes",
     "synthetic_quiet_facts",
     "validate_next_fire",
     "validate_shared_state_directory",

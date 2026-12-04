@@ -568,8 +568,13 @@ Figma Make 시안 승인 이후에만 `AGENTS.md`와 `docs/API_CONTRACT.md`를 �
 
 ## MD08C3 collector CLI + HTTPS adapter + process safety (2026-12-03)
 - [x] **Offline runtime** (PR #58 merged `main@8fdcc2c`; post-merge CI #434 SUCCESS): default-OFF CLI; `MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED=False` (env/permit/outbound_enabled alone cannot unlock real MD08 HTTPS); synthetic/loopback OK; MD05/MD06 untouched; supervisor FD seal; process hard timeout; MD06 observation file contract; subprocess synthetic collect — `docs/MD08C3_COLLECTOR_RUNTIME.md`.
+- [x] **Synthetic wall-clock determinism** (PR #60 merged `main@e66644c`; post-merge CI #440 SUCCESS): freeze parent/child clocks only under `SYNTHETIC_INTEGRATION`; production ignores env; quiet allow + window-open block; no skip/xfail.
 - [ ] MiniPC read-only preflight then **separate activation PR** (cgroup/containment, systemd observation, mount/credentials, runtime activation gate, flip activation constant); live 1Y pilot; 3Y/5Y / more instruments; SIG03 input-bound — each separate. No cap relaxation or trade/alert enablement by default.
-- [ ] **Synthetic wall-clock determinism** (Draft after CI #438): freeze parent/child observation+controller clocks only under `SYNTHETIC_INTEGRATION`; prove production ignores env; cover MD06 quiet allow + window-open block; no skip/xfail; MD08C4-A waits for merge + post-merge CI SUCCESS.
+
+## MD08C4-A MiniPC offline ops wiring (2026-12-04)
+- [ ] **Draft PR #61 closeout**: path contracts + complete RO generation (foreign fail-closed, path alias block) + same-gen provider payloads + stdlib FS contract / linked refresh + ops-link + unknown ActiveState/SubState→UNCLEAR + systemd linked ExecStart + backup imminent/unknown block + `collect-window` docker-exec block — `docs/MD08C4A_RUNTIME_WIRING.md`. No MiniPC install/enable, no live KIS, no deploy.
+- [ ] **MD08C4-B** (next): dedicated collector container/compose, `/run/md06-ro` mount, containment proofs, **pre-HTTP backup/MD06 re-check**, unblock collect-window only on that path.
+- [ ] **MD08C4-C/D**: MiniPC ActiveState/SubState matrix + host compatibility acceptance (not claimed by C4-A offline wiring).
 
 ## MD08D owner long-history management UI (2026-12-03)
 - [x] Owner-only default-off management API + 한국어 UI: capability / plan preview / status; pilot 005930·AAPL 1Y; window·계획상 GET 추정(~8)·진행률·inserted/unchanged·coverage 미확정; command UI prepared but server-blocked pre-activation — `docs/MD08D_OWNER_HISTORY_MANAGEMENT.md`.
