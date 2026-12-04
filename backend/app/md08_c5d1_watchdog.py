@@ -201,7 +201,10 @@ def execute_supervised_synthetic(
     if not math.isfinite(started):
         raise OneshotError("MD08_C5D2_CLOCK_INVALID")
     registry = _registry_root()
-    _assert_safe_parent(registry)
+    try:
+        _assert_safe_parent(registry)
+    except OSError as exc:
+        raise OneshotError("MD08_C5D2_REGISTRY_UNAVAILABLE") from exc
     pending = registry / "pending.json"
     with hold_common_launcher_flock(registry):
         _require_no_pending(pending)
