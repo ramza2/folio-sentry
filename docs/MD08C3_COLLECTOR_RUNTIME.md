@@ -94,6 +94,11 @@ Flags (all default `no` / empty):
 - `FOLIOSENTRY_MD08_C3_SUPERVISOR_FD` (worker-inherited only)
 - `FOLIOSENTRY_MD08_MD06_OBSERVATION_FILE` (optional override)
 - `FOLIOSENTRY_MD08_C3_SYNTHETIC_INTEGRATION` / `..._SQLITE_PATH` (test only)
+- `FOLIOSENTRY_MD08_C3_SYNTHETIC_WALL_CLOCK` (test only; ISO-8601 **aware** datetime).
+  Honored **only** when `SYNTHETIC_INTEGRATION=yes`. Production/default path
+  ignores this env so Hosted CI cannot freeze MD06 window policy for live ops.
+  Parent observation `written_at` and child controller/provider must share the
+  same frozen clock in subprocess synthetic collects.
 
 No new runtime dependencies. No FastAPI routes. No Alembic migration.
 
