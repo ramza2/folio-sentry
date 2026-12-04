@@ -194,6 +194,26 @@ def validate_existing_private_file(path: Path, *, code: str, max_bytes: int) -> 
 def validate_mount_plan(mounts: MountPlan) -> MountPlan:
     """Path identity checks only — never creates or deletes files."""
     for path in (
+        mounts.host_kis_shared, mounts.host_md06_ro, mounts.host_md08_progress,
+        mounts.host_kis_appkey, mounts.host_kis_appsecret,
+    ):
+        if not isinstance(path, Path) or not path.is_absolute():
+            raise OneshotError("MD08_C5D_MOUNT_PATH_INVALID")
+        try:
+            # Preserve the caller's lexical path: do not erase symlink
+            # evidence before checking it (including ancestor components).
+            if path.resolve(strict=True) != path:
+                raise OneshotError("MD08_C5D_MOUNT_SYMLINK_OR_ALIAS")
+        except (OSError, RuntimeError) as exc:
+            if isinstance(exc, OneshotError):
+                raise
+            # Keep specific existing missing-path error codes below.
+            if isinstance(exc, FileNotFoundError):
+                continue
+            raise OneshotError("MD08_C5D_MOUNT_PATH_INVALID") from exc
+        if any(c in str(path) for c in (",", "\n", "\r", "\x00", '"')):
+            raise OneshotError("MD08_C5D_MOUNT_PATH_INVALID")
+    for path in (
         mounts.container_kis_state,
         mounts.container_md06_ro,
         mounts.container_md08_progress,
@@ -735,17 +755,22 @@ def common_launcher_lock_path(progress_dir: Path) -> Path:
 def hold_common_launcher_flock(progress_dir: Path) -> Iterator[Path]:
     """Single shared non-blocking flock — released on exit (no residual lock)."""
     path = common_launcher_lock_path(progress_dir)
-    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
     try:
         fd = os.open(path, flags, 0o600)
     except OSError as exc:
         raise OneshotError("MD08_C4B_RUN_LOCK_FAILED") from exc
     try:
-        os.fchmod(fd, 0o600)
+        info = os.fstat(fd)
+        if not private_mode(info, stat.S_ISREG, 0o600) or info.st_nlink != 1:
+            raise OneshotError("MD08_C5D_RUN_LOCK_UNSAFE")
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise OneshotError("MD08_C4B_DUPLICATE_RUN_ACTIVE") from exc
+        current = path.lstat()
+        if (current.st_dev, current.st_ino, current.st_nlink) != (info.st_dev, info.st_ino, 1):
+            raise OneshotError("MD08_C5D_RUN_LOCK_IDENTITY_CHANGED")
         os.lseek(fd, 0, os.SEEK_SET)
         os.ftruncate(fd, 0)
         os.write(fd, f"{POLICY_VERSION}\n{os.getpid()}\n".encode("utf-8"))
