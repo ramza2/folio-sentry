@@ -153,6 +153,49 @@ def _process_group_has_members(pgid: int, *, exclude_pid: int | None = None) -> 
     return _pgid_alive(pgid)
 
 
+def _is_pid_namespace_init() -> bool:
+    return os.getpid() == 1
+
+
+def _reap_adopted_group_zombies(pgid: int, *, leader_pid: int) -> None:
+    """Reap only owned, exited descendants in this worker's process group.
+
+    Dedicated collector PID1 adopts orphan descendants. Never wait on the
+    Popen leader (Popen owns its exit status), a live process, or another
+    group's child. A failed/incomplete scan leaves the existing group check
+    conservative; no success is inferred from a reaping attempt.
+    """
+    if pgid <= 0:
+        return
+    owner = os.getpid()
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid in (owner, leader_pid):
+            continue
+        try:
+            with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as stream:
+                body = stream.read()
+            close = body.rfind(")")
+            if close < 0:
+                continue
+            fields = body[close + 2:].split()
+            if len(fields) < 3:
+                continue
+            if fields[0] != "Z" or int(fields[1]) != owner or int(fields[2]) != pgid:
+                continue
+            os.waitpid(pid, os.WNOHANG)
+        except (OSError, ValueError, IndexError):
+            # Races with exit/reaping or inaccessible proc entries are not
+            # evidence that the group is gone. The caller checks it again.
+            continue
+
+
 def _install_pdeathsig() -> bool:
     """Request SIGKILL when parent dies (Linux). Fail closed on error."""
     try:
@@ -305,6 +348,11 @@ def run_with_hard_timeout(
         except subprocess.TimeoutExpired:
             return None
 
+    def _group_has_members() -> bool:
+        if new_session and _is_pid_namespace_init():
+            _reap_adopted_group_zombies(pgid, leader_pid=pid)
+        return _process_group_has_members(pgid)
+
     def _escalate_and_reap() -> ProcessRunResult:
         nonlocal term_sent, kill_sent
         try:
@@ -318,11 +366,11 @@ def run_with_hard_timeout(
 
         term_deadline = mono_clock() + grace
         while mono_clock() < term_deadline:
-            if _wait(0.05) is not None and not _process_group_has_members(pgid):
+            if _wait(0.05) is not None and not _group_has_members():
                 break
             sleeper(0.02)
 
-        if _process_group_has_members(pgid) or _pid_alive(pid):
+        if _group_has_members() or _pid_alive(pid):
             try:
                 if new_session:
                     os.killpg(pgid, signal.SIGKILL)
@@ -334,13 +382,13 @@ def run_with_hard_timeout(
 
         kill_deadline = mono_clock() + kill_wait
         while mono_clock() < kill_deadline:
-            if _wait(0.05) is not None and not _process_group_has_members(pgid):
+            if _wait(0.05) is not None and not _group_has_members():
                 break
-            if not _pid_alive(pid) and not _process_group_has_members(pgid):
+            if not _pid_alive(pid) and not _group_has_members():
                 break
             sleeper(0.02)
 
-        if _pid_alive(pid) or _process_group_has_members(pgid):
+        if _pid_alive(pid) or _group_has_members():
             raise ProcessIsolationError("MD08_C3_CANCEL_UNRESPONSIVE_WORKER_ALIVE")
 
         try:
@@ -386,7 +434,7 @@ def run_with_hard_timeout(
                 drain.join(timeout=2.0)
                 # Give the kernel a moment to reparent/reap.
                 sleeper(0.05)
-                if _process_group_has_members(pgid, exclude_pid=None):
+                if _group_has_members():
                     # Descendants survived normal child exit — escalate.
                     return _escalate_and_reap()
                 status = "OK" if code == 0 else "CHILD_NONZERO"
