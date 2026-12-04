@@ -13,7 +13,13 @@ from datetime import date, datetime, timezone
 import os
 from pathlib import Path
 import sys
+import time
 
+from app.md08_c5c2_host_admission import (
+    ENV_HOST_DEADLINE_MONOTONIC,
+    bounded_worker_timeout,
+    validate_run_budget,
+)
 from app.md08_c4b_oneshot import (
     ENV_LINKED_SNAPSHOT_DIGEST,
     ENV_RUN_BUDGET_SECONDS,
@@ -121,6 +127,7 @@ def _prepare_synthetic_job(
 
 
 def main(argv: list[str] | None = None) -> int:
+    started = time.monotonic()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--confirm-owner-command", action="store_true")
     parser.add_argument("--approval-id", required=True)
@@ -163,7 +170,25 @@ def main(argv: list[str] | None = None) -> int:
         budget_raw = os.environ.get(ENV_RUN_BUDGET_SECONDS, "").strip()
         if not budget_raw:
             raise OneshotError("MD08_C4B_RUN_BUDGET_REQUIRED")
-        run_budget = float(budget_raw)
+        run_budget = validate_run_budget(float(budget_raw))
+        deadline = started + run_budget
+        host_deadline_raw = os.environ.get(ENV_HOST_DEADLINE_MONOTONIC, "").strip()
+        if synth == "yes":
+            if host_deadline_raw:
+                raise OneshotError("MD08_C5C2_SYNTHETIC_HOST_DEADLINE_FORBIDDEN")
+        else:
+            if not host_deadline_raw:
+                raise OneshotError("MD08_C5C2_HOST_DEADLINE_REQUIRED")
+            host_deadline = float(host_deadline_raw)
+            # Reject invalid clocks/oversized host deadlines instead of
+            # extending the locally computed startup+run budget.
+            bounded_worker_timeout(
+                requested=timeout, deadline_monotonic=host_deadline,
+                now_monotonic=started,
+            )
+            if host_deadline > deadline:
+                raise OneshotError("MD08_C5C2_HOST_DEADLINE_INVALID")
+            deadline = host_deadline
 
         # Synthetic wall clock only when integration=yes (resolver ignores otherwise).
         wall = resolve_ops_wall_clock()
@@ -195,6 +220,12 @@ def main(argv: list[str] | None = None) -> int:
                 approval=approval, wall=wall, run_budget=run_budget,
             )
 
+        # Startup work consumed part of the whole budget. Reserve TERM,
+        # KILL and exit/cleanup allowance before giving the worker time.
+        timeout = bounded_worker_timeout(
+            requested=timeout, deadline_monotonic=deadline,
+            now_monotonic=time.monotonic(),
+        )
         channel = seal_supervisor_channel(
             approval=approval,
             allow_synthetic=(synth == "yes" and args.allow_synthetic_harness),
@@ -247,6 +278,9 @@ def main(argv: list[str] | None = None) -> int:
         f"GROUP_EXITED={'yes' if result.process_group_exited else 'no'} "
         f"SNAPSHOT_BOUND=yes"
     )
+    if time.monotonic() >= deadline:
+        print("MD08C4B_ERROR=MD08_C5C2_RUN_DEADLINE_EXCEEDED")
+        return 1
     if result.timed_out:
         print("MD08C4B_STATUS=HARD_TIMEOUT")
         return 1
