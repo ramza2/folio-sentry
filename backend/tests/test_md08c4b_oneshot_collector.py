@@ -349,11 +349,97 @@ def test_synthetic_docker_procedure_prepared_not_executed(tmp_path: Path):
     assert "DOCKER_N_A" in " ".join(cloud_na_case_ids()) or True
     assert "--network" in proc.argv and "none" in proc.argv
     assert "--allow-synthetic-harness" in proc.argv
+    assert "--tmpfs" in proc.argv
     assert ENV_LINKED_SNAPSHOT_DIGEST in " ".join(proc.argv)
+    assert "FOLIOSENTRY_MD08_C3_SYNTHETIC_SQLITE_PATH=" in " ".join(proc.argv)
+    assert "FOLIOSENTRY_MD08_C3_SYNTHETIC_WALL_CLOCK=" in " ".join(proc.argv)
+    assert proc.sqlite_path and Path(proc.sqlite_path).is_file()
     assert proc.snapshot_digest
     assert proc.evidence_path.exists()
     # Must not claim Docker containment PASS in Cloud.
     assert proc.executed is False
+
+
+def test_synthetic_sqlite_missing_no_db_fallback(tmp_path: Path, monkeypatch):
+    from app.md08_collector_cli import _session_factory_from_env
+    from app.md08_collector_runtime import (
+        ENV_SYNTHETIC_INTEGRATION,
+        ENV_SYNTHETIC_SQLITE,
+        RuntimeErrorCode,
+    )
+
+    monkeypatch.setenv(ENV_SYNTHETIC_INTEGRATION, "yes")
+    monkeypatch.delenv(ENV_SYNTHETIC_SQLITE, raising=False)
+    with pytest.raises(RuntimeErrorCode, match="MD08_C3_SYNTHETIC_SQLITE_REQUIRED"):
+        _session_factory_from_env()
+    missing = tmp_path / "absent.sqlite"
+    monkeypatch.setenv(ENV_SYNTHETIC_SQLITE, str(missing.resolve()))
+    with pytest.raises(RuntimeErrorCode, match="MD08_C3_SYNTHETIC_SQLITE_MISSING"):
+        _session_factory_from_env()
+
+
+def test_synthetic_ops_live_mix_forbidden(tmp_path: Path, monkeypatch):
+    from app.md08_collector_cli import _session_factory_from_env
+    from app.md08_collector_runtime import (
+        ENV_OPS_LIVE_HTTPS,
+        ENV_SYNTHETIC_INTEGRATION,
+        ENV_SYNTHETIC_SQLITE,
+        RuntimeErrorCode,
+    )
+    from app.md08_c4b_harness import seed_progress_synthetic_sqlite
+
+    progress = tmp_path / "progress"
+    progress.mkdir(mode=0o700)
+    db = seed_progress_synthetic_sqlite(progress)
+    monkeypatch.setenv(ENV_SYNTHETIC_INTEGRATION, "yes")
+    monkeypatch.setenv(ENV_SYNTHETIC_SQLITE, str(db))
+    monkeypatch.setenv(ENV_OPS_LIVE_HTTPS, "yes")
+    with pytest.raises(RuntimeErrorCode, match="MD08_C3_SYNTHETIC_LIVE_MIX_FORBIDDEN"):
+        _session_factory_from_env()
+
+
+def test_entrypoint_synthetic_requires_fixed_clock(monkeypatch):
+    from app import md08_c4b_entrypoint as entry
+    from app.md08_c4b_oneshot import ENV_LINKED_SNAPSHOT_DIGEST, ENV_RUN_BUDGET_SECONDS
+
+    monkeypatch.setenv("FOLIOSENTRY_MD08_C3_SYNTHETIC_INTEGRATION", "yes")
+    monkeypatch.delenv("FOLIOSENTRY_MD08_C3_SYNTHETIC_WALL_CLOCK", raising=False)
+    monkeypatch.setenv(ENV_LINKED_SNAPSHOT_DIGEST, "a" * 64)
+    monkeypatch.setenv(ENV_RUN_BUDGET_SECONDS, "60")
+    code = entry.main([
+        "--confirm-owner-command",
+        "--approval-id", APPROVAL,
+        "--hard-timeout-seconds", "5",
+        "--allow-synthetic-harness",
+    ])
+    assert code == 1
+
+
+def test_docker_argv_rejects_synthetic_without_clock(tmp_path: Path):
+    root, mounts, fixture = prepare_scratch_workspace(tmp_path, now=MON)
+    plan = build_oneshot_launch_plan(
+        image_digest=IMAGE,
+        approval_id=APPROVAL,
+        mounts=validate_mount_plan(mounts),
+        hard_timeout_seconds=30.0,
+        uid=1000,
+        gid=1000,
+        network_mode="none",
+    )
+    with pytest.raises(OneshotError, match="MD08_C4B_SYNTHETIC_CLOCK_REQUIRED"):
+        docker_run_argv(
+            plan,
+            linked_snapshot_digest="a" * 64,
+            allow_synthetic_harness=True,
+            synthetic_wall_clock=None,
+        )
+    with pytest.raises(OneshotError, match="MD08_C4B_SYNTHETIC_MIX_FORBIDDEN"):
+        docker_run_argv(
+            plan,
+            linked_snapshot_digest="a" * 64,
+            allow_synthetic_harness=False,
+            synthetic_wall_clock=MON.isoformat(),
+        )
 
 
 def test_linked_snapshot_bound_once_mismatch_rejected(tmp_path: Path):

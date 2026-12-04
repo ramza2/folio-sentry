@@ -575,7 +575,7 @@ Figma Make 시안 승인 이후에만 `AGENTS.md`와 `docs/API_CONTRACT.md`를 �
 - [x] PR #61 merged `main@9a3b112`; post-merge CI **#445** 8/8 PASS — path contracts + complete RO generation + same-gen payloads + stdlib FS / linked refresh + ops-link + unknown ActiveState/SubState→UNCLEAR + systemd linked ExecStart + backup imminent/unknown block + `collect-window` docker-exec block — `docs/MD08C4A_RUNTIME_WIRING.md`.
 
 ## MD08C4-B dedicated oneshot collector (2026-12-04)
-- [ ] **Draft PR #62**: oneshot + PID1 + host launcher (ops blocked) + backup `show=default_systemctl_show` + mount-before-flock + snapshot digest host→PID1 + synthetic Docker procedure (Cloud N/A if unexecuted) + monkeypatch-free harness — `docs/MD08C4B_ONESHOT_COLLECTOR.md`. LIVE_HTTPS=False; docker-exec collect-window blocked. Unit PASS ≠ containment PASS. **Ops launcher unlock = C5**.
+- [x] **Draft PR #62** (C4-B + C4-B2): oneshot + PID1 + host launcher (ops blocked) + backup `show=default_systemctl_show` + mount-before-flock + snapshot digest host→PID1→worker + synthetic wall clock/SQLite/plan-start + `execute_synthetic_docker_collect` (network=none) — `docs/MD08C4B_ONESHOT_COLLECTOR.md`. LIVE_HTTPS=False; docker-exec collect-window blocked. Unit PASS ≠ containment PASS. T1–T3/T6 = N/A→C4-C. **Ops launcher unlock = C5**.
 - [ ] **MD08C4-C**: MiniPC synthetic Docker T1–T14 containment proofs only (no ops launcher unlock).
 - [ ] **MD08C5 / HTTPS**: Ops launcher activation + LIVE HTTPS (separate approvals).
 

@@ -158,10 +158,14 @@ def _install_pdeathsig() -> bool:
     try:
         import ctypes
         libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        # Capture parent before prctl. Comparing to 1 is wrong when the
+        # supervisor is container PID1 (oneshot collector) — getppid()==1 is
+        # then legitimate, not evidence of reparenting.
+        parent_before = os.getppid()
         if libc.prctl(_PR_SET_PDEATHSIG, int(signal.SIGKILL)) != 0:
             return False
-        # Parent-death race between fork and prctl: if already reparented, die.
-        if os.getppid() == 1:
+        # Parent-death race between fork and prctl: if reparented, die.
+        if os.getppid() != parent_before:
             os.kill(os.getpid(), signal.SIGKILL)
         return True
     except Exception:

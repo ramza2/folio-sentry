@@ -429,7 +429,8 @@ def build_oneshot_launch_plan(
         cap_drop=("ALL",),
         security_opt=("no-new-privileges:true",),
         cpu_quota="50000",
-        memory="512m",
+        # 512m OOMs when PID1 + isolated worker both import the full app.
+        memory="1g",
         pids_limit=128,
         labels=labels,
         ops_execution_blocked=True,
@@ -494,6 +495,8 @@ def docker_run_argv(
         "--memory", plan.memory,
         "--cpu-quota", plan.cpu_quota,
         "--stop-timeout", str(plan.docker_stop_timeout_seconds),
+        # read-only rootfs still needs a private /tmp for interpreter scratch.
+        "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m,uid=1000,gid=1000,mode=1777",
         "--mount", (
             f"type=bind,src={m.host_kis_shared},dst={m.container_kis_state},"
             "readonly=false,bind-propagation=rprivate"
@@ -525,13 +528,22 @@ def docker_run_argv(
         "-e", f"FOLIOSENTRY_MD08_OWNER_APPROVAL_ID={plan.approval_id}",
         "-e", "FOLIOSENTRY_MD08_LONG_HISTORY_ENABLED=yes",
         "-e", "FOLIOSENTRY_MD08_OPS_LIVE_HTTPS_APPROVED=no",
-        "-e", "FOLIOSENTRY_MD08_NEW_TOKEN_ISSUE_ALLOWED=no",
+        "-e", (
+            "FOLIOSENTRY_MD08_NEW_TOKEN_ISSUE_ALLOWED="
+            + ("yes" if allow_synthetic_harness else "no")
+        ),
         "-e", f"{ENV_LINKED_SNAPSHOT_DIGEST}={linked_snapshot_digest}",
         "-e", f"{ENV_RUN_BUDGET_SECONDS}={plan.run_budget_seconds}",
         "-e", f"FOLIOSENTRY_MD08_C3_SYNTHETIC_INTEGRATION={synth_flag}",
     ]
     if synthetic_wall_clock:
         args.extend(["-e", f"FOLIOSENTRY_MD08_C3_SYNTHETIC_WALL_CLOCK={synthetic_wall_clock}"])
+    if allow_synthetic_harness:
+        # Scratch SQLite is seeded on the host progress mount (never ops DB).
+        sqlite_container = f"{m.container_md08_progress}/synthetic.sqlite"
+        args.extend([
+            "-e", f"FOLIOSENTRY_MD08_C3_SYNTHETIC_SQLITE_PATH={sqlite_container}",
+        ])
     for key, value in plan.labels.items():
         args.extend(["--label", f"{key}={value}"])
     args.append(plan.image_digest)

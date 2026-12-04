@@ -26,6 +26,8 @@ from sqlalchemy.orm import sessionmaker
 from app.auth_models import AuthBase
 from app.kis_readonly import TOKEN_PATH, KisCredentials
 from app.md08_c4b_oneshot import (
+    LABEL_PROJECT,
+    LABEL_RUN_ID,
     MD08C4B_OPS_LAUNCHER_ACTIVATION_REQUIRES_C5,
     MD08C4B_OPS_LAUNCHER_EXECUTION_BLOCKED,
     POLICY_VERSION,
@@ -34,6 +36,7 @@ from app.md08_c4b_oneshot import (
     assert_launch_identity,
     assert_linked_snapshot_allows_worker,
     build_oneshot_launch_plan,
+    docker_ps_label_filter_argv,
     docker_run_argv,
     docker_stop_rm_argv,
     entrypoint_argv,
@@ -42,12 +45,14 @@ from app.md08_c4b_oneshot import (
     load_backup_fixture,
     revalidate_pre_launch,
     snapshot_digest,
+    validate_image_digest,
     validate_mount_plan,
 )
 from app.md08_collector_runtime import (
     ENV_ALLOW_NEW_TOKEN,
     ENV_ENABLED,
     ENV_SYNTHETIC_INTEGRATION,
+    ENV_SYNTHETIC_SQLITE,
     ENV_SYNTHETIC_WALL_CLOCK,
     PILOT_SCOPE,
     adopt_sealed_permit_in_process,
@@ -304,6 +309,9 @@ def _valid_next_fires(after: datetime) -> tuple[datetime, datetime]:
 
 
 def _seed_pilot_db(tmp: Path):
+    # Import registers PriceBar on AuthBase.metadata for collect inserts.
+    import app.price_models  # noqa: F401
+
     db = tmp / "harness.sqlite"
     engine = create_engine(f"sqlite:///{db}")
     AuthBase.metadata.create_all(engine)
@@ -327,6 +335,38 @@ def _seed_pilot_db(tmp: Path):
     finally:
         session.close()
     return Session
+
+
+def seed_progress_synthetic_sqlite(progress_dir: Path) -> Path:
+    """Create pilot SQLite on the RW progress mount (Docker + in-process)."""
+    import app.price_models  # noqa: F401
+
+    if not progress_dir.is_dir():
+        raise OneshotError("MD08_C4B_PROGRESS_MISSING")
+    path = progress_dir / "synthetic.sqlite"
+    engine = create_engine(f"sqlite:///{path}")
+    AuthBase.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine)
+    session = Session()
+    try:
+        kr = Instrument(
+            id=uuid4(), market="KR", exchange_mic="XKRX", symbol="005930",
+            normalized_symbol="005930", name="Samsung", currency="KRW",
+            asset_type="STOCK", timezone="Asia/Seoul", active=True,
+        )
+        us = Instrument(
+            id=uuid4(), market="US", exchange_mic="XNAS", symbol="AAPL",
+            normalized_symbol="AAPL", name="Apple", currency="USD",
+            asset_type="STOCK", timezone="America/New_York", active=True,
+        )
+        session.add_all([kr, us])
+        session.add(TrackedInstrument(id=uuid4(), instrument_id=kr.id, kind="WATCH"))
+        session.add(TrackedInstrument(id=uuid4(), instrument_id=us.id, kind="WATCH"))
+        session.commit()
+    finally:
+        session.close()
+    os.chmod(path, 0o600)
+    return path
 
 
 def _quiet_schedule():
@@ -514,6 +554,10 @@ class SyntheticDockerProcedure:
     fault_matrix: tuple[str, ...]
     docker_available: bool
     executed: bool
+    sqlite_path: str = ""
+    exit_code: int | None = None
+    container_id: str = ""
+    stdout_tail: str = ""
 
 
 def build_synthetic_docker_procedure(
@@ -524,12 +568,13 @@ def build_synthetic_docker_procedure(
     image_id: str = IMAGE,
     evidence_dir: Path,
 ) -> SyntheticDockerProcedure:
-    """Prepare real docker argv + identity + cleanup for C4-C synthetic only.
+    """Prepare real docker argv + identity + cleanup for synthetic Docker.
 
-    Does not execute Docker. Cloud must report N/A when not run.
-    Ops launcher remains blocked until separate C5 approval.
+    Seeds scratch SQLite on the progress mount. Does not execute Docker unless
+    ``execute_synthetic_docker_collect`` is called. Ops launcher remains blocked.
     """
     validated = validate_mount_plan(mounts)
+    sqlite = seed_progress_synthetic_sqlite(validated.host_md08_progress)
     backup = load_backup_fixture(fixture, now=now)
     plan = build_oneshot_launch_plan(
         image_digest=image_id,
@@ -556,6 +601,18 @@ def build_synthetic_docker_procedure(
         synthetic_wall_clock=now.isoformat(),
     )
     assert "--allow-synthetic-harness" in argv
+    assert any(
+        i > 0
+        and argv[i - 1] == "-e"
+        and a.startswith("FOLIOSENTRY_MD08_C3_SYNTHETIC_SQLITE_PATH=")
+        for i, a in enumerate(argv)
+    )
+    assert any(
+        i > 0
+        and argv[i - 1] == "-e"
+        and a.startswith("FOLIOSENTRY_MD08_C3_SYNTHETIC_WALL_CLOCK=")
+        for i, a in enumerate(argv)
+    )
     assert entrypoint_argv(plan, allow_synthetic_harness=True) == argv[
         -len(entrypoint_argv(plan, allow_synthetic_harness=True)):
     ]
@@ -570,6 +627,7 @@ def build_synthetic_docker_procedure(
         "container_name": plan.container_name,
         "image_id": image_id,
         "snapshot_digest": digest,
+        "sqlite_path": str(sqlite),
         "network_mode": plan.network_mode,
         "ops_launcher_blocked": True,
         "ops_activation_requires_c5": True,
@@ -589,7 +647,267 @@ def build_synthetic_docker_procedure(
         fault_matrix=tuple(c.case_id for c in HARNESS_CASES),
         docker_available=docker_daemon_available(),
         executed=False,
+        sqlite_path=str(sqlite),
     )
+
+
+def build_labeled_collector_image(
+    *,
+    backend_dir: Path,
+    run_id: str,
+    tag: str | None = None,
+) -> tuple[str, str]:
+    """Build Dockerfile.md08c4b with unique labels; return (image_id, tag)."""
+    if not RUN_ID_SAFE(run_id):
+        raise OneshotError("MD08_C4B_RUN_ID_INVALID")
+    dockerfile = backend_dir / "Dockerfile.md08c4b"
+    if not dockerfile.is_file():
+        raise OneshotError("MD08_C4B_DOCKERFILE_MISSING")
+    image_tag = tag or f"foliosentry-md08c4b-synth:local-{run_id[:12]}"
+    cmd = [
+        "docker", "build",
+        "-f", str(dockerfile),
+        "-t", image_tag,
+        "--label", f"{LABEL_PROJECT}=oneshot",
+        "--label", f"{LABEL_RUN_ID}={run_id}",
+        "--label", f"foliosentry.md08c4b.policy={POLICY_VERSION}",
+        str(backend_dir),
+    ]
+    built = subprocess.run(cmd, check=False, capture_output=True, text=True)
+    if built.returncode != 0:
+        raise OneshotError("MD08_C4B_IMAGE_BUILD_FAILED")
+    inspect = subprocess.run(
+        ["docker", "image", "inspect", image_tag, "--format", "{{.Id}}"],
+        check=False, capture_output=True, text=True,
+    )
+    if inspect.returncode != 0 or not inspect.stdout.strip().startswith("sha256:"):
+        raise OneshotError("MD08_C4B_IMAGE_INSPECT_FAILED")
+    image_id = inspect.stdout.strip()
+    validate_image_digest(image_id)
+    return image_id, image_tag
+
+
+def RUN_ID_SAFE(run_id: str) -> bool:
+    from app.md08_c4b_oneshot import RUN_ID_RE
+    return RUN_ID_RE.fullmatch(run_id) is not None
+
+
+def cleanup_synthetic_docker_assets(
+    *,
+    run_id: str,
+    container_name: str,
+    image_id: str | None = None,
+    image_tag: str | None = None,
+) -> list[str]:
+    """Remove only assets matching this run's unique name/labels."""
+    notes: list[str] = []
+    # Prefer label filter so we never touch ops containers.
+    listed = subprocess.run(
+        docker_ps_label_filter_argv(run_id=run_id) + ["--format", "{{.ID}} {{.Names}}"],
+        check=False, capture_output=True, text=True,
+    )
+    for line in (listed.stdout or "").splitlines():
+        parts = line.strip().split()
+        if not parts:
+            continue
+        cid = parts[0]
+        name = parts[1] if len(parts) > 1 else ""
+        if name and name != container_name and not name.startswith(container_name):
+            # Extra safety: only rm if name matches planned container.
+            if container_name not in name:
+                notes.append(f"SKIP_FOREIGN={name}")
+                continue
+        subprocess.run(["docker", "rm", "-f", cid], check=False, capture_output=True)
+        notes.append(f"RM_CONTAINER={cid}")
+    # Also force-rm by exact name if still present (e.g. created but not labeled yet).
+    subprocess.run(["docker", "rm", "-f", container_name], check=False, capture_output=True)
+    if image_tag:
+        rmi = subprocess.run(
+            ["docker", "rmi", "-f", image_tag],
+            check=False, capture_output=True, text=True,
+        )
+        notes.append(f"RMI_TAG={image_tag}:rc={rmi.returncode}")
+    if image_id:
+        # Only remove if still present and labeled for this project.
+        labels = subprocess.run(
+            [
+                "docker", "image", "inspect", image_id,
+                "--format",
+                "{{index .Config.Labels \"foliosentry.md08c4b\"}}|"
+                "{{index .Config.Labels \"foliosentry.md08c4b.run_id\"}}",
+            ],
+            check=False, capture_output=True, text=True,
+        )
+        lab = (labels.stdout or "").strip()
+        if labels.returncode == 0 and lab.startswith("oneshot|") and run_id in lab:
+            rmi2 = subprocess.run(
+                ["docker", "rmi", "-f", image_id],
+                check=False, capture_output=True, text=True,
+            )
+            notes.append(f"RMI_ID={image_id[:19]}:rc={rmi2.returncode}")
+        elif labels.returncode == 0:
+            notes.append("RMI_SKIP_LABEL_MISMATCH")
+    return notes
+
+
+def execute_synthetic_docker_collect(
+    *,
+    backend_dir: Path,
+    parent: Path | None = None,
+    now: datetime = QUIET,
+    hard_timeout_seconds: float = 30.0,
+    evidence_out: Path | None = None,
+) -> SyntheticDockerProcedure:
+    """Build unique image + run one network=none synthetic collect-window.
+
+    Uses scratch paths only. Does not touch ops mounts/DB/services.
+    Ops launcher constant remains blocked — this harness bypasses the ops
+    script for MiniPC synthetic verification only.
+    """
+    if not docker_daemon_available():
+        raise OneshotError("MD08_C4B_DOCKER_DAEMON_UNAVAILABLE")
+    root, mounts, fixture = prepare_scratch_workspace(parent, now=now)
+    evidence_dir = _private_dir(root / "evidence")
+    provisional = build_oneshot_launch_plan(
+        image_digest=IMAGE,
+        approval_id=APPROVAL_ID,
+        mounts=validate_mount_plan(mounts),
+        hard_timeout_seconds=hard_timeout_seconds,
+        uid=1000,
+        gid=1000,
+        network_mode="none",
+    )
+    run_id = provisional.run_id
+    image_id = ""
+    image_tag = ""
+    try:
+        image_id, image_tag = build_labeled_collector_image(
+            backend_dir=backend_dir, run_id=run_id,
+        )
+        procedure = build_synthetic_docker_procedure(
+            mounts=mounts,
+            fixture=fixture,
+            now=now,
+            image_id=image_id,
+            evidence_dir=evidence_dir,
+        )
+        validated = validate_mount_plan(mounts)
+        if not Path(procedure.sqlite_path).is_file():
+            seed_progress_synthetic_sqlite(validated.host_md08_progress)
+        backup = load_backup_fixture(fixture, now=now)
+        plan = build_oneshot_launch_plan(
+            image_digest=image_id,
+            approval_id=APPROVAL_ID,
+            mounts=validated,
+            hard_timeout_seconds=hard_timeout_seconds,
+            uid=1000,
+            gid=1000,
+            network_mode="none",
+            run_id=run_id,
+        )
+        assert_launch_identity(plan)
+        snap = revalidate_pre_launch(
+            mounts=validated,
+            now=now,
+            backup=backup,
+            run_budget_seconds=plan.run_budget_seconds,
+        )
+        digest = snapshot_digest(snap)
+        if digest != procedure.snapshot_digest:
+            raise OneshotError("MD08_C4B_SNAPSHOT_DIGEST_MISMATCH")
+        argv = docker_run_argv(
+            plan,
+            linked_snapshot_digest=digest,
+            allow_synthetic_harness=True,
+            synthetic_wall_clock=now.isoformat(),
+        )
+        # Keep container for ID/logs evidence; cleanup_synthetic removes it.
+        run_argv = [a for a in argv if a != "--rm"]
+        host_timeout = int(hard_timeout_seconds) + 60
+        started = subprocess.run(
+            run_argv, check=False, capture_output=True, text=True,
+            timeout=host_timeout,
+        )
+        exit_code = int(started.returncode)
+        stdout = (started.stdout or "") + (started.stderr or "")
+        inspect = subprocess.run(
+            ["docker", "inspect", plan.container_name, "--format", "{{.Id}}"],
+            check=False, capture_output=True, text=True,
+        )
+        container_id = (inspect.stdout or "").strip()
+        if not container_id:
+            # Fallback: label filter.
+            listed = subprocess.run(
+                docker_ps_label_filter_argv(run_id=run_id) + ["-q"],
+                check=False, capture_output=True, text=True,
+            )
+            container_id = (listed.stdout or "").strip().splitlines()[0] if listed.stdout else ""
+        if container_id:
+            logs = subprocess.run(
+                ["docker", "logs", container_id],
+                check=False, capture_output=True, text=True,
+            )
+            stdout = (logs.stdout or "") + (logs.stderr or "") + "\n" + stdout
+        cleanup_notes = cleanup_synthetic_docker_assets(
+            run_id=run_id,
+            container_name=plan.container_name,
+            image_id=image_id,
+            image_tag=image_tag,
+        )
+        payload = {
+            "schema": "MD08C4B_DOCKER_HARNESS_EVIDENCE_V1",
+            "policy": HARNESS_POLICY,
+            "run_id": run_id,
+            "container_name": plan.container_name,
+            "container_id": container_id,
+            "image_id": image_id,
+            "image_tag": image_tag,
+            "snapshot_digest": digest,
+            "sqlite_path": procedure.sqlite_path,
+            "network_mode": "none",
+            "ops_launcher_blocked": True,
+            "ops_activation_requires_c5": True,
+            "docker_executed": True,
+            "exit_code": exit_code,
+            "cleanup": cleanup_notes,
+            "stdout_tail": "\n".join(stdout.splitlines()[-80:]),
+        }
+        procedure.evidence_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.chmod(procedure.evidence_path, 0o600)
+        final_evidence = procedure.evidence_path
+        if evidence_out is not None:
+            evidence_out.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(procedure.evidence_path, evidence_out)
+            os.chmod(evidence_out, 0o600)
+            final_evidence = evidence_out
+        return SyntheticDockerProcedure(
+            image_id=image_id,
+            argv=tuple(argv),
+            stop_rm=tuple(tuple(cmd) for cmd in docker_stop_rm_argv(plan)),
+            snapshot_digest=digest,
+            run_id=run_id,
+            container_name=plan.container_name,
+            evidence_path=final_evidence,
+            fault_matrix=procedure.fault_matrix,
+            docker_available=True,
+            executed=True,
+            sqlite_path=procedure.sqlite_path,
+            exit_code=exit_code,
+            container_id=container_id,
+            stdout_tail=payload["stdout_tail"],
+        )
+    except Exception:
+        if run_id:
+            cleanup_synthetic_docker_assets(
+                run_id=run_id,
+                container_name=provisional.container_name,
+                image_id=image_id or None,
+                image_tag=image_tag or None,
+            )
+        raise
+    finally:
+        if "/.local/state/folio-sentry/" not in str(root) and "/.config/folio-sentry/" not in str(root):
+            shutil.rmtree(root, ignore_errors=True)
 
 
 def run_network_none_harness(
@@ -708,16 +1026,20 @@ __all__ = (
     "HarnessEvidence",
     "SyntheticDockerProcedure",
     "assert_harness_invariants",
+    "build_labeled_collector_image",
     "build_synthetic_docker_procedure",
+    "cleanup_synthetic_docker_assets",
     "cloud_na_case_ids",
     "cloud_pass_case_ids",
     "cloud_unit_pass_case_ids",
     "docker_daemon_available",
+    "execute_synthetic_docker_collect",
     "harness_matrix",
     "mini_pc_procedure_lines",
     "prepare_scratch_workspace",
     "run_inprocess_synthetic_worker",
     "run_network_none_harness",
+    "seed_progress_synthetic_sqlite",
     "temporary_env",
     "write_quiet_backup_fixture",
 )
