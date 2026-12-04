@@ -413,6 +413,7 @@ def main(argv: list[str] | None = None) -> int:
             md06_schedule_dir=schedule_dir,
             require_split_roots=bool(args.require_split_roots),
             clock=wall,
+            expected_snapshot_digest=expected_digest or None,
         )
 
         if command == "status":
