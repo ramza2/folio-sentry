@@ -14,6 +14,7 @@ from app.md08_c4b_oneshot import (
     LABEL_POLICY, LABEL_PROJECT, LABEL_RUN_ID, POLICY_VERSION,
     OneshotError, hold_common_launcher_flock, validate_mount_plan,
 )
+from app import md08_c5d1_watchdog as watchdog
 from app.md08_c5d1_watchdog import execute_supervised_synthetic
 
 IMAGE = "sha256:" + "a" * 64
@@ -22,9 +23,18 @@ RUN = "c" * 32
 CID = "d" * 64
 
 
+@pytest.fixture(autouse=True)
+def private_watchdog_registry(tmp_path, monkeypatch):
+    registry = tmp_path / "registry"
+    registry.mkdir(mode=0o700)
+    monkeypatch.setattr(watchdog, "_registry_root", lambda: registry)
+    return registry
+
+
 class Docker:
-    def __init__(self, fault=""):
+    def __init__(self, fault="", run_id=RUN):
         self.fault = fault
+        self.run_id = run_id
         self.commands = []
         self.item = None
         self.removed = False
@@ -41,7 +51,7 @@ class Docker:
                 "Id": IMAGE,
                 "Config": {
                     "Labels": {
-                        LABEL_PROJECT: "oneshot", LABEL_RUN_ID: RUN,
+                        LABEL_PROJECT: "oneshot", LABEL_RUN_ID: self.run_id,
                         LABEL_POLICY: POLICY_VERSION,
                         "org.opencontainers.image.revision": REVISION,
                     },
@@ -128,6 +138,8 @@ def test_normal_supervised_run_and_exact_id_cleanup(tmp_path):
     assert ("rm", CID) in docker.commands
     assert (tmp_path / f"md08c5d1-{RUN}.intent.json").is_file()
     assert json.loads((Path(result.scratch) / "watchdog-result.json").read_text())["reason"] == "PASS"
+    assert not (tmp_path / "registry" / "pending.json").exists()
+    assert json.loads((Path(result.scratch) / "watchdog-container-id.json").read_text())["container_id"] == CID
 
 
 def test_timeout_force_removes_only_known_full_id(tmp_path):
@@ -168,9 +180,9 @@ def test_unknown_create_retains_intent_and_blocks_same_run(tmp_path):
     assert result.reason == "MD08_C5D_DOCKER_TIMEOUT"
     assert not any(c[0] == "rm" for c in docker.commands)
     retry = Docker()
-    result = _run(tmp_path, retry)
-    assert result.reason == "MD08_C5D_PRIOR_RUN_INTENT"
-    assert not any(c[0] == "create" for c in retry.commands)
+    with pytest.raises(OneshotError, match="MD08_C5D2_UNRESOLVED_RUN"):
+        _run(tmp_path, retry)
+    assert retry.commands == []
 
 
 def test_mount_ancestor_symlink_is_not_hidden(tmp_path):
@@ -191,3 +203,89 @@ def test_hardlinked_launcher_lock_is_not_truncated(tmp_path):
         with hold_common_launcher_flock(mounts.host_md08_progress):
             pytest.fail("unsafe lock accepted")
     assert sentinel.read_text() == "must preserve"
+
+
+@pytest.mark.parametrize("fault", ["unknown-create", "residual-query-fail"])
+def test_unresolved_run_blocks_another_parent_and_run_id(tmp_path, private_watchdog_registry, fault):
+    first = _run(tmp_path, Docker(fault))
+    assert not first.cleanup_verified
+    pending = private_watchdog_registry / "pending.json"
+    assert json.loads(pending.read_text())["run_id"] == RUN
+    assert pending.stat().st_mode & 0o777 == 0o600
+    other = tmp_path / "other-parent"
+    other.mkdir(mode=0o700)
+    runner = Docker(run_id="e" * 32)
+    with pytest.raises(OneshotError, match="MD08_C5D2_UNRESOLVED_RUN"):
+        execute_supervised_synthetic(
+            parent=other, image_id=IMAGE, expected_revision=REVISION,
+            run_id="e" * 32, runner=runner, mono_clock=lambda: 100.0,
+        )
+    assert runner.commands == []
+    assert list(other.iterdir()) == []
+
+
+def test_verified_cleanup_allows_distinct_run(tmp_path, private_watchdog_registry):
+    assert _run(tmp_path, Docker()).cleanup_verified
+    other = tmp_path / "other-parent"
+    other.mkdir(mode=0o700)
+    next_id = "e" * 32
+    result = execute_supervised_synthetic(
+        parent=other, image_id=IMAGE, expected_revision=REVISION,
+        run_id=next_id, runner=Docker(run_id=next_id), mono_clock=lambda: 100.0,
+    )
+    assert result.reason == "PASS" and result.cleanup_verified
+    assert not (private_watchdog_registry / "pending.json").exists()
+
+
+def test_registry_lock_covers_different_run_before_docker(tmp_path, private_watchdog_registry):
+    runner = Docker()
+    with hold_common_launcher_flock(private_watchdog_registry):
+        with pytest.raises(OneshotError, match="MD08_C4B_DUPLICATE_RUN_ACTIVE"):
+            _run(tmp_path, runner)
+    assert runner.commands == []
+
+
+def test_malformed_pending_blocks_without_read_or_mutation(tmp_path, private_watchdog_registry):
+    pending = private_watchdog_registry / "pending.json"
+    pending.write_text("incomplete")
+    pending.chmod(0o600)
+    runner = Docker()
+    with pytest.raises(OneshotError, match="MD08_C5D2_UNRESOLVED_RUN"):
+        _run(tmp_path, runner)
+    assert pending.read_text() == "incomplete"
+    assert runner.commands == []
+
+
+def test_whole_run_budget_includes_scratch_preparation(tmp_path, monkeypatch):
+    current = 100.0
+    real_prepare = watchdog.prepare_scratch_workspace
+
+    def delayed_prepare(*args, **kwargs):
+        nonlocal current
+        value = real_prepare(*args, **kwargs)
+        current += 51.0
+        return value
+
+    monkeypatch.setattr(watchdog, "prepare_scratch_workspace", delayed_prepare)
+    runner = Docker()
+    tmp_path.chmod(0o700)
+    result = execute_supervised_synthetic(
+        parent=tmp_path, image_id=IMAGE, expected_revision=REVISION,
+        run_id=RUN, runner=runner, mono_clock=lambda: current,
+    )
+    assert result.reason == "MD08_C5D_WATCHDOG_DEADLINE"
+    assert runner.commands == []
+    assert not (tmp_path / "registry" / "pending.json").exists()
+
+
+def test_nonisolated_network_denied_in_plan_and_argv(tmp_path):
+    from app.md08_c4b_oneshot import build_oneshot_launch_plan, docker_run_argv
+
+    _, mounts, _ = prepare_scratch_workspace(tmp_path)
+    kwargs = dict(image_digest=IMAGE, approval_id="synthetic", mounts=mounts,
+                  hard_timeout_seconds=30, uid=1000, gid=1000)
+    with pytest.raises(OneshotError, match="MD08_C5D2_LIVE_NETWORK_BLOCKED"):
+        build_oneshot_launch_plan(**kwargs, network_mode="bridge")
+    plan = build_oneshot_launch_plan(**kwargs)
+    with pytest.raises(OneshotError, match="MD08_C5D2_LIVE_NETWORK_BLOCKED"):
+        docker_run_argv(replace(plan, network_mode="bridge"), linked_snapshot_digest="a" * 64)
