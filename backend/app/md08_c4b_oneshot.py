@@ -6,8 +6,10 @@ launcher execution blocked in this PR.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import fcntl
 import hashlib
 import json
 import os
@@ -15,11 +17,12 @@ from pathlib import Path
 import re
 import secrets
 import stat
-from typing import Literal, Mapping
+from typing import Iterator, Literal, Mapping
 
 from app.md08_execution_safety import MD06_HEADROOM_SECONDS
 from app.md08_md06_fs_contract import (
     FsContractError,
+    parse_schedule_bytes,
     private_mode,
     resolve_real_dir,
 )
@@ -62,13 +65,19 @@ IMAGE_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 RUN_ID_RE = re.compile(r"^[0-9a-f]{16,32}$")
 LABEL_PROJECT = "foliosentry.md08c4b"
 LABEL_RUN_ID = "foliosentry.md08c4b.run_id"
+LABEL_IMAGE = "foliosentry.md08c4b.image"
+LABEL_POLICY = "foliosentry.md08c4b.policy"
+COMMON_LAUNCHER_LOCK_NAME = "md08c4b-launcher.lock"
 MAX_OBS_BYTES = 16_384
 DEFAULT_OBSERVATION_MAX_AGE = timedelta(seconds=60)
 TERM_GRACE_SEC = 5.0
 KILL_WAIT_SEC = 15.0
+# Outer docker stop budget must cover inner hard timeout + TERM grace + KILL wait.
 DOCKER_STOP_TIMEOUT_SEC = int(MAX_HARD_TIMEOUT_SECONDS) + int(TERM_GRACE_SEC) + int(KILL_WAIT_SEC)
 # Whole run wall budget must leave MD06 headroom (seconds).
 MAX_RUN_BUDGET_SECONDS = float(MD06_HEADROOM_SECONDS) - 1.0
+# ENTRYPOINT is fixed in Dockerfile.md08c4b; docker run supplies only these args.
+ENTRYPOINT_MODULE = "app.md08_c4b_entrypoint"
 
 
 class OneshotError(RuntimeError):
@@ -394,8 +403,9 @@ def build_oneshot_launch_plan(
     labels = {
         LABEL_PROJECT: "oneshot",
         LABEL_RUN_ID: rid,
+        LABEL_IMAGE: digest,
+        LABEL_POLICY: POLICY_VERSION,
         "foliosentry.md08c4b.service": COLLECTOR_COMPOSE_SERVICE,
-        "foliosentry.md08c4b.policy": POLICY_VERSION,
     }
     return OneshotLaunchPlan(
         run_id=rid,
@@ -421,9 +431,24 @@ def build_oneshot_launch_plan(
     )
 
 
+def entrypoint_argv(plan: OneshotLaunchPlan) -> list[str]:
+    """Args after image — Dockerfile ENTRYPOINT already runs the module."""
+    return [
+        "--confirm-owner-command",
+        "--approval-id", plan.approval_id,
+        "--hard-timeout-seconds", str(int(plan.hard_timeout_seconds)),
+    ]
+
+
 def docker_run_argv(plan: OneshotLaunchPlan) -> list[str]:
-    """Pure argv builder — does not execute Docker."""
+    """Pure argv builder — does not execute Docker.
+
+    Image ENTRYPOINT is ``python -m app.md08_c4b_entrypoint``; only argparse
+    flags follow the image digest (no duplicated ``python -m``).
+    """
     m = plan.mounts
+    if plan.docker_stop_timeout_seconds != DOCKER_STOP_TIMEOUT_SEC:
+        raise OneshotError("MD08_C4B_STOP_TIMEOUT_MISMATCH")
     args = [
         "docker", "run",
         "--name", plan.container_name,
@@ -476,17 +501,30 @@ def docker_run_argv(plan: OneshotLaunchPlan) -> list[str]:
     for key, value in plan.labels.items():
         args.extend(["--label", f"{key}={value}"])
     args.append(plan.image_digest)
-    args.extend([
-        "python", "-m", "app.md08_c4b_entrypoint",
-        "--confirm-owner-command",
-        "--approval-id", plan.approval_id,
-        "--hard-timeout-seconds", str(int(plan.hard_timeout_seconds)),
-    ])
-    # Safety: argv must never include docker.sock.
+    args.extend(entrypoint_argv(plan))
     blob = " ".join(args)
     if "docker.sock" in blob:
         raise OneshotError("MD08_C4B_DOCKER_SOCKET_FORBIDDEN")
+    # Guard against ENTRYPOINT duplication regressions.
+    if "python -m" in blob or ENTRYPOINT_MODULE in blob:
+        raise OneshotError("MD08_C4B_ENTRYPOINT_ARGV_DUPLICATE")
     return args
+
+
+def assert_launch_identity(plan: OneshotLaunchPlan) -> None:
+    """Container/image/run label identity contract before any cleanup argv."""
+    if not plan.container_name.startswith(f"{COLLECTOR_CONTAINER_NAME}-"):
+        raise OneshotError("MD08_C4B_CONTAINER_NAME_INVALID")
+    if plan.labels.get(LABEL_PROJECT) != "oneshot":
+        raise OneshotError("MD08_C4B_LABEL_PROJECT_INVALID")
+    if plan.labels.get(LABEL_RUN_ID) != plan.run_id:
+        raise OneshotError("MD08_C4B_LABEL_RUN_ID_MISMATCH")
+    if plan.labels.get(LABEL_IMAGE) != plan.image_digest:
+        raise OneshotError("MD08_C4B_LABEL_IMAGE_MISMATCH")
+    if plan.labels.get(LABEL_POLICY) != POLICY_VERSION:
+        raise OneshotError("MD08_C4B_LABEL_POLICY_MISMATCH")
+    if plan.docker_stop_timeout_seconds < int(plan.hard_timeout_seconds) + int(TERM_GRACE_SEC):
+        raise OneshotError("MD08_C4B_STOP_TIMEOUT_UNDER_PID1_BUDGET")
 
 
 def assert_ops_launcher_allowed() -> None:
@@ -541,6 +579,56 @@ def assert_backup_allows_launch(backup: BackupGuardSnapshot) -> None:
         raise OneshotError("MD08_C4B_BACKUP_BLOCKS_LAUNCH")
 
 
+def load_backup_fixture(path: Path, *, now: datetime) -> BackupGuardSnapshot:
+    """Explicit synthetic backup fixture only (no silent KNOWN placeholder)."""
+    now_a = _require_aware(now)
+    validate_existing_private_file(path, code="MD08_C4B_BACKUP_FIXTURE", max_bytes=4096)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        raw = os.read(fd, 4097)
+    finally:
+        os.close(fd)
+    if len(raw) > 4096:
+        raise OneshotError("MD08_C4B_BACKUP_FIXTURE_TOO_LARGE")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeError) as exc:
+        raise OneshotError("MD08_C4B_BACKUP_FIXTURE_INVALID") from exc
+    if not isinstance(data, dict) or data.get("schema") != "MD08C4B_BACKUP_FIXTURE_V1":
+        raise OneshotError("MD08_C4B_BACKUP_FIXTURE_INVALID")
+    required = (
+        "timer_active", "service_active", "unit_file_state", "clarity", "imminent",
+    )
+    for key in required:
+        if key not in data:
+            raise OneshotError("MD08_C4B_BACKUP_FIXTURE_INVALID")
+    next_raw = data.get("next_fire_at")
+    next_fire: datetime | None
+    if next_raw is None:
+        next_fire = None
+    elif isinstance(next_raw, str):
+        try:
+            next_fire = datetime.fromisoformat(next_raw)
+        except ValueError as exc:
+            raise OneshotError("MD08_C4B_BACKUP_FIXTURE_INVALID") from exc
+        if next_fire.tzinfo is None or next_fire.utcoffset() is None:
+            raise OneshotError("MD08_C4B_BACKUP_FIXTURE_INVALID")
+    else:
+        raise OneshotError("MD08_C4B_BACKUP_FIXTURE_INVALID")
+    clarity = data["clarity"]
+    if clarity not in ("KNOWN", "UNCLEAR"):
+        raise OneshotError("MD08_C4B_BACKUP_FIXTURE_INVALID")
+    return BackupGuardSnapshot(
+        timer_active=bool(data["timer_active"]),
+        service_active=bool(data["service_active"]),
+        unit_file_state=str(data["unit_file_state"]),
+        next_fire_at=next_fire,
+        observed_at=now_a,
+        clarity=clarity,  # type: ignore[arg-type]
+        imminent=bool(data["imminent"]),
+    )
+
+
 def assert_ops_env_rejects_synthetic_mix(env: Mapping[str, str]) -> None:
     """Real ops launch must never carry synthetic clock/integration flags."""
     synth = str(env.get("FOLIOSENTRY_MD08_C3_SYNTHETIC_INTEGRATION", "")).strip().lower()
@@ -549,48 +637,37 @@ def assert_ops_env_rejects_synthetic_mix(env: Mapping[str, str]) -> None:
         raise OneshotError("MD08_C4B_SYNTHETIC_MIX_FORBIDDEN")
 
 
-def run_lock_path(progress_dir: Path, run_id: str) -> Path:
-    if RUN_ID_RE.fullmatch(run_id) is None:
-        raise OneshotError("MD08_C4B_RUN_ID_INVALID")
+def common_launcher_lock_path(progress_dir: Path) -> Path:
     validate_existing_private_dir(progress_dir, code="MD08_C4B_PROGRESS")
-    return progress_dir / f"md08c4b-run-{run_id}.lock"
+    return progress_dir / COMMON_LAUNCHER_LOCK_NAME
 
 
-def acquire_run_lock(progress_dir: Path, run_id: str) -> Path:
-    """Exclusive 0600 lock file — duplicate run identity fails closed."""
-    path = run_lock_path(progress_dir, run_id)
-    # Also refuse if any other oneshot lock already exists (single active run).
-    for existing in progress_dir.iterdir():
-        if existing.name.startswith("md08c4b-run-") and existing.name.endswith(".lock"):
-            if existing.name != path.name:
-                raise OneshotError("MD08_C4B_DUPLICATE_RUN_ACTIVE")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+@contextmanager
+def hold_common_launcher_flock(progress_dir: Path) -> Iterator[Path]:
+    """Single shared non-blocking flock — released on exit (no residual lock)."""
+    path = common_launcher_lock_path(progress_dir)
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
     try:
         fd = os.open(path, flags, 0o600)
-    except FileExistsError as exc:
-        raise OneshotError("MD08_C4B_DUPLICATE_RUN_ACTIVE") from exc
     except OSError as exc:
         raise OneshotError("MD08_C4B_RUN_LOCK_FAILED") from exc
     try:
-        os.write(fd, f"{run_id}\n{POLICY_VERSION}\n".encode("utf-8"))
+        os.fchmod(fd, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise OneshotError("MD08_C4B_DUPLICATE_RUN_ACTIVE") from exc
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        os.write(fd, f"{POLICY_VERSION}\n{os.getpid()}\n".encode("utf-8"))
         os.fsync(fd)
+        yield path
     finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
         os.close(fd)
-    os.chmod(path, 0o600)
-    return path
-
-
-def release_run_lock(lock_path: Path) -> None:
-    if not isinstance(lock_path, Path) or not lock_path.is_absolute():
-        raise OneshotError("MD08_C4B_RUN_LOCK_PATH_INVALID")
-    if not lock_path.name.startswith("md08c4b-run-") or not lock_path.name.endswith(".lock"):
-        raise OneshotError("MD08_C4B_RUN_LOCK_PATH_INVALID")
-    try:
-        os.unlink(lock_path)
-    except FileNotFoundError:
-        return
-    except OSError as exc:
-        raise OneshotError("MD08_C4B_RUN_LOCK_RELEASE_FAILED") from exc
 
 
 def docker_ps_label_filter_argv(*, run_id: str | None = None) -> list[str]:
@@ -602,16 +679,60 @@ def docker_ps_label_filter_argv(*, run_id: str | None = None) -> list[str]:
     return args
 
 
-def docker_stop_rm_argv(container_name: str, *, stop_timeout: int) -> list[list[str]]:
+def docker_stop_rm_argv(plan: OneshotLaunchPlan) -> list[list[str]]:
     """Targeted stop+rm argv only — never touches other compose services."""
-    if not container_name or not container_name.startswith(COLLECTOR_CONTAINER_NAME):
-        raise OneshotError("MD08_C4B_CONTAINER_NAME_INVALID")
-    if stop_timeout < 1 or stop_timeout > 600:
-        raise OneshotError("MD08_C4B_STOP_TIMEOUT_INVALID")
+    assert_launch_identity(plan)
     return [
-        ["docker", "stop", "-t", str(int(stop_timeout)), container_name],
-        ["docker", "rm", "-f", container_name],
+        [
+            "docker", "stop", "-t", str(int(plan.docker_stop_timeout_seconds)),
+            plan.container_name,
+        ],
+        ["docker", "rm", "-f", plan.container_name],
     ]
+
+
+def assert_linked_snapshot_allows_worker(
+    snapshot: LinkedOpsSnapshot,
+    *,
+    now: datetime,
+    run_budget_seconds: float,
+) -> None:
+    """Consume the same linked snapshot for worker safety (no second mix)."""
+    now_a = _require_aware(now)
+    try:
+        data = json.loads(snapshot.observation_raw.decode("utf-8"))
+    except (ValueError, UnicodeError) as exc:
+        raise OneshotError("MD08_C4B_OBS_INVALID") from exc
+    for market in ("KR", "US"):
+        block = data.get(market)
+        if not isinstance(block, dict):
+            raise OneshotError("MD08_C4B_OBS_INVALID")
+        clarity = block.get("clarity")
+        if clarity != "KNOWN":
+            raise OneshotError("MD08_C4B_MD06_UNCLEAR")
+        if block.get("service_active") is True:
+            raise OneshotError("MD08_C4B_MD06_SERVICE_RUNNING")
+        unit = block.get("unit_file_state")
+        # Disabled timers are allowed only when next_fire is absent and inactive.
+        if unit == "disabled":
+            if block.get("timer_active") or block.get("next_fire_at") is not None:
+                raise OneshotError("MD08_C4B_MD06_DISABLED_INCONSISTENT")
+        elif unit not in {"enabled", "static"}:
+            raise OneshotError("MD08_C4B_MD06_UNCLEAR")
+    try:
+        schedule = parse_schedule_bytes(snapshot.schedule_payload)
+    except FsContractError as exc:
+        raise OneshotError(str(exc)) from exc
+    if schedule.get("enabled") is not True:
+        raise OneshotError("MD08_C4B_MD06_SCHEDULE_DISABLED")
+    age = now_a - snapshot.observation_written_at
+    if age < timedelta(0) or age > DEFAULT_OBSERVATION_MAX_AGE:
+        raise OneshotError("MD08_C4B_OBS_STALE")
+    assert_md06_headroom_allows(
+        now=now_a,
+        next_pressure_at=earliest_md06_pressure_at(snapshot),
+        run_budget_seconds=run_budget_seconds,
+    )
 
 
 def revalidate_pre_launch(
@@ -622,7 +743,7 @@ def revalidate_pre_launch(
     run_budget_seconds: float,
     observation_max_age: timedelta = DEFAULT_OBSERVATION_MAX_AGE,
 ) -> LinkedOpsSnapshot:
-    """Immediate pre-start: paths → same snapshot → backup → MD06 headroom."""
+    """Immediate pre-start: paths → same snapshot → backup → MD06 worker gate."""
     validated = validate_mount_plan(mounts)
     assert_backup_allows_launch(backup)
     snapshot = load_linked_ops_snapshot(
@@ -631,12 +752,9 @@ def revalidate_pre_launch(
         now=now,
         observation_max_age=observation_max_age,
     )
-    assert_md06_headroom_allows(
-        now=now,
-        next_pressure_at=earliest_md06_pressure_at(snapshot),
-        run_budget_seconds=run_budget_seconds,
+    assert_linked_snapshot_allows_worker(
+        snapshot, now=now, run_budget_seconds=run_budget_seconds,
     )
-    # Re-validate mount plan after snapshot so path invalidation cannot race in.
     validate_mount_plan(validated)
     return snapshot
 
@@ -644,8 +762,12 @@ def revalidate_pre_launch(
 __all__ = (
     "COLLECTOR_COMPOSE_SERVICE",
     "COLLECTOR_CONTAINER_NAME",
+    "COMMON_LAUNCHER_LOCK_NAME",
     "DEFAULT_OBSERVATION_MAX_AGE",
     "DOCKER_STOP_TIMEOUT_SEC",
+    "ENTRYPOINT_MODULE",
+    "LABEL_IMAGE",
+    "LABEL_POLICY",
     "LABEL_PROJECT",
     "LABEL_RUN_ID",
     "MAX_HARD_TIMEOUT_SECONDS",
@@ -659,22 +781,25 @@ __all__ = (
     "MountPlan",
     "OneshotError",
     "OneshotLaunchPlan",
-    "acquire_run_lock",
     "assert_backup_allows_launch",
+    "assert_launch_identity",
+    "assert_linked_snapshot_allows_worker",
     "assert_md06_headroom_allows",
     "assert_ops_env_rejects_synthetic_mix",
     "assert_ops_launcher_allowed",
     "build_oneshot_launch_plan",
+    "common_launcher_lock_path",
     "docker_ps_label_filter_argv",
     "docker_run_argv",
     "docker_stop_rm_argv",
     "earliest_md06_pressure_at",
+    "entrypoint_argv",
     "estimate_run_budget_seconds",
+    "hold_common_launcher_flock",
+    "load_backup_fixture",
     "load_linked_ops_snapshot",
     "new_run_id",
-    "release_run_lock",
     "revalidate_pre_launch",
-    "run_lock_path",
     "snapshot_digest",
     "validate_existing_private_dir",
     "validate_existing_private_file",

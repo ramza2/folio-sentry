@@ -202,7 +202,11 @@ def test_ro_projection_rejects_symlink(tmp_path: Path):
 def test_ro_projection_same_as_lock_rejected(tmp_path: Path):
     shared = _private_dir(tmp_path / "shared")
     _seed_source(shared)
-    with pytest.raises(Md06RoProjectionError, match="MD08_C4A_SPLIT_ROOTS_REQUIRED"):
+    # Path-before-mutate: alias/nest check runs before split-roots code.
+    with pytest.raises(
+        Md06RoProjectionError,
+        match="MD08_C4A_PATH_ALIAS_OR_NESTED|MD08_C4A_SPLIT_ROOTS_REQUIRED",
+    ):
         publish_md06_ro_projection(
             source_config_dir=shared,
             projection_dir=shared,

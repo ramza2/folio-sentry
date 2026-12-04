@@ -2,12 +2,16 @@
 """MD08C4-B host launcher for the dedicated oneshot collector (offline).
 
 Plans argv, validates mounts / linked ops snapshot / MD06 headroom / backup
-guard, and refuses duplicate run locks. **Real docker run is code-blocked**
-in this PR (``MD08C4B_OPS_LAUNCHER_EXECUTION_BLOCKED=True``). Flip only in a
-separate C4-C activation after MiniPC T1–T14 PASS + owner approval.
+guard under a single common flock. **Real docker run is code-blocked**
+(``MD08C4B_OPS_LAUNCHER_EXECUTION_BLOCKED=True``).
 
-Does not mount docker.sock. Does not touch Backend/Frontend/MD06 containers.
-Backend docker-exec ``collect-window`` remains blocked separately.
+Backup source must be explicit:
+  --backup-fixture PATH   synthetic MD08C4B_BACKUP_FIXTURE_V1 JSON, or
+  --use-systemctl-backup  live ``systemctl --user show`` (MiniPC only)
+
+Argv-only / blocked-execute paths never leave a residual lock (flock released
+on exit). Does not mount docker.sock. Backend docker-exec collect-window stays
+blocked separately.
 """
 from __future__ import annotations
 
@@ -16,7 +20,6 @@ import os
 from pathlib import Path
 import sys
 
-# Allow importing backend app modules when run from repo root offline tests.
 _REPO = Path(__file__).resolve().parents[1]
 _BACKEND = _REPO / "backend"
 if str(_BACKEND) not in sys.path:
@@ -26,17 +29,18 @@ from app.md08_c4b_oneshot import (  # noqa: E402
     MD08C4B_OPS_LAUNCHER_EXECUTION_BLOCKED,
     MountPlan,
     OneshotError,
-    acquire_run_lock,
+    assert_launch_identity,
     assert_ops_env_rejects_synthetic_mix,
     assert_ops_launcher_allowed,
     build_oneshot_launch_plan,
     docker_run_argv,
-    release_run_lock,
+    hold_common_launcher_flock,
+    load_backup_fixture,
     revalidate_pre_launch,
     validate_image_digest,
 )
 from app.md08_https_adapter import MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED  # noqa: E402
-from app.md08_md06_observation_writer import BackupGuardSnapshot  # noqa: E402
+from app.md08_md06_observation_writer import observe_backup_guard  # noqa: E402
 from app.md08_path_contracts import container_layout  # noqa: E402
 
 
@@ -68,14 +72,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--appsecret", required=True)
     parser.add_argument("--hard-timeout-seconds", type=float, default=60.0)
     parser.add_argument(
+        "--backup-fixture",
+        default="",
+        help="Explicit synthetic backup fixture JSON (0600)",
+    )
+    parser.add_argument(
+        "--use-systemctl-backup",
+        action="store_true",
+        help="Read live systemctl --user backup units (ops only)",
+    )
+    parser.add_argument(
         "--print-argv-only",
         action="store_true",
-        help="Validate + print docker argv; never execute (default for this PR)",
+        help="Validate + print docker argv; never execute",
     )
     parser.add_argument(
         "--allow-execute",
         action="store_true",
-        help="Attempt real docker run (still blocked by MD08C4B_OPS_LAUNCHER_EXECUTION_BLOCKED)",
+        help="Attempt real docker run (still blocked until C4-C)",
     )
     args = parser.parse_args(argv)
 
@@ -88,8 +102,10 @@ def main(argv: list[str] | None = None) -> int:
     if MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED is not False:
         print("MD08C4B_ERROR=MD08_C3_LIVE_HTTPS_CONSTANT_TAMPERED")
         return 1
+    if bool(args.backup_fixture) == bool(args.use_systemctl_backup):
+        print("MD08C4B_ERROR=MD08_C4B_BACKUP_SOURCE_REQUIRED")
+        return 2
 
-    lock_path: Path | None = None
     try:
         assert_ops_env_rejects_synthetic_mix(os.environ)
         digest = validate_image_digest(args.image_digest)
@@ -97,56 +113,46 @@ def main(argv: list[str] | None = None) -> int:
         from datetime import datetime, timezone
 
         now = datetime.now(timezone.utc)
-        # Offline Draft: quiet KNOWN backup placeholder for argv planning only.
-        # C4-C MiniPC must replace with observe_backup_guard(systemctl --user show).
-        backup = BackupGuardSnapshot(
-            timer_active=False,
-            service_active=False,
-            unit_file_state="disabled",
-            next_fire_at=None,
-            observed_at=now,
-            clarity="KNOWN",
-            imminent=False,
-        )
-        plan = build_oneshot_launch_plan(
-            image_digest=digest,
-            approval_id=args.approval_id,
-            mounts=mounts,
-            hard_timeout_seconds=args.hard_timeout_seconds,
-        )
-        snapshot = revalidate_pre_launch(
-            mounts=mounts,
-            now=now,
-            backup=backup,
-            run_budget_seconds=plan.run_budget_seconds,
-        )
-        lock_path = acquire_run_lock(mounts.host_md08_progress, plan.run_id)
-        argv = docker_run_argv(plan)
-        print(
-            "MD08C4B_STATUS=PLAN_READY "
-            f"RUN_ID={plan.run_id} "
-            f"SNAPSHOT={snapshot.generation.generation_id} "
-            f"BUDGET={plan.run_budget_seconds} "
-            f"OPS_BLOCKED={MD08C4B_OPS_LAUNCHER_EXECUTION_BLOCKED}"
-        )
-        if args.print_argv_only or not args.allow_execute:
-            print("MD08C4B_DOCKER_ARGV=" + " ".join(argv))
-            print("MD08C4B_STATUS=ARGV_ONLY_NO_EXEC")
-            return 0
-        # Real execution path — still fail-closed in this Draft.
-        assert_ops_launcher_allowed()
-        print("MD08C4B_ERROR=MD08_C4B_OPS_LAUNCHER_REACHED_EXEC")  # pragma: no cover
-        return 1
+        # Common flock held only for the critical section; always released.
+        with hold_common_launcher_flock(mounts.host_md08_progress):
+            if args.backup_fixture:
+                backup = load_backup_fixture(
+                    Path(args.backup_fixture).resolve(), now=now,
+                )
+            else:
+                backup = observe_backup_guard(now=now)
+            plan = build_oneshot_launch_plan(
+                image_digest=digest,
+                approval_id=args.approval_id,
+                mounts=mounts,
+                hard_timeout_seconds=args.hard_timeout_seconds,
+            )
+            assert_launch_identity(plan)
+            snapshot = revalidate_pre_launch(
+                mounts=mounts,
+                now=now,
+                backup=backup,
+                run_budget_seconds=plan.run_budget_seconds,
+            )
+            argv = docker_run_argv(plan)
+            print(
+                "MD08C4B_STATUS=PLAN_READY "
+                f"RUN_ID={plan.run_id} "
+                f"SNAPSHOT={snapshot.generation.generation_id} "
+                f"DIGEST={snapshot.generation.generation_id} "
+                f"BUDGET={plan.run_budget_seconds} "
+                f"OPS_BLOCKED={MD08C4B_OPS_LAUNCHER_EXECUTION_BLOCKED}"
+            )
+            if args.print_argv_only or not args.allow_execute:
+                print("MD08C4B_DOCKER_ARGV=" + " ".join(argv))
+                print("MD08C4B_STATUS=ARGV_ONLY_NO_EXEC")
+                return 0
+            assert_ops_launcher_allowed()
+            print("MD08C4B_ERROR=MD08_C4B_OPS_LAUNCHER_REACHED_EXEC")  # pragma: no cover
+            return 1
     except OneshotError as exc:
         print(f"MD08C4B_ERROR={exc}")
         return 1
-    finally:
-        if lock_path is not None and (args.print_argv_only or not args.allow_execute):
-            try:
-                release_run_lock(lock_path)
-            except OneshotError as exc:
-                print(f"MD08C4B_ERROR={exc}")
-                return 1
 
 
 if __name__ == "__main__":

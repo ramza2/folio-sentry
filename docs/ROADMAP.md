@@ -575,8 +575,8 @@ Figma Make 시안 승인 이후에만 `AGENTS.md`와 `docs/API_CONTRACT.md`를 �
 - [x] PR #61 merged `main@9a3b112`; post-merge CI **#445** 8/8 PASS — path contracts + complete RO generation + same-gen payloads + stdlib FS / linked refresh + ops-link + unknown ActiveState/SubState→UNCLEAR + systemd linked ExecStart + backup imminent/unknown block + `collect-window` docker-exec block — `docs/MD08C4A_RUNTIME_WIRING.md`.
 
 ## MD08C4-B dedicated oneshot collector (2026-12-04)
-- [ ] **Draft**: dedicated oneshot collector image/compose + PID1 entrypoint (reuse C1–C3) + host launcher (ops exec blocked) + same-snapshot/path-before-mutate + pre-launch backup/MD06/obs recheck + T1–T14 harness (Cloud cgroup N/A→C4-C) — `docs/MD08C4B_ONESHOT_COLLECTOR.md`. `MD08C4B_OPS_LAUNCHER_EXECUTION_BLOCKED=True`; LIVE_HTTPS=False; docker-exec collect-window still blocked.
-- [ ] **MD08C4-C/D**: MiniPC T1–T14 containment PASS + ActiveState/SubState matrix + launcher/HTTPS activation (separate approvals).
+- [ ] **Draft PR #62**: oneshot collector + PID1 entrypoint + host launcher (ops blocked) + ENTRYPOINT argv fix + common flock (no residual) + explicit backup fixture/systemctl + linked snapshot→worker gate + C4-A path-before-mutate + in-process harness; T1/T2/T3/T6 N/A Docker — `docs/MD08C4B_ONESHOT_COLLECTOR.md`. LIVE_HTTPS=False; docker-exec collect-window still blocked. Unit PASS ≠ containment PASS.
+- [ ] **MD08C4-C/D**: MiniPC T1–T14 Docker containment PASS + ActiveState/SubState matrix + launcher/HTTPS activation (separate approvals).
 
 ## MD08D owner long-history management UI (2026-12-03)
 - [x] Owner-only default-off management API + 한국어 UI: capability / plan preview / status; pilot 005930·AAPL 1Y; window·계획상 GET 추정(~8)·진행률·inserted/unchanged·coverage 미확정; command UI prepared but server-blocked pre-activation — `docs/MD08D_OWNER_HISTORY_MANAGEMENT.md`.
