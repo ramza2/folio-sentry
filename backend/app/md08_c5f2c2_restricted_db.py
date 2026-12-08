@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import os
+from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
@@ -145,7 +146,7 @@ SELECT md08_restricted.write_bar(
 """)
 
 
-def require_ci_restricted_session(session: Session) -> None:
+def require_ci_restricted_session(session: Session, *, socket_directory: Path | None = None) -> None:
     bind = session.get_bind()
     if bind.dialect.name != "postgresql":
         raise PriceBarStorageError("MD08_F2C2_POSTGRES_REQUIRED")
@@ -158,6 +159,10 @@ def require_ci_restricted_session(session: Session) -> None:
             or url is None or url.database != "folio_md08_c2_ci"
             or url.username != WORKER_ROLE):
         raise PriceBarStorageError("MD08_F2C2_LIVE_DB_ROLE_BLOCKED")
+    if socket_directory is not None and (not isinstance(socket_directory, Path)
+            or not socket_directory.is_absolute() or url.host != str(socket_directory)
+            or url.port != 5432 or url.query):
+        raise PriceBarStorageError("MD08_F2D3_DB_SOCKET_REQUIRED")
 
 
 def persist_restricted_reference_batch(
