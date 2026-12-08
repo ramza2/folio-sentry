@@ -229,6 +229,256 @@ def run_role_checks(db, admin_engine, ids):
     print("FOLIOSENTRY_MD08F2C2_RESTRICTED_SQL_AND_REPLAY_PASS")
 
 
+
+def collector_protocol_acceptance(conn, admin_engine, directory, ids, outer_deadline):
+    """One real HTTPS RAW GET over KIS relay + actual restricted PG transaction.
+
+    Test substitutions are confined to loopback dial/resolve and fixture CA.
+    The existing sealed permit, controller, lock order, linked snapshot,
+    request debit and commit/progress logic are used.
+    """
+    import hashlib
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import json
+    import ssl
+    from urllib.parse import parse_qs, urlsplit
+
+    from app import md08_c5f2b2_kis_relay as kis_relay
+    from app.md08_c5f2d3_protocol import (
+        ENV_INTEGRATION, FIXTURE_KEY, FIXTURE_SECRET, FIXTURE_TOKEN,
+        IsolatedWindowTlsTransport,
+    )
+    from app.md08_https_adapter import KIS_HOSTNAME
+    from app.md08_c4b_harness import QUIET, prepare_scratch_workspace, _fake_show, _valid_next_fires, _usec
+    from app.md08_c4b_oneshot import snapshot_digest, hold_common_launcher_flock
+    from app.md08_c5c2_host_admission import validate_host_admission, CLEANUP_RESERVE_SECONDS
+    from app.md08_md06_ops_refresh import refresh_projection_and_observation
+    from app.md08_collector_runtime import (
+        adopt_sealed_permit_in_process, build_ops_bundle, build_pilot_approval,
+        collect_one_window_ops, create_pilot_job, seal_supervisor_channel,
+    )
+    from app.md08_execution_safety import bind_raw_daily_request
+    from app.kis_readonly import KisCredentials
+    from app.kis_shared_state import ISSUE_MARKER
+
+    env = {
+        ENV_INTEGRATION: "yes",
+        "FOLIOSENTRY_MD08_C3_SYNTHETIC_INTEGRATION": "yes",
+        "FOLIOSENTRY_MD08_LONG_HISTORY_ENABLED": "yes",
+        "FOLIOSENTRY_MD08_NEW_TOKEN_ISSUE_ALLOWED": "no",
+        "FOLIOSENTRY_MD08_OPS_LIVE_HTTPS_APPROVED": "no",
+    }
+    with patch.dict(os.environ, env):
+        scratch, mounts, _ = prepare_scratch_workspace(directory, now=QUIET)
+        kr_next, us_next = _valid_next_fires(QUIET)
+        table = _fake_show(now=QUIET, kr_next=kr_next, us_next=us_next)
+        table["foliosentry-backup.timer"].update(
+            ActiveState="active", SubState="waiting", UnitFileState="enabled",
+            NextElapseUSecRealtime=_usec(QUIET + timedelta(hours=3)),
+        )
+        refresh_projection_and_observation(
+            source_config_dir=scratch / "config", projection_dir=mounts.host_md06_ro,
+            kis_shared_dir=mounts.host_kis_shared, lock_root=mounts.host_kis_shared,
+            show=lambda unit: table[unit], now=QUIET,
+        )
+        with hold_common_launcher_flock(mounts.host_md08_progress):
+            admission = validate_host_admission(
+                mounts=mounts, run_budget_seconds=80, show=lambda unit: table[unit],
+                wall_clock=lambda: QUIET, outer_deadline_monotonic=outer_deadline,
+            )
+        assert admission.deadline_monotonic <= outer_deadline
+        snap = admission.snapshot
+        approval = build_pilot_approval("synthetic-f2d3-approval")
+        bundle = build_ops_bundle(
+            md06_dir=mounts.host_kis_shared, progress_dir=mounts.host_md08_progress,
+            md06_schedule_dir=mounts.host_md06_ro, require_split_roots=True,
+            session_factory=lambda: Session(bind=conn), approval=approval,
+            allow_new_token=False, outbound_https=False, clock=lambda: QUIET,
+            expected_snapshot_digest=snapshot_digest(snap),
+            restricted_ci_persistence=True,
+        )
+        # Seed only a dummy cached token in the fresh scratch ledger.
+        # Token creation via HTTP is explicitly forbidden.
+        fingerprint = hashlib.sha256(FIXTURE_KEY.encode()).hexdigest()
+        with bundle.shared._lock():
+            state = bundle.shared._read(fingerprint)
+            stamp = time.time()
+            state.update(token=FIXTURE_TOKEN, expires_at=stamp+3600,
+                         last_token_attempt=stamp-120, last_clock=stamp,
+                         requests=[stamp-120])
+            bundle.shared._mark_token_attempt_once()
+            bundle.shared._write(state)
+        # Fixed quiet schedule clock for isolation; actual current UTC clock
+        # is used by the collector's storage quality checks and PostgreSQL.
+        target = datetime.now(timezone.utc).date() - timedelta(days=2)
+        job = create_pilot_job(bundle.progress, approval=approval, target_end=target)
+        with bundle.controller.execution_lock():
+            bundle.controller.start_or_resume_wait()
+        window = bundle.progress.current_window(KR)
+        assert window is not None
+        day = window.start
+        while day.weekday() >= 5:
+            day += timedelta(days=1)
+        assert day <= window.end
+        bound = bind_raw_daily_request(key=KR, exchange_mic="XKRX", window=window)
+        attempt_id = bundle.progress.current_attempt_id(KR)
+        observed_phases = []
+        handler_stage = "NOT_ENTERED"
+        payload = {"rt_cd": "0", "output2": [{
+            "stck_bsop_date": day.strftime("%Y%m%d"),
+            "stck_oprc": "100", "stck_hgpr": "110", "stck_lwpr": "90",
+            "stck_clpr": "105", "acml_vol": "123456",
+        }]}
+        cert, key_file = directory / "fixture-cert.pem", directory / "fixture-key.pem"
+        subprocess.run([
+            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", str(key_file), "-out", str(cert), "-days", "2",
+            "-subj", "/CN=" + KIS_HOSTNAME, "-addext", "subjectAltName=DNS:" + KIS_HOSTNAME,
+        ], check=True, capture_output=True, timeout=15)
+        context = ssl.create_default_context(cafile=str(cert))
+        server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server_context.load_cert_chain(str(cert), str(key_file))
+        names, requests, errors, relay_results = [], [], [], []
+        server_context.set_servername_callback(lambda sock, name, ctx: names.append(name))
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                nonlocal handler_stage
+                try:
+                    handler_stage = "REQUEST_BINDING"
+                    url = urlsplit(self.path)
+                    assert url.path == bound.path
+                    assert parse_qs(url.query, keep_blank_values=True) == {
+                        k: [v] for k, v in bound.params.items()
+                    }
+                    assert self.headers["Host"] == KIS_HOSTNAME + ":9443"
+                    assert self.headers["Authorization"] == "Bearer " + FIXTURE_TOKEN
+                    assert self.headers["tr_id"] == bound.tr_id
+                    # The controller records INTENT_RECORDED before HTTP;
+                    # REQUEST_ATTEMPTED is recorded on return/failure, not
+                    # while the provider is still responding.
+                    handler_stage = "DURABLE_DEBIT"
+                    ledger = json.loads((mounts.host_kis_shared / "kis-shared-state.json").read_text())
+                    assert len(ledger["requests"]) == 2
+                    handler_stage = "DURABLE_INTENT"
+                    progress = json.loads((mounts.host_md08_progress / state_filename).read_text())
+                    current = progress["instruments"][KR]
+                    assert progress["job"]["job_id"] == job.job_id
+                    assert current["http_intent_phase"] == "INTENT_RECORDED"
+                    assert current["http_intent_attempt_id"] == attempt_id
+                    assert current["http_intent_window_index"] == current["next_window_index"] == 0
+                    assert current["windows_done"] == 0
+                    observed_phases.append("INTENT_RECORDED")
+                    requests.append("GET")
+                    handler_stage = "RESPONSE"
+
+                    raw = json.dumps(payload).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    handler_stage = "RESPONSE_SENT"
+                except BaseException as exc:
+                    errors.append(exc)
+                    self.send_error(500)
+
+        # The progress filename is fixed by the existing store contract;
+        # discover through the exported constant (no private values printed).
+        from app import md08_progress_store
+        state_filename = md08_progress_store.STATE_FILE
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            server.timeout = 8
+            port = server.server_port
+            server.socket = server_context.wrap_socket(server.socket, server_side=True)
+            server_thread = threading.Thread(target=server.handle_request, daemon=True)
+            deadline = min(time.monotonic() + 20, admission.deadline_monotonic - CLEANUP_RESERVE_SECONDS)
+            kis = kis_relay.KisFixedRelay(directory=directory, deadline=deadline,
+                                         limits=RelayLimits(max_connections=1, idle_seconds=8))
+            def dial(ip, until):
+                assert ip == "127.0.0.1"
+                raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    raw.settimeout(min(2, until-time.monotonic()))
+                    raw.connect(("127.0.0.1", port))
+                    return raw
+                except BaseException:
+                    raw.close()
+                    raise
+            def serve():
+                try:
+                    relay_results.append(kis.serve_one())
+                except BaseException as exc:
+                    errors.append(exc)
+            with patch.object(kis_relay, "_require_live_gate", lambda: None), \
+                    patch.object(kis_relay, "_resolve_kis", lambda until: ("127.0.0.1",)), \
+                    patch.object(kis_relay, "_dial_kis", dial), \
+                    patch.object(kis_relay, "KIS_PORT", port):
+                with kis:
+                    server_thread.start()
+                    relay_thread = threading.Thread(target=serve, daemon=True)
+                    relay_thread.start()
+                    try:
+                        transport = IsolatedWindowTlsTransport(
+                            directory=directory, key=KR, window=window,
+                            deadline=deadline, context=context,
+                        )
+                        channel = seal_supervisor_channel(approval=approval, allow_synthetic=True)
+                        permit = adopt_sealed_permit_in_process(channel, approval=approval)
+                        original_persist = bundle.collector._persist_batch
+
+                        def observe_before_persist(bound, batch, *, now):
+                            # Existing collector must mark the same attempt
+                            # before writing anything. Do not mutate progress
+                            # or substitute the actual restricted persistence.
+                            current = json.loads((mounts.host_md08_progress / state_filename).read_text())["instruments"][KR]
+                            assert current["http_intent_phase"] == "REQUEST_ATTEMPTED"
+                            assert current["http_intent_attempt_id"] == attempt_id
+                            assert current["http_intent_window_index"] == current["next_window_index"] == 0
+                            assert current["windows_done"] == 0
+                            observed_phases.append("REQUEST_ATTEMPTED")
+                            return original_persist(bound, batch, now=now)
+
+                        with patch.object(bundle.collector, "_persist_batch", observe_before_persist):
+                            result = collect_one_window_ops(
+                                bundle, KR, credentials=KisCredentials(FIXTURE_KEY, FIXTURE_SECRET),
+                                supervisor_permit=permit, transport=transport,
+                            )
+                        assert observed_phases == ["INTENT_RECORDED", "REQUEST_ATTEMPTED"]
+                        assert result.progress.http_intent_phase == "NONE"
+
+                        assert (result.inserted, result.unchanged) == (1, 0)
+                        assert result.progress.windows_done == 1
+                        assert result.progress.job_id == job.job_id
+                        assert result.coverage_verified is False and result.history_end_proven is False
+                        assert (mounts.host_kis_shared / ISSUE_MARKER).is_file()
+                    except Exception:
+                        # Safe fixed fixture stages only; no tokens, SQL,
+                        # request headers, response body or exception details.
+                        print("MD08F2D3_FIXTURE_STAGE=" + handler_stage, flush=True)
+                        print("MD08F2D3_FIXTURE_PHASES=" + ",".join(observed_phases), flush=True)
+                        raise
+                    finally:
+                        relay_thread.join(22)
+                        server_thread.join(10)
+                    assert not relay_thread.is_alive() and not server_thread.is_alive()
+                    assert not errors, errors
+                    assert requests == ["GET"] and names == [KIS_HOSTNAME]
+                    assert len(relay_results) == 1 and relay_results[0].client_bytes > 0
+        with admin_engine.connect() as other:
+            stored = other.execute(text("""
+                SELECT price_basis, source, quality_status, is_final, source_observed_at, close
+                FROM public.price_bar WHERE instrument_id=:id AND session_date=:day
+            """), {"id": ids["005930"], "day": day}).one()
+            assert tuple(stored) == ("RAW", "KIS", "PARTIAL", False, None, Decimal("105"))
+        assert bundle.progress.load_progress(US).windows_done == 0
+    print("FOLIOSENTRY_MD08F2D3_COLLECTOR_TLS_DB_PROGRESS_PASS")
+
+
 def relay_acceptance(admin_engine, ids, password):
     # Real libpq authentication through the standard named Unix socket and
     # the existing common TCP relay. Only the CI test substitutes the live
@@ -244,9 +494,10 @@ def relay_acceptance(admin_engine, ids, password):
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             stream.write(password)
         assert secret.stat().st_mode & 0o777 == 0o600
+        outer_deadline = time.monotonic()+100
         obj = relay.PostgresFixedRelay(directory=root, pin=pin,
-                                       deadline=time.monotonic()+60,
-                                       limits=RelayLimits(max_connections=2, idle_seconds=10))
+                                       deadline=outer_deadline,
+                                       limits=RelayLimits(max_connections=3, idle_seconds=10))
         errors, results, dials = [], [], []
         def local_dial(_pin, deadline):
             dials.append(1)
@@ -260,7 +511,7 @@ def relay_acceptance(admin_engine, ids, password):
                 raise
         def serve():
             try:
-                for _ in range(2):
+                for _ in range(3):
                     results.append(obj.serve_one())
             except BaseException as exc:
                 errors.append(exc)
@@ -278,12 +529,14 @@ def relay_acceptance(admin_engine, ids, password):
                     with restricted_engine.connect() as conn:
                         with Session(bind=conn) as session:
                             run_role_checks(session, admin_engine, ids)
+                    with restricted_engine.connect() as conn:
+                        collector_protocol_acceptance(conn, admin_engine, root, ids, outer_deadline)
                 finally:
                     restricted_engine.dispose()
-                    worker.join(65)
+                    worker.join(105)
                 assert not worker.is_alive()
                 assert not errors, errors
-                assert len(results) == 2 and len(dials) == 2
+                assert len(results) == 3 and len(dials) == 3
                 assert all(r.client_bytes > 0 and r.upstream_bytes > 0 for r in results)
             assert not obj.path.exists()
     print("FOLIOSENTRY_MD08F2C2_LIBPQ_UNIX_RELAY_PASS")

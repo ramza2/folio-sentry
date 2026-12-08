@@ -147,3 +147,25 @@ def test_startup_exhausts_worker_budget():
     with pytest.raises(OneshotError, match="MD08_C5C2_WORKER_BUDGET_EXHAUSTED"):
         bounded_worker_timeout(requested=30, deadline_monotonic=180,
                                now_monotonic=150)
+
+
+@pytest.mark.parametrize("outer,expected", [(150.0, 150.0), (200.0, 180.0)])
+def test_host_admission_never_extends_outer_deadline(tmp_path, outer, expected):
+    mounts, table = _host(tmp_path)
+    admission = validate_host_admission(
+        mounts=mounts, run_budget_seconds=80.0, show=lambda u: table[u],
+        wall_clock=lambda: NOW, mono_clock=lambda: 100.0,
+        outer_deadline_monotonic=outer,
+    )
+    assert admission.deadline_monotonic == expected
+
+
+@pytest.mark.parametrize("outer", [130.0, float("nan"), True])
+def test_invalid_or_exhausted_outer_deadline_blocks_before_reads(tmp_path, outer):
+    mounts, _ = _host(tmp_path)
+    with pytest.raises(OneshotError, match="MD08_C5C2_(WORKER_BUDGET_EXHAUSTED|HOST_DEADLINE_INVALID)"):
+        validate_host_admission(
+            mounts=mounts, run_budget_seconds=80.0, show=lambda u: pytest.fail("systemctl read"),
+            wall_clock=lambda: NOW, mono_clock=lambda: 100.0,
+            outer_deadline_monotonic=outer,
+        )

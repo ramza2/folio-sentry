@@ -102,6 +102,7 @@ def validate_host_admission(
     show: SystemctlShowFn,
     wall_clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     mono_clock: Callable[[], float] = time.monotonic,
+    outer_deadline_monotonic: float | None = None,
 ) -> HostAdmission:
     """Read real KR/US/backup units after caller's common flock acquisition.
 
@@ -111,6 +112,15 @@ def validate_host_admission(
     """
     budget = validate_run_budget(run_budget_seconds)
     started = mono_clock()
+    if type(started) not in (int, float) or not math.isfinite(started):
+        raise OneshotError("MD08_C5C2_CLOCK_INVALID")
+    deadline = started + budget
+    if outer_deadline_monotonic is not None:
+        if (type(outer_deadline_monotonic) not in (int, float)
+                or not math.isfinite(outer_deadline_monotonic)):
+            raise OneshotError("MD08_C5C2_HOST_DEADLINE_INVALID")
+        deadline = min(deadline, outer_deadline_monotonic)
+        bounded_worker_timeout(requested=1.0, deadline_monotonic=deadline, now_monotonic=started)
     first = _aware(wall_clock())
     validated = validate_mount_plan(mounts)
     snap = load_linked_ops_snapshot(
@@ -173,9 +183,9 @@ def validate_host_admission(
     if not math.isfinite(finished) or finished < started or finished - started > HOST_ADMISSION_MAX_SECONDS:
         raise OneshotError("MD08_C5C2_HOST_ADMISSION_DEADLINE")
     bounded_worker_timeout(
-        requested=1.0, deadline_monotonic=started + budget, now_monotonic=finished,
+        requested=1.0, deadline_monotonic=deadline, now_monotonic=finished,
     )
     return HostAdmission(
-        snapshot=current, deadline_monotonic=started + budget,
+        snapshot=current, deadline_monotonic=deadline,
         elapsed_seconds=finished - started,
     )

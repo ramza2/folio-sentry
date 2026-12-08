@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import os
+from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
@@ -145,6 +146,25 @@ SELECT md08_restricted.write_bar(
 """)
 
 
+def require_ci_restricted_session(session: Session, *, socket_directory: Path | None = None) -> None:
+    bind = session.get_bind()
+    if bind.dialect.name != "postgresql":
+        raise PriceBarStorageError("MD08_F2C2_POSTGRES_REQUIRED")
+    # Keep this candidate strictly CI-only until a separate activation PR
+    # establishes approved role, pin, secret and supervisor contracts.
+    url = getattr(getattr(bind, "engine", bind), "url", None)
+    if (MD08_F2C2_LIVE_DB_ROLE_ACTIVATED is not False
+            or os.environ.get("GITHUB_ACTIONS") != "true"
+            or os.environ.get("FOLIOSENTRY_MD08F2C2_ISOLATED_DB_TEST") != "yes"
+            or url is None or url.database != "folio_md08_c2_ci"
+            or url.username != WORKER_ROLE):
+        raise PriceBarStorageError("MD08_F2C2_LIVE_DB_ROLE_BLOCKED")
+    if socket_directory is not None and (not isinstance(socket_directory, Path)
+            or not socket_directory.is_absolute() or url.host != str(socket_directory)
+            or url.port != 5432 or url.query):
+        raise PriceBarStorageError("MD08_F2D3_DB_SOCKET_REQUIRED")
+
+
 def persist_restricted_reference_batch(
     session: Session, bound: BoundPilotInstrument, batch: DailyBarBatch, *, now: datetime,
     allow_write: bool = False,
@@ -165,20 +185,9 @@ def persist_restricted_reference_batch(
             or batch.instrument != bound.identity or len(batch.bars) > 200):
         raise PriceBarStorageError("MD08_F2C2_PILOT_DENIED")
     bars = validate_reference_batch(batch, now=now)
+    require_ci_restricted_session(session)
     if not bars:
         return PriceBarWriteResult(0, 0)
-    bind = session.get_bind()
-    if bind.dialect.name != "postgresql":
-        raise PriceBarStorageError("MD08_F2C2_POSTGRES_REQUIRED")
-    # Keep this candidate strictly CI-only until a separate activation PR
-    # establishes approved role, pin, secret and supervisor contracts.
-    url = getattr(getattr(bind, "engine", bind), "url", None)
-    if (MD08_F2C2_LIVE_DB_ROLE_ACTIVATED is not False
-            or os.environ.get("GITHUB_ACTIONS") != "true"
-            or os.environ.get("FOLIOSENTRY_MD08F2C2_ISOLATED_DB_TEST") != "yes"
-            or url is None or url.database != "folio_md08_c2_ci"
-            or url.username != WORKER_ROLE):
-        raise PriceBarStorageError("MD08_F2C2_LIVE_DB_ROLE_BLOCKED")
     inserted = unchanged = 0
     try:
         with session.begin_nested():
