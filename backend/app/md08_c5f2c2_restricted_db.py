@@ -191,6 +191,7 @@ $body$
               AND w.instrument_key = p_key AND w.instrument_id = p_instrument
               AND w.window_start = p_start AND w.window_end = p_end
               AND w.expires_at > clock_timestamp()
+            FOR SHARE OF w
         )
     $body$""",
     """ALTER FUNCTION md08_restricted.scope_matches(text,uuid,uuid,text,uuid,date,date)
