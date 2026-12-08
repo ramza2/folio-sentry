@@ -61,8 +61,8 @@ CANDIDATE_SQL = (
         CHECK (target_end - target_start = 364),
         CHECK (window_start >= target_start AND window_end <= target_end
             AND window_end - window_start BETWEEN 0 AND 99
-            AND (window_start - target_start) % 100 = 0
-            AND window_end = least(window_start + 99, target_end))
+            AND (target_end - window_end) % 100 = 0
+            AND window_start = greatest(target_start, window_end - 99))
     )""",
     "REVOKE ALL ON TABLE md08_restricted.approved_window FROM PUBLIC",
     "GRANT SELECT, UPDATE (singleton) ON md08_restricted.approved_window TO folio_md08_definer",
@@ -178,6 +178,27 @@ $body$
     """ALTER FUNCTION md08_restricted.write_bar(
         text, uuid, date, numeric, numeric, numeric, numeric, numeric, timestamptz)
         OWNER TO folio_md08_definer""",
+    """CREATE FUNCTION md08_restricted.scope_matches(
+        p_approval text, p_job uuid, p_attempt uuid, p_key text,
+        p_instrument uuid, p_start date, p_end date
+    ) RETURNS boolean LANGUAGE sql SECURITY DEFINER
+    SET search_path = pg_catalog, pg_temp
+    AS $body$
+        SELECT EXISTS (
+            SELECT 1 FROM md08_restricted.approved_window w
+            WHERE w.singleton IS TRUE AND w.approval_id = p_approval
+              AND w.job_id = p_job AND w.attempt_id = p_attempt
+              AND w.instrument_key = p_key AND w.instrument_id = p_instrument
+              AND w.window_start = p_start AND w.window_end = p_end
+              AND w.expires_at > clock_timestamp()
+        )
+    $body$""",
+    """ALTER FUNCTION md08_restricted.scope_matches(text,uuid,uuid,text,uuid,date,date)
+        OWNER TO folio_md08_definer""",
+    """REVOKE ALL ON FUNCTION md08_restricted.scope_matches(text,uuid,uuid,text,uuid,date,date)
+        FROM PUBLIC""",
+    """GRANT EXECUTE ON FUNCTION md08_restricted.scope_matches(text,uuid,uuid,text,uuid,date,date)
+        TO folio_md08_writer""",
     "REVOKE CREATE ON SCHEMA md08_restricted FROM folio_md08_definer",
     """GRANT EXECUTE ON FUNCTION md08_restricted.write_bar(
         text, uuid, date, numeric, numeric, numeric, numeric, numeric, timestamptz)
@@ -210,6 +231,25 @@ def require_ci_restricted_session(session: Session, *, socket_directory: Path | 
             or not socket_directory.is_absolute() or url.host != str(socket_directory)
             or url.port != 5432 or url.query):
         raise PriceBarStorageError("MD08_F2D3_DB_SOCKET_REQUIRED")
+
+
+def require_approved_window(session: Session, *, approval_id: str, job_id: str,
+                            attempt_id: str, bound: BoundPilotInstrument, window) -> None:
+    """Read-only exact scope verdict. No permission to grant/extend a scope."""
+    require_ci_restricted_session(session)
+    try:
+        verdict = session.execute(text("""
+            SELECT md08_restricted.scope_matches(
+                CAST(:approval AS text), CAST(:job AS uuid), CAST(:attempt AS uuid),
+                CAST(:key AS text), CAST(:instrument AS uuid),
+                CAST(:start AS date), CAST(:end AS date))
+        """), {"approval": approval_id, "job": job_id, "attempt": attempt_id,
+                "key": bound.key, "instrument": bound.instrument_id,
+                "start": window.start, "end": window.end}).scalar_one()
+    except DBAPIError:
+        raise PriceBarStorageError("MD08_F2C2_DATABASE_FAILED") from None
+    if verdict is not True:
+        raise PriceBarStorageError("MD08_F2D4_WINDOW_DENIED")
 
 
 def persist_restricted_reference_batch(
