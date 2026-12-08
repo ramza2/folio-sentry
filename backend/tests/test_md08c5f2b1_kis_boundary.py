@@ -87,7 +87,7 @@ def endpoint():
             listener.close()
 
 
-def client(endpoint, context=None, seconds=2.5):
+def make_tls_connection(endpoint, context=None, seconds=2.5):
     return KisUnixHTTPSConnection(
         directory=endpoint[0], context=context, deadline=time.monotonic() + seconds,
     )
@@ -124,7 +124,7 @@ def test_actual_tls_http_exchange_and_fixed_sni(endpoint, tls_files):
     worker = threading.Thread(target=serve_tls, args=(endpoint[1], pair, errors, names),
                               kwargs={"respond": True}, daemon=True)
     worker.start()
-    conn = client(endpoint, ctx)
+    conn = make_tls_connection(endpoint, ctx)
     try:
         conn.request("GET", "/synthetic")
         assert conn.getresponse().read() == b"OK"
@@ -149,7 +149,7 @@ def test_actual_tls_rejects_invalid_identity(endpoint, tls_files, mode):
     errors, names = [], []
     worker = threading.Thread(target=serve_tls, args=(endpoint[1], pair, errors, names), daemon=True)
     worker.start()
-    conn = client(endpoint, ctx)
+    conn = make_tls_connection(endpoint, ctx)
     try:
         with pytest.raises(KisBoundaryError, match="MD08_F2B_TLS_CERTIFICATE_REJECTED"):
             conn.connect()
@@ -164,11 +164,11 @@ def test_actual_tls_rejects_invalid_identity(endpoint, tls_files, mode):
 def test_verification_cannot_be_disabled(endpoint):
     ctx = ssl._create_unverified_context()
     with pytest.raises(KisBoundaryError, match="MD08_F2B_TLS_VERIFICATION_REQUIRED"):
-        client(endpoint, ctx)
+        make_tls_connection(endpoint, ctx)
 
 
 def test_tunnel_and_mutated_endpoint_rejected(endpoint):
-    conn = client(endpoint)
+    conn = make_tls_connection(endpoint)
     with pytest.raises(KisBoundaryError, match="MD08_F2B_TUNNEL_FORBIDDEN"):
         conn.set_tunnel("example.invalid")
     conn.host = "example.invalid"
@@ -183,19 +183,19 @@ def test_non_socket_and_symlink_rejected(endpoint):
     sentinel.write_text("preserve")
     path.symlink_to(sentinel)
     with pytest.raises(KisBoundaryError, match="MD08_F2B_SOCKET_INVALID"):
-        client(endpoint)
+        make_tls_connection(endpoint)
     assert sentinel.read_text() == "preserve"
 
 
 def test_permission_change_rejected(endpoint):
-    conn = client(endpoint)
+    conn = make_tls_connection(endpoint)
     (endpoint[0] / "kis.sock").chmod(0o666)
     with pytest.raises(KisBoundaryError, match="MD08_F2B_SOCKET_INVALID"):
         conn.connect()
 
 
 def test_peer_uid_mismatch_before_tls(endpoint, monkeypatch):
-    conn = client(endpoint)
+    conn = make_tls_connection(endpoint)
     monkeypatch.setattr(boundary, "_peer_uid", lambda sock: os.geteuid() + 1)
     with pytest.raises(KisBoundaryError, match="MD08_F2B_PEER_OR_SOCKET_CHANGED"):
         conn.connect()
@@ -203,7 +203,7 @@ def test_peer_uid_mismatch_before_tls(endpoint, monkeypatch):
 
 
 def test_handshake_stall_is_bounded(endpoint):
-    conn = client(endpoint, seconds=0.3)
+    conn = make_tls_connection(endpoint, seconds=0.3)
     start = time.monotonic()
     # The listening socket exists but no TLS server answers.
     with pytest.raises(KisBoundaryError, match="MD08_F2B_CONNECT_DEADLINE"):
