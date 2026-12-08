@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import datetime
 import os
 from typing import Literal
+from uuid import UUID
 
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
@@ -157,6 +158,8 @@ def persist_restricted_reference_batch(
     if allow_write is not True:
         raise PriceBarStorageError("PRICE_BAR_WRITE_DISABLED")
     if (not isinstance(session, Session) or type(bound) is not BoundPilotInstrument
+            or not isinstance(bound.instrument_id, UUID)
+            or type(bound.target_span_days) is not int or bound.target_span_days != 365
             or not isinstance(batch, DailyBarBatch)
             or PILOT_DB_IDENTITIES.get(bound.key) != bound.identity
             or batch.instrument != bound.identity or len(batch.bars) > 200):
