@@ -421,6 +421,11 @@ def _execute_supervised_synthetic(
                 raise OneshotError("MD08_C5D_CONTAINER_STATE_INVALID")
             if _fingerprint(mounts) != pinned:
                 raise OneshotError("MD08_C5D_MOUNT_IDENTITY_CHANGED")
+            _verify_synthetic_credentials(mounts)
+            load_and_bind_linked_snapshot_for_worker(
+                projection_dir=mounts.host_md06_ro, kis_shared_dir=mounts.host_kis_shared,
+                now=now, run_budget_seconds=plan.run_budget_seconds, expected_digest=digest,
+            )
             # Bound the attached client; cleanup always targets a verified
             # ID, even when timeout leaves the daemon-side container alive.
             run = call(["start", "-a", cid], until=launch_deadline, cap=plan.run_budget_seconds)
