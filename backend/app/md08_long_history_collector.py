@@ -765,6 +765,7 @@ class Md08LongHistoryCollector:
         if type(restricted_ci_persistence) is not bool:
             raise CollectorError("MD08_F2D3_ISOLATED_FIXTURE_REQUIRED")
         self._restricted_ci = restricted_ci_persistence
+        self._restricted_deadline = None
         if self._restricted_ci:
             from app.md08_c5f2d3_protocol import require_fixture
             require_fixture()
@@ -914,6 +915,10 @@ class Md08LongHistoryCollector:
         # Fail closed if caller forgot to hold — nested hold_lock would REENTRY.
         if getattr(self._store, "_held_lock_fd", None) is None:
             raise CollectorError("MD08_C2_PROGRESS_HOLD_LOCK_REQUIRED")
+        if self._restricted_ci:
+            from app.md08_c5f2d3_protocol import require_fixture, require_time
+            require_fixture()
+            require_time(self._restricted_deadline)
         state = self._store.load_state()
         job = state.job
         if job.job_id != job_id:
@@ -981,11 +986,15 @@ class Md08LongHistoryCollector:
             require_fixture()
             if type(transport) is not IsolatedWindowTlsTransport:
                 raise CollectorError("MD08_F2D3_TRANSPORT_REQUIRED")
+            self._ctrl.require_lock_owner()
+            self._restricted_deadline = transport.deadline
             with self._session_factory() as session:
                 require_ci_restricted_session(session)
         # DB identity before any HTTP.
         bound = self._resolve_bound(key)
         window = self._require_current_window_matches_plan(key, bound)
+        if self._restricted_ci:
+            transport.assert_window(key, window)
         bind_raw_daily_request(
             key=key, exchange_mic=bound.identity.exchange_mic, window=window,
         )
