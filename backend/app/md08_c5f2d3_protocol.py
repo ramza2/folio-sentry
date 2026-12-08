@@ -64,6 +64,7 @@ class IsolatedWindowTlsTransport:
             raise CollectorError("MD08_F2D3_WINDOW_INVALID")
         self._bound = bind_raw_daily_request(key=key, exchange_mic=identity.exchange_mic, window=window)
         self._deadline = deadline
+        self._directory = directory
         self._attempted = False
 
         def factory(host, port, *, timeout):
@@ -79,6 +80,10 @@ class IsolatedWindowTlsTransport:
             connection_factory=factory, outbound_enabled=True,
             overall_timeout=min(10.0, require_time(deadline)),
         )
+
+    @property
+    def directory(self):
+        return self._directory
 
     @property
     def deadline(self):
