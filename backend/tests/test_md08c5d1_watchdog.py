@@ -574,6 +574,10 @@ def test_relay_lifecycle_under_watchdog(short_relay_parent, private_watchdog_reg
             assert pending.is_file()
             journal = json.loads(pending.read_text())
             assert journal["synthetic_relays"] is True
+            from app.md08_c5c2_host_admission import ENV_HOST_DEADLINE_MONOTONIC
+            deadlines = [float(v.split("=", 1)[1]) for v in args
+                         if v.startswith(ENV_HOST_DEADLINE_MONOTONIC + "=")]
+            assert len(deadlines) == 1 and 0 < deadlines[0]-time.monotonic() <= 80
             relay_dir = Path(journal["scratch"]) / "relay"
             assert set(p.name for p in relay_dir.iterdir()) == set(NAMES)
             evidence = json.loads((relay_dir.parent / "watchdog-relays.json").read_text())
@@ -675,3 +679,40 @@ def test_relay_startup_failure_blocks_create_and_preserves_pending(
     scratch = Path(json.loads(pending.read_text())["scratch"])
     assert not list((scratch / "relay").iterdir())
     assert json.loads((scratch / "watchdog-relay-cleanup.json").read_text())["cleanup_verified"]
+
+
+@pytest.mark.parametrize("blocked_at", [1, 2, 3])
+def test_relay_admission_rechecked_under_same_deadline(
+        short_relay_parent, private_watchdog_registry, monkeypatch, blocked_at):
+    original = watchdog.validate_host_admission
+    docker = Docker()
+    deadlines = []
+    pending = private_watchdog_registry / "pending.json"
+
+    def admit(**kwargs):
+        deadlines.append(kwargs["outer_deadline_monotonic"])
+        if len(deadlines) == blocked_at:
+            raise OneshotError("MD08_C5C2_HOST_PRIORITY_BLOCKED")
+        return original(**kwargs)
+
+    monkeypatch.setattr(watchdog, "validate_host_admission", admit)
+    result = execute_supervised_synthetic(
+        parent=short_relay_parent, image_id=IMAGE, expected_revision=REVISION,
+        run_id=RUN, runner=docker, synthetic_relays=True,
+    )
+    assert len(deadlines) == blocked_at and len(set(deadlines)) == 1
+    assert not any(c[0] == "start" for c in docker.commands)
+    assert result.reason != "PASS"
+    if blocked_at == 1:
+        assert not pending.exists()
+        assert not any(c[0] == "create" for c in docker.commands)
+    elif blocked_at == 2:
+        assert pending.exists() and not result.cleanup_verified
+        assert not any(c[0] == "create" for c in docker.commands)
+    else:
+        assert result.cleanup_verified and not pending.exists()
+        assert docker.removed
+    if blocked_at > 1:
+        scratch = Path(result.scratch)
+        assert not list((scratch / "relay").iterdir())
+        assert json.loads((scratch / "watchdog-relay-cleanup.json").read_text())["cleanup_verified"]
