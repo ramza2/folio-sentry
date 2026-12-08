@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tempfile
+import time
 
 import pytest
 
@@ -76,6 +78,7 @@ class Docker:
                     mounts.append({
                         "Type": "bind", "Source": fields["src"],
                         "Destination": fields["dst"], "RW": fields["readonly"] == "false",
+                        "Propagation": fields["bind-propagation"],
                     })
             self.item = {
                 "Id": CID, "Image": IMAGE,
@@ -541,3 +544,86 @@ def test_snapshot_invalidated_during_final_inspect_blocks_start(tmp_path):
     assert result.reason == "MD08_C4A_OPS_LINK_MISSING"
     assert result.cleanup_verified
     assert not any(c[0] == "start" for c in docker.commands)
+
+
+@pytest.fixture
+def short_relay_parent():
+    # sockaddr_un is at most 107 bytes. Preserve long-path failure policy.
+    with tempfile.TemporaryDirectory(prefix="fsd2-") as path:
+        yield Path(path)
+
+
+@pytest.mark.parametrize("fault", ["", "missing-marker", "unknown-create",
+                                    "wrong-relay-mount", "socket-replaced", "residual-query-fail"])
+def test_relay_lifecycle_under_watchdog(short_relay_parent, private_watchdog_registry, fault):
+    from app.md08_c5f2d2_relay_lifecycle import (
+        MOUNT_TARGET, NAMES, PROBE_MARKER, probe_synthetic_relays,
+    )
+
+    docker = Docker(fault if fault in ("unknown-create", "residual-query-fail") else "")
+    pending = private_watchdog_registry / "pending.json"
+    relay_dir = None
+    seen_pids = []
+    preserved = None
+
+    def runner(args, timeout):
+        nonlocal relay_dir, preserved
+        if args[0] == "create":
+            assert pending.is_file()
+            journal = json.loads(pending.read_text())
+            assert journal["synthetic_relays"] is True
+            relay_dir = Path(journal["scratch"]) / "relay"
+            assert set(p.name for p in relay_dir.iterdir()) == set(NAMES)
+            evidence = json.loads((relay_dir.parent / "watchdog-relays.json").read_text())
+            seen_pids.extend(item["pid"] for item in evidence["children"].values())
+            assert len(set(seen_pids)) == 2
+            assert all(Path(f"/proc/{pid}").exists() for pid in seen_pids)
+        result = docker(args, timeout)
+        if args[0] == "create" and fault == "wrong-relay-mount":
+            next(m for m in docker.item["Mounts"] if m["Destination"] == MOUNT_TARGET)["RW"] = True
+        if args[0] == "start":
+            assert pending.is_file()
+            probe_synthetic_relays(relay_dir, deadline=time.monotonic() + 5)
+            if fault == "socket-replaced":
+                # Replace an identified socket with a foreign file; never unlink it.
+                preserved = relay_dir / NAMES[0]
+                preserved.unlink()
+                preserved.write_text("foreign")
+            if fault != "missing-marker":
+                result = Docker.response(args, result.stdout + PROBE_MARKER + "\n")
+        return result
+
+    evidence = execute_supervised_synthetic(
+        parent=short_relay_parent, image_id=IMAGE, expected_revision=REVISION,
+        run_id=RUN, runner=runner, synthetic_relays=True,
+    )
+    assert relay_dir is not None
+    assert all(not Path(f"/proc/{pid}").exists() for pid in seen_pids)
+    relay_clean = json.loads((relay_dir.parent / "watchdog-relay-cleanup.json").read_text())["cleanup_verified"]
+    if fault == "socket-replaced":
+        assert preserved.read_text() == "foreign"
+        assert not relay_clean
+    else:
+        assert relay_clean
+        assert not list(relay_dir.iterdir())
+    if fault == "":
+        assert evidence.reason == "PASS" and evidence.cleanup_verified
+        assert not pending.exists()
+    elif fault in ("missing-marker", "wrong-relay-mount"):
+        assert evidence.reason != "PASS" and evidence.cleanup_verified
+        assert not pending.exists()
+    else:
+        assert evidence.reason != "PASS" and not evidence.cleanup_verified
+        assert pending.exists()
+    if fault in ("wrong-relay-mount", "unknown-create"):
+        assert not any(c[0] == "start" for c in docker.commands)
+
+
+def test_relay_mode_rejects_injected_clock_before_docker(short_relay_parent):
+    runner = Docker()
+    with pytest.raises(OneshotError, match="MD08_F2D2_CLOCK_DOMAIN_INVALID"):
+        execute_supervised_synthetic(
+            parent=short_relay_parent, image_id=IMAGE, expected_revision=REVISION,
+            run_id=RUN, runner=runner, synthetic_relays=True, mono_clock=lambda: 100.0,
+        )
+    assert not runner.commands
