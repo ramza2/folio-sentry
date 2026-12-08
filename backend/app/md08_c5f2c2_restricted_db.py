@@ -120,7 +120,7 @@ BEGIN
         RETURN false;
     END IF;
     RAISE EXCEPTION 'PRICE_BAR_CONFLICT_NEEDS_REVIEW';
-END
+END;
 $body$
 """,
     """REVOKE ALL ON FUNCTION md08_restricted.write_bar(
