@@ -753,6 +753,7 @@ class Md08LongHistoryCollector:
         stop_on_empty: bool = False,
         hooks: _PersistHooks | None = None,
         ops_path: bool = False,
+        restricted_ci_persistence: bool = False,
     ):
         validate_pilot_approval(approval)
         self._ctrl = controller
@@ -761,6 +762,14 @@ class Md08LongHistoryCollector:
         self._approval = approval
         self._session_factory = session_factory
         self._ops_path = bool(ops_path)
+        if type(restricted_ci_persistence) is not bool:
+            raise CollectorError("MD08_F2D3_ISOLATED_FIXTURE_REQUIRED")
+        self._restricted_ci = restricted_ci_persistence
+        if self._restricted_ci:
+            from app.md08_c5f2d3_protocol import require_fixture
+            require_fixture()
+            if not self._ops_path or session_factory is None or persist_batch is not None or empty_commit is not None:
+                raise CollectorError("MD08_F2D3_ISOLATED_FIXTURE_REQUIRED")
         if self._ops_path:
             # Ops path: session_factory only — FakeStore / arbitrary persist forbidden.
             if persist_batch is not None or empty_commit is not None:
@@ -808,6 +817,16 @@ class Md08LongHistoryCollector:
         session = self._session_factory()
         try:
             with session.begin():
+                if self._restricted_ci:
+                    from app.md08_c5f2c2_restricted_db import persist_restricted_reference_batch
+                    from app.md08_c5f2d3_protocol import require_fixture
+                    require_fixture()
+                    window = self._require_current_window_matches_plan(bound.key, bound)
+                    if any(not window.start <= bar.session_date <= window.end for bar in batch.bars):
+                        raise CollectorError("MD08_C2_DATE_OUT_OF_WINDOW")
+                    return persist_restricted_reference_batch(
+                        session, bound, batch, now=now, allow_write=True,
+                    )
                 revalidate_instrument_row(session, bound, for_update=True)
                 return insert_reference_daily_batch(
                     session, bound.instrument_id, batch, now=now, allow_write=True,
@@ -821,7 +840,14 @@ class Md08LongHistoryCollector:
         session = self._session_factory()
         try:
             with session.begin():
-                pass
+                if self._restricted_ci:
+                    from app.md08_c5f2d3_protocol import require_fixture
+                    from app.md08_c5f2c2_restricted_db import require_ci_restricted_session
+                    from sqlalchemy import text
+                    require_fixture()
+                    require_ci_restricted_session(session)
+                    # Actually open a restricted transaction for empty windows.
+                    session.execute(text("SELECT 1")).scalar_one()
         finally:
             session.close()
 
@@ -949,6 +975,14 @@ class Md08LongHistoryCollector:
                 raise CollectorError("MD08_C3_LIVE_ADAPTER_REQUIRED")
             require_synthetic_transport(transport)
 
+        if self._restricted_ci:
+            from app.md08_c5f2d3_protocol import require_fixture, IsolatedWindowTlsTransport
+            from app.md08_c5f2c2_restricted_db import require_ci_restricted_session
+            require_fixture()
+            if type(transport) is not IsolatedWindowTlsTransport:
+                raise CollectorError("MD08_F2D3_TRANSPORT_REQUIRED")
+            with self._session_factory() as session:
+                require_ci_restricted_session(session)
         # DB identity before any HTTP.
         bound = self._resolve_bound(key)
         window = self._require_current_window_matches_plan(key, bound)
