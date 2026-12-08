@@ -299,6 +299,11 @@ jobs:
             echo "FOLIOSENTRY_MD08C3_NOT_PRESENT_PRE_MERGE"
           fi
 
+      - name: MD08C5-F2-C2 least privilege and libpq Unix relay (isolated PostgreSQL)
+        env:
+          FOLIOSENTRY_MD08F2C2_ISOLATED_DB_TEST: "yes"
+        run: python scripts/test_md08f2c2_restricted_db_isolated_ci.py
+
   deploy01-production-config:
     needs: changes
     if: ${{ needs.changes.outputs['deploy01-production-config'] == 'true' }}
