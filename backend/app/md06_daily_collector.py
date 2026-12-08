@@ -21,19 +21,20 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.database import get_engine
-from app.kis_readonly import KisCredentials, KisReadOnlyDailyProvider
+from app.kis_readonly import KisCredentials, KisReadOnlyDailyProvider, KisReadOnlyError
 from app.kis_shared_state import (
     KisSharedState, TokenReadiness,
     TOKEN_USABLE, TOKEN_ISSUABLE, TOKEN_ISSUE_GAP_ACTIVE,
 )
-from app.market_data import DailyBarBatch, InstrumentIdentity
+from app.market_data import DailyBarBatch, InstrumentIdentity, MarketDataContractError
 from app.portfolio_models import Instrument, TrackedInstrument
 from app.price_models import PriceBar
-from app.price_repository import insert_reference_daily_batch
-from app.price_quality import validate_reference_batch
+from app.price_repository import insert_reference_daily_batch, PriceBarStorageError
+from app.price_quality import validate_reference_batch, PriceBarQualityError
 
 MAX_TARGETS = 15
 AUTO_REQUEST_CAP = 40
@@ -49,6 +50,40 @@ READY_CODES = frozenset({TOKEN_USABLE, TOKEN_ISSUABLE})
 
 class CollectionError(RuntimeError):
     """Static failure code."""
+
+
+# Only locally defined labels cross the CLI/log boundary. Never stringify an
+# exception, inspect its cause/response, or emit dynamic type names.
+_TOKEN_CODES = frozenset({
+    "KIS_SHARED_TOKEN_MISSING_ISSUE_DENIED", "KIS_SHARED_TOKEN_ISSUE_TOO_SOON",
+    "KIS_SHARED_TOKEN_REPLY_INVALID", "KIS_SHARED_TOKEN_REQUEST_FAILED",
+    "KIS_TOKEN_REFRESH_TOO_SOON", "KIS_TOKEN_RESPONSE_INVALID",
+})
+_LIMIT_CODES = frozenset({
+    "KIS_SHARED_DAILY_CAP", "KIS_SHARED_QUOTE_RATE_LIMIT",
+    "KIS_PROCESS_REQUEST_CAP", "KIS_RATE_LIMIT",
+})
+
+
+def failure_reason(exc):
+    code = exc.args[0] if len(exc.args) == 1 and type(exc.args[0]) is str else None
+    if isinstance(exc, KisReadOnlyError):
+        if code in _TOKEN_CODES:
+            return "TOKEN"
+        if code in _LIMIT_CODES:
+            return "RATE_LIMIT"
+        return "KIS_ERROR"
+    if isinstance(exc, MarketDataContractError):
+        return "DATA_CONTRACT"
+    if isinstance(exc, PriceBarQualityError):
+        return "QUALITY"
+    if isinstance(exc, PriceBarStorageError):
+        return "PRICE_CONFLICT" if code == "PRICE_BAR_CONFLICT_NEEDS_REVIEW" else "STORAGE"
+    if isinstance(exc, SQLAlchemyError):
+        return "DB_ERROR"
+    if isinstance(exc, CollectionError):
+        return "COLLECTION_GUARD"
+    return "UNKNOWN"
 
 
 @dataclass(frozen=True)
@@ -216,7 +251,7 @@ def store_batch(engine, target: Target, batch: DailyBarBatch, now: datetime):
 
 def run_collection(market, *, clock, list_targets, provider_factory, store,
                    state_dir, sleep=time.sleep, token_readiness=None,
-                   max_defer_seconds=MAX_DEFER_SECONDS):
+                   max_defer_seconds=MAX_DEFER_SECONDS, on_failure=None):
     """Dependency-injected bounded runner. Failure stops remaining requests."""
     window = collection_window(market, clock())
     if window is None:
@@ -254,29 +289,40 @@ def run_collection(market, *, clock, list_targets, provider_factory, store,
         if reserved is not True:
             return reserved, 0, 0, 0, 0
         attempts = inserted = unchanged = empty = 0
+        stage = "PROVIDER_INIT"
         try:
             provider = provider_factory()
             for target in targets:
+                stage = "WINDOW"
                 if attempts:
                     sleep(2.0)
                 if collection_window(market, clock()) != window:
                     raise CollectionError("MD06_WINDOW_CHANGED")
                 attempts += 1
+                stage = "FETCH"
                 batch = provider.fetch_daily(target.identity, start, end, "RAW")
+                stage = "BATCH_CONTRACT"
                 if not isinstance(batch, DailyBarBatch) or batch.instrument != target.identity:
                     raise CollectionError("MD06_BATCH_IDENTITY_MISMATCH")
                 if any(not start <= bar.session_date <= end for bar in batch.bars):
                     raise CollectionError("MD06_BATCH_DATE_OUT_OF_WINDOW")
+                stage = "QUALITY"
                 now = clock()
                 validate_reference_batch(batch, now=now)
                 if not batch.bars:
                     empty += 1
                     continue
+                stage = "STORE"
                 result = store(target, batch, now)
                 inserted += result.inserted
                 unchanged += result.unchanged
-        except Exception:
-            # No exception payload, instrument, provider body or credentials.
+        except Exception as exc:
+            # Diagnostics are optional and cannot alter the fail-closed result.
+            if on_failure is not None:
+                try:
+                    on_failure(stage, failure_reason(exc))
+                except Exception:
+                    pass
             return "STOPPED_ON_ERROR", attempts, inserted, unchanged, empty
         return "COMPLETE", attempts, inserted, unchanged, empty
 
@@ -314,12 +360,18 @@ def main(argv=None):
                 creds, live_enabled=True, shared_state=shared,
                 allow_shared_token_issue=allow_new_token,
             )
+        failures = []
         status, attempts, inserted, unchanged, empty = run_collection(
             args.market, clock=clock, list_targets=lambda market: load_targets(engine, market),
             provider_factory=provider_factory, store=lambda t,b,n: store_batch(engine,t,b,n),
             state_dir=state_dir, token_readiness=token_readiness,
+            on_failure=lambda stage, reason: failures.append((stage, reason)),
         )
         print(f"MD06_STATUS={status} ATTEMPTS={attempts} INSERTED={inserted} UNCHANGED={unchanged} EMPTY={empty}")
+        if (status == "STOPPED_ON_ERROR" and failures
+                and os.getenv("FOLIOSENTRY_MD06_SAFE_DIAGNOSTICS") == "yes"):
+            stage, reason = failures[0]
+            print(f"MD06_FAILURE_STAGE={stage} MD06_FAILURE_REASON={reason}")
         return 1 if status == "STOPPED_ON_ERROR" else 0
     except Exception:
         print("MD06_PREFLIGHT_OR_STATE_FAILED")
