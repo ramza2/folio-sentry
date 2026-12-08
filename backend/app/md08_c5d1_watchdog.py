@@ -31,6 +31,9 @@ from app.md08_c4b_harness import (
 )
 from app.md08_c5c2_host_admission import CLEANUP_RESERVE_SECONDS
 from app.md08_https_adapter import MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED
+from app.md08_c5f2d2_relay_lifecycle import (
+    ENV_SYNTHETIC_RELAY_PROBE, MOUNT_TARGET, PROBE_MARKER, RelayChildren, RelayError,
+)
 
 _CID = re.compile(r"^[0-9a-f]{64}$")
 _REV = re.compile(r"^[0-9a-f]{40}$")
@@ -140,7 +143,7 @@ def _container_identity(item: dict, plan, cid: str) -> None:
         raise OneshotError("MD08_C5D_CONTAINER_IDENTITY_MISMATCH")
 
 
-def _assert_container_policy(item: dict, plan) -> None:
+def _assert_container_policy(item: dict, plan, *, relay_dir: Path | None = None) -> None:
     host = _inspect_mapping(item.get("HostConfig"))
     config = _inspect_mapping(item.get("Config"))
     restart = _inspect_mapping(host.get("RestartPolicy"))
@@ -160,6 +163,8 @@ def _assert_container_policy(item: dict, plan) -> None:
         str(m.container_kis_appkey): (str(m.host_kis_appkey), False),
         str(m.container_kis_appsecret): (str(m.host_kis_appsecret), False),
     }
+    if relay_dir is not None:
+        expected[MOUNT_TARGET] = (str(relay_dir), False)
     actual = {}
     mounts = item.get("Mounts")
     if not isinstance(mounts, list):
@@ -173,6 +178,8 @@ def _assert_container_policy(item: dict, plan) -> None:
             continue
         if (mount.get("Type") != "bind" or dest in actual
                 or type(mount.get("RW")) is not bool):
+            raise OneshotError("MD08_C5D_CONTAINER_MOUNT_MISMATCH")
+        if dest == MOUNT_TARGET and (relay_dir is None or mount.get("Propagation") != "rprivate"):
             raise OneshotError("MD08_C5D_CONTAINER_MOUNT_MISMATCH")
         actual[dest] = (mount.get("Source"), mount.get("RW"))
     if actual != expected:
@@ -212,6 +219,7 @@ def execute_supervised_synthetic(
     *, parent: Path, image_id: str, expected_revision: str, run_id: str,
     hard_timeout_seconds: float = 30.0, now: datetime = QUIET,
     runner: Callable = _local_run, mono_clock: Callable[[], float] = time.monotonic,
+    synthetic_relays: bool = False,
 ) -> WatchdogEvidence:
     """Hold a per-user registry flock before scratch setup through cleanup.
 
@@ -219,6 +227,11 @@ def execute_supervised_synthetic(
     run through this supervisor, even with another run ID or scratch parent.
     Registry is separately provisioned, never implicitly created or repaired.
     """
+    if type(synthetic_relays) is not bool:
+        raise OneshotError("MD08_F2D2_SYNTHETIC_FLAG_INVALID")
+    # Actual child clocks must share the real host monotonic domain.
+    if synthetic_relays and mono_clock is not time.monotonic:
+        raise OneshotError("MD08_F2D2_CLOCK_DOMAIN_INVALID")
     started = mono_clock()
     budget = estimate_run_budget_seconds(hard_timeout_seconds)
     if type(started) not in (int, float) or not math.isfinite(started):
@@ -235,7 +248,7 @@ def execute_supervised_synthetic(
             parent=parent, image_id=image_id, expected_revision=expected_revision,
             run_id=run_id, hard_timeout_seconds=hard_timeout_seconds, now=now,
             runner=runner, mono_clock=mono_clock, started=started,
-            deadline=started + budget, pending=pending,
+            deadline=started + budget, pending=pending, synthetic_relays=synthetic_relays,
         )
 
 
@@ -243,6 +256,7 @@ def _execute_supervised_synthetic(
     *, parent: Path, image_id: str, expected_revision: str, run_id: str,
     hard_timeout_seconds: float, now: datetime, runner: Callable,
     mono_clock: Callable[[], float], started: float, deadline: float, pending: Path,
+    synthetic_relays: bool = False,
 ) -> WatchdogEvidence:
     """Create a fresh scratch workspace and supervise one synthetic worker.
 
@@ -271,6 +285,8 @@ def _execute_supervised_synthetic(
     reason = "MD08_C5D_NOT_STARTED"
     launch_deadline = deadline - CLEANUP_RESERVE_SECONDS
     pending_identity = None
+    relays = None
+    relay_dir = root / "relay" if synthetic_relays else None
     # A fresh workspace cannot bypass a prior uncertain create for the
     # same run ID in this private parent. Never delete this journal here.
     intent = parent / f"md08c5d1-{run_id}.intent.json"
@@ -379,6 +395,16 @@ def _execute_supervised_synthetic(
             )
             # Separate create/start; the known ID is retained even if the
             # attached client is killed. No --rm or remote image pull.
+            if relay_dir is not None:
+                # The new directory is inside the fresh scratch root only.
+                # No comma/newline/quote or Docker socket aliases in mount argv.
+                if any(c in str(relay_dir) for c in (",", "\n", "\r", "\x00", '"')) or "docker.sock" in str(relay_dir):
+                    raise OneshotError("MD08_F2D2_MOUNT_INVALID")
+                image_index = argv.index(image_id)
+                argv[image_index:image_index] = [
+                    "--mount", f"type=bind,src={relay_dir},dst={MOUNT_TARGET},readonly=true,bind-propagation=rprivate",
+                    "-e", f"{ENV_SYNTHETIC_RELAY_PROBE}=yes",
+                ]
             create_args = ["create", "--pull=never", "--init=false"] + [
                 x for x in argv[2:] if x != "--rm"
             ]
@@ -394,15 +420,28 @@ def _execute_supervised_synthetic(
             _write_once(pending, {"schema": "MD08C5D2_PENDING_V1",
                                   "run_id": run_id, "image_id": image_id,
                                   "name": plan.container_name,
-                                  "revision": expected_revision, "scratch": str(root)})
+                                  "revision": expected_revision, "scratch": str(root),
+                                  "synthetic_relays": synthetic_relays})
             info = pending.lstat()
             pending_identity = (info.st_dev, info.st_ino)
+            if relay_dir is not None:
+                require_time(launch_deadline)
+                relay_dir.mkdir(mode=0o700)
+                relays = RelayChildren(relay_dir, deadline=launch_deadline)
+                relays.start()
+                _write_once(root / "watchdog-relays.json", {
+                    "run_id": run_id,
+                    "children": {name: {"pid": proc.pid, "socket": list(relays.identities[name])}
+                                 for name, proc in relays.children.items()},
+                })
+                relays.assert_ready()
+                require_time(launch_deadline)
             checked(create_args, until=launch_deadline)
             if cid is None:
                 raise OneshotError("MD08_C5D_CREATE_ID_UNKNOWN")
             item = inspect(cid, until=launch_deadline)
             _container_identity(item, plan, cid)
-            _assert_container_policy(item, plan)
+            _assert_container_policy(item, plan, relay_dir=relay_dir)
             if _container_state(item)["Status"] != "created":
                 raise OneshotError("MD08_C5D_CONTAINER_STATE_INVALID")
             if _fingerprint(mounts) != pinned:
@@ -416,7 +455,7 @@ def _execute_supervised_synthetic(
             # work. A changed identity/policy/state cannot reach start.
             item = inspect(cid, until=launch_deadline)
             _container_identity(item, plan, cid)
-            _assert_container_policy(item, plan)
+            _assert_container_policy(item, plan, relay_dir=relay_dir)
             if _container_state(item)["Status"] != "created":
                 raise OneshotError("MD08_C5D_CONTAINER_STATE_INVALID")
             if _fingerprint(mounts) != pinned:
@@ -428,6 +467,8 @@ def _execute_supervised_synthetic(
             )
             # Bound the attached client; cleanup always targets a verified
             # ID, even when timeout leaves the daemon-side container alive.
+            if relays is not None:
+                relays.assert_ready()
             run = call(["start", "-a", cid], until=launch_deadline, cap=plan.run_budget_seconds)
             exit_code = run.returncode
             outcome = any(line.startswith("MD08C3_STATUS=EMPTY_ADVANCED_UNVERIFIED ")
@@ -435,13 +476,16 @@ def _execute_supervised_synthetic(
                           for line in (run.stdout or "").splitlines())
             item = inspect(cid, until=launch_deadline)
             _container_identity(item, plan, cid)
-            _assert_container_policy(item, plan)
+            _assert_container_policy(item, plan, relay_dir=relay_dir)
             state = _container_state(item)
             if (state["Status"] != "exited" or type(state.get("ExitCode")) is not int
                     or state.get("ExitCode") != exit_code):
                 raise OneshotError("MD08_C5D_CONTAINER_EXIT_UNVERIFIED")
+            if relays is not None:
+                relays.assert_ready()
+                outcome = outcome and PROBE_MARKER in (run.stdout or "").splitlines()
             reason = "PASS" if exit_code == 0 and outcome else "MD08_C5D_WORKER_FAILED"
-        except OneshotError as exc:
+        except (OneshotError, RelayError) as exc:
             reason = str(exc)
         except OSError:
             reason = "MD08_C5D_LOCAL_IO_FAILED"
@@ -463,6 +507,16 @@ def _execute_supervised_synthetic(
                     cleanup = True
                 except (OneshotError, OSError):
                     reason = "MD08_C5D_CLEANUP_REVIEW_REQUIRED"
+            if relays is not None:
+                relay_clean = relays.close(deadline=deadline)
+                if not relay_clean:
+                    cleanup = False
+                    reason = "MD08_C5D_CLEANUP_REVIEW_REQUIRED"
+                # No create ID is NOT proof no container was created.
+                # Preserve pending even on verified relay-only teardown.
+                _write_once(root / "watchdog-relay-cleanup.json", {
+                    "run_id": run_id, "cleanup_verified": relay_clean,
+                })
             try:
                 require_time(deadline)
             except OneshotError:
