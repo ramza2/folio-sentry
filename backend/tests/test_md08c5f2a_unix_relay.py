@@ -239,3 +239,43 @@ def test_stream_absolute_deadline_precedes_idle_budget(private_dir):
     finally:
         upstream.close()
         peer.close()
+
+
+def test_concurrent_serve_and_close_rejected(private_dir):
+    upstream, peer = socket.socketpair()
+    ready, release = threading.Event(), threading.Event()
+    errors = []
+
+    def factory(_):
+        ready.set()
+        if not release.wait(1):
+            raise RuntimeError("test release missing")
+        return upstream
+
+    def serve(server):
+        try:
+            server.serve_one(factory)
+        except Exception as exc:
+            errors.append(exc)
+
+    try:
+        with relay(private_dir) as server, connect(server) as client:
+            worker = threading.Thread(target=serve, args=(server,), daemon=True)
+            worker.start()
+            try:
+                assert ready.wait(1)
+                with pytest.raises(RelayError, match="MD08_F2A_CONCURRENT_SERVE_FORBIDDEN"):
+                    server.serve_one(lambda _: pytest.fail("second factory"))
+                with pytest.raises(RelayError, match="MD08_F2A_CLOSE_WHILE_SERVING"):
+                    server.close()
+                assert server.path.exists()
+            finally:
+                client.shutdown(socket.SHUT_WR)
+                peer.shutdown(socket.SHUT_WR)
+                release.set()
+                worker.join(2)
+            assert not worker.is_alive()
+            assert not errors
+    finally:
+        upstream.close()
+        peer.close()
