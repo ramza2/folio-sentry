@@ -15,6 +15,7 @@ import select
 import socket
 import stat
 import struct
+import threading
 import time
 from typing import Callable
 
@@ -164,6 +165,7 @@ class SyntheticUnixRelay:
         self._bytes = 0
         self._failed = False
         self._used = False
+        self._serving = threading.Lock()
 
     def _check_directory(self) -> None:
         if _directory_identity(self.path.parent) != self._directory_id:
@@ -205,6 +207,14 @@ class SyntheticUnixRelay:
             raise RelayError("MD08_F2A_BIND_FAILED") from None
 
     def serve_one(self, upstream_factory: Callable[[float], socket.socket]) -> RelayResult:
+        if not self._serving.acquire(blocking=False):
+            raise RelayError("MD08_F2A_CONCURRENT_SERVE_FORBIDDEN")
+        try:
+            return self._serve_one(upstream_factory)
+        finally:
+            self._serving.release()
+
+    def _serve_one(self, upstream_factory: Callable[[float], socket.socket]) -> RelayResult:
         if self._failed or self._listener is None:
             raise RelayError("MD08_F2A_RELAY_UNAVAILABLE")
         if self._attempts >= self._limits.max_connections:
@@ -248,6 +258,14 @@ class SyntheticUnixRelay:
                 upstream.close()
 
     def close(self) -> None:
+        if not self._serving.acquire(blocking=False):
+            raise RelayError("MD08_F2A_CLOSE_WHILE_SERVING")
+        try:
+            self._close()
+        finally:
+            self._serving.release()
+
+    def _close(self) -> None:
         if self._listener is not None:
             self._listener.close()
             self._listener = None
