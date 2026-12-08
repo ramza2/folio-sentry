@@ -20,11 +20,13 @@ import threading
 import time
 
 from app.md08_c5f2a_unix_relay import (
-    RelayError, RelayLimits, SyntheticUnixRelay, _directory_identity,
+    RelayError, RelayLimits, SyntheticUnixRelay, _directory_identity, _peer_uid,
 )
 
 NAMES = ("kis.sock", ".s.PGSQL.5432")
 MOUNT_TARGET = "/run/md08-relays"
+ENV_SYNTHETIC_RELAY_PROBE = "FOLIOSENTRY_MD08_F2D2_SYNTHETIC_RELAY_PROBE"
+PROBE_MARKER = "MD08C4B_STATUS=F2D2_SYNTHETIC_RELAY_PROBE_PASS"
 REQUEST = b"MD08_SYNTHETIC_PROBE"
 RESPONSE = b"MD08_SYNTHETIC_OK"
 MODULE = "app.md08_c5f2d2_relay_lifecycle"
@@ -90,6 +92,37 @@ def _child(directory, name, deadline, parent, ready_fd):
         # fixture is not restarted and never accepts another connection.
         while True:
             time.sleep(min(0.1, _remaining(deadline)))
+
+
+def probe_synthetic_relays(directory: Path, *, deadline: float) -> None:
+    """Fixed synthetic request, no TLS, DB protocol or credentials."""
+    directory_id = _directory_identity(directory)
+    if set(p.name for p in directory.iterdir()) != set(NAMES):
+        raise RelayError("MD08_F2D2_DIRECTORY_CHANGED")
+    for name in NAMES:
+        path = directory / name
+        pinned = _identity(path)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(min(3, _remaining(deadline)))
+            conn.connect(str(path))
+            if (_peer_uid(conn) != os.geteuid() or _identity(path) != pinned
+                    or _directory_identity(directory) != directory_id):
+                raise RelayError("MD08_F2D2_CHILD_OR_SOCKET_CHANGED")
+            conn.settimeout(min(3, _remaining(deadline)))
+            conn.sendall(REQUEST)
+            conn.shutdown(socket.SHUT_WR)
+            data = bytearray()
+            while True:
+                conn.settimeout(min(3, _remaining(deadline)))
+                part = conn.recv(len(RESPONSE) + 1 - len(data))
+                if not part:
+                    break
+                data.extend(part)
+                if len(data) > len(RESPONSE):
+                    raise RelayError("MD08_F2D2_PROBE_FAILED")
+            if data != RESPONSE:
+                raise RelayError("MD08_F2D2_PROBE_FAILED")
+            _remaining(deadline)
 
 
 class RelayChildren:
@@ -183,7 +216,14 @@ class RelayChildren:
                 if proc.poll() is None:
                     clean = False
             except (OSError, RelayError, subprocess.TimeoutExpired):
+                # Even if the wait budget expired, attempt to stop our own
+                # still-live child; do not claim verified reap/cleanup.
                 clean = False
+                try:
+                    if proc.poll() is None:
+                        proc.kill()
+                except OSError:
+                    pass
         if not clean:
             return False
         try:
