@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
 from pathlib import Path
 import socket
 import subprocess
@@ -167,6 +166,7 @@ class KisFixedRelay(SyntheticUnixRelay):
         return _dial_kis(self._selected_ip, connect_deadline)
 
     def _validate_upstream(self, upstream: socket.socket) -> None:
+        _require_live_gate()
         if (not isinstance(upstream, socket.socket) or upstream.family != socket.AF_INET
                 or upstream.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM
                 or self._selected_ip is None
