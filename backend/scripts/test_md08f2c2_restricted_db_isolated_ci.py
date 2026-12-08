@@ -143,7 +143,7 @@ def install_fixture_scope(admin_engine, *, approval, job, attempt, key, instrume
 
 def run_role_checks(db, admin_engine, ids):
     now = datetime.now(timezone.utc)
-    day = (now - timedelta(days=3)).date()
+    day = (now - timedelta(days=10)).date()
     while day.weekday() >= 5:
         day -= timedelta(days=1)
     new_day = day - timedelta(days=1)
@@ -606,8 +606,18 @@ def relay_acceptance(admin_engine, ids, password):
                     with restricted_engine.connect() as conn:
                         with Session(bind=conn) as session:
                             run_role_checks(session, admin_engine, ids)
-                    with restricted_engine.connect() as conn:
-                        collector_protocol_acceptance(conn, admin_engine, root, ids, outer_deadline)
+                    from app.md08_c5f2d4_worker_db import open_ci_worker_connection
+                    from app.md08_c5f2d3_protocol import ENV_INTEGRATION
+                    with patch.dict(os.environ, {
+                        ENV_INTEGRATION: "yes",
+                        "FOLIOSENTRY_MD08_C3_SYNTHETIC_INTEGRATION": "yes",
+                        "FOLIOSENTRY_MD08_OPS_LIVE_HTTPS_APPROVED": "no",
+                    }):
+                        with open_ci_worker_connection(
+                            directory=root, secret_directory=root, deadline=outer_deadline,
+                        ) as conn:
+                            collector_protocol_acceptance(conn, admin_engine, root, ids, outer_deadline)
+                    print("FOLIOSENTRY_MD08F2D4_WORKER_SECRET_UNIX_DB_PASS")
                 finally:
                     restricted_engine.dispose()
                     worker.join(105)
