@@ -166,6 +166,7 @@ def main(argv: list[str] | None = None) -> int:
     relay_probe = os.environ.get(ENV_SYNTHETIC_RELAY_PROBE, "")
     if relay_probe not in ("", "yes") or (
             relay_probe == "yes" and (synth != "yes" or not args.allow_synthetic_harness
+                                     or os.environ.get("FOLIOSENTRY_MD08_OPS_LIVE_HTTPS_APPROVED", "").strip().lower() == "yes"
                                      or ops_live_https_authorized())):
         print("MD08C4B_ERROR=MD08_F2D2_SYNTHETIC_PROBE_FORBIDDEN")
         return 1
