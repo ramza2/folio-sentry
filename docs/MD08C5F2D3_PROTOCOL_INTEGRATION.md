@@ -45,7 +45,8 @@ Seed dummy cached token in scratch only. Local TLS endpoint is loopback,
 with ephemeral hostname-matching certificate; substitute KIS and DB relay
 gate/dial/resolve only in fixture. Existing actual relay pumps transport bytes.
 Prove canonical HTTP query/SNI, one GET and no POST, durable request debit
-and REQUEST_ATTEMPTED visible before response, real DB committed RAW/KIS/
+and INTENT_RECORDED visible before response, then REQUEST_ATTEMPTED with
+same attempt/window immediately before actual persistence, real DB committed RAW/KIS/
 PARTIAL/nonfinal row, KR progress advanced once and US unchanged.
 CI marker FOLIOSENTRY_MD08F2D3_COLLECTOR_TLS_DB_PROGRESS_PASS required.
 
@@ -68,3 +69,16 @@ endpoint, real host timing and process/container/socket cleanup still
 unverified. No production flag flip, role creation or deployment without
 separate review/approval. C2 direct SQL date scope and effective cluster
 PUBLIC privilege constraints must be addressed before live activation.
+
+## CI #482 correction
+
+Backend 1088 passed; C2 restricted SQL/replay marker passed. New D3 test
+failed with masked KIS_SHARED_QUOTE_REQUEST_FAILED. Source review found an
+incorrect fixture assertion: record_http_intent persists INTENT_RECORDED
+before HTTP, while mark_http_request_attempted transitions on return or
+failure. Assert the exact job/attempt/window and durable debit before
+response, observe REQUEST_ATTEMPTED immediately before calling the original
+restricted persistence, and require cleared intent after progress advance.
+Fixed stage-only diagnostic on failure; no raw payload/secret logging.
+No controller/transport/runtime safety gates changed in this correction.
+Full root-cause confirmation requires CI rerun success.
