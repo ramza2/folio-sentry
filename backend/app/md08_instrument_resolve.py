@@ -30,7 +30,10 @@ def resolve_bound_pilot_from_session(session: Session, key: str) -> BoundPilotIn
     if expected is None:
         raise CollectorError("MD08_C3_INSTRUMENT_OUTSIDE_PILOT")
     stmt = (
-        select(Instrument, TrackedInstrument)
+        select(
+            Instrument.id, Instrument.market, Instrument.exchange_mic,
+            Instrument.normalized_symbol, Instrument.currency, Instrument.active,
+        )
         .join(TrackedInstrument, TrackedInstrument.instrument_id == Instrument.id)
         .where(
             Instrument.market == expected.market,
@@ -43,7 +46,7 @@ def resolve_bound_pilot_from_session(session: Session, key: str) -> BoundPilotIn
     row = session.execute(stmt).one_or_none()
     if row is None:
         raise CollectorError("MD08_C3_INSTRUMENT_NOT_TRACKED")
-    instrument, _tracked = row
+    instrument = row
     if not isinstance(instrument.id, UUID):
         raise CollectorError("MD08_C2_INSTRUMENT_ID_INVALID")
     return bind_pilot_instrument(
