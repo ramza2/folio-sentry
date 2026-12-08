@@ -7,6 +7,7 @@ approved privilege/DDL review and runtime integration.
 from __future__ import annotations
 
 from datetime import datetime
+import os
 from typing import Literal
 
 from sqlalchemy import text
@@ -163,8 +164,18 @@ def persist_restricted_reference_batch(
     bars = validate_reference_batch(batch, now=now)
     if not bars:
         return PriceBarWriteResult(0, 0)
-    if session.get_bind().dialect.name != "postgresql":
+    bind = session.get_bind()
+    if bind.dialect.name != "postgresql":
         raise PriceBarStorageError("MD08_F2C2_POSTGRES_REQUIRED")
+    # Keep this candidate strictly CI-only until a separate activation PR
+    # establishes approved role, pin, secret and supervisor contracts.
+    url = getattr(getattr(bind, "engine", bind), "url", None)
+    if (MD08_F2C2_LIVE_DB_ROLE_ACTIVATED is not False
+            or os.environ.get("GITHUB_ACTIONS") != "true"
+            or os.environ.get("FOLIOSENTRY_MD08F2C2_ISOLATED_DB_TEST") != "yes"
+            or url is None or url.database != "folio_md08_c2_ci"
+            or url.username != WORKER_ROLE):
+        raise PriceBarStorageError("MD08_F2C2_LIVE_DB_ROLE_BLOCKED")
     inserted = unchanged = 0
     try:
         with session.begin_nested():
