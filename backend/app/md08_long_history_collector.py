@@ -766,6 +766,7 @@ class Md08LongHistoryCollector:
             raise CollectorError("MD08_F2D3_ISOLATED_FIXTURE_REQUIRED")
         self._restricted_ci = restricted_ci_persistence
         self._restricted_deadline = None
+        self._restricted_socket_dir = None
         if self._restricted_ci:
             from app.md08_c5f2d3_protocol import require_fixture
             require_fixture()
@@ -819,9 +820,10 @@ class Md08LongHistoryCollector:
         try:
             with session.begin():
                 if self._restricted_ci:
-                    from app.md08_c5f2c2_restricted_db import persist_restricted_reference_batch
+                    from app.md08_c5f2c2_restricted_db import persist_restricted_reference_batch, require_ci_restricted_session
                     from app.md08_c5f2d3_protocol import require_fixture
                     require_fixture()
+                    require_ci_restricted_session(session, socket_directory=self._restricted_socket_dir)
                     window = self._require_current_window_matches_plan(bound.key, bound)
                     if any(not window.start <= bar.session_date <= window.end for bar in batch.bars):
                         raise CollectorError("MD08_C2_DATE_OUT_OF_WINDOW")
@@ -846,7 +848,7 @@ class Md08LongHistoryCollector:
                     from app.md08_c5f2c2_restricted_db import require_ci_restricted_session
                     from sqlalchemy import text
                     require_fixture()
-                    require_ci_restricted_session(session)
+                    require_ci_restricted_session(session, socket_directory=self._restricted_socket_dir)
                     # Actually open a restricted transaction for empty windows.
                     session.execute(text("SELECT 1")).scalar_one()
         finally:
@@ -988,8 +990,9 @@ class Md08LongHistoryCollector:
                 raise CollectorError("MD08_F2D3_TRANSPORT_REQUIRED")
             self._ctrl.require_lock_owner()
             self._restricted_deadline = transport.deadline
+            self._restricted_socket_dir = transport.directory
             with self._session_factory() as session:
-                require_ci_restricted_session(session)
+                require_ci_restricted_session(session, socket_directory=self._restricted_socket_dir)
         # DB identity before any HTTP.
         bound = self._resolve_bound(key)
         window = self._require_current_window_matches_plan(key, bound)
