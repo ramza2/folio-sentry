@@ -155,6 +155,21 @@ def _assert_container_policy(item: dict, plan, *, relay_dir: Path | None = None)
             or config.get("User") != plan.user
             or config.get("Entrypoint") != ["python", "-m", "app.md08_c4b_entrypoint"]):
         raise OneshotError("MD08_C5D_CONTAINER_POLICY_MISMATCH")
+    if relay_dir is not None:
+        # Additional assertions for the new relay-enabled candidate.
+        # Exact Docker metadata representation still needs MiniPC acceptance.
+        if (host.get("SecurityOpt") != ["no-new-privileges:true"]
+                or host.get("Memory") != 1024 ** 3
+                or host.get("CpuQuota") != int(plan.cpu_quota)
+                or host.get("PidsLimit") != plan.pids_limit
+                or host.get("PublishAllPorts") is not False
+                or host.get("CapAdd") not in (None, [])
+                or host.get("Devices") not in (None, [])
+                or host.get("DeviceRequests") not in (None, [])
+                or host.get("DeviceCgroupRules") not in (None, [])
+                or host.get("UsernsMode") not in ("", None)
+                or host.get("UTSMode") not in ("", None)):
+            raise OneshotError("MD08_C5D_CONTAINER_POLICY_MISMATCH")
     m = plan.mounts
     expected = {
         str(m.container_kis_state): (str(m.host_kis_shared), True),
