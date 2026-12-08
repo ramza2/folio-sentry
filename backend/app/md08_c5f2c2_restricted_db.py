@@ -89,10 +89,7 @@ BEGIN
     -- the enclosing write transaction. No caller-controlled date expansion.
     SELECT w.singleton INTO scope_id
       FROM md08_restricted.approved_window AS w
-     WHERE w.singleton IS TRUE AND w.instrument_key = p_key
-       AND w.instrument_id = p_instrument
-       AND p_day BETWEEN w.window_start AND w.window_end
-       AND w.expires_at > clock_timestamp()
+     WHERE w.singleton IS TRUE AND w.expires_at > clock_timestamp()
      FOR SHARE OF w;
     IF scope_id IS DISTINCT FROM true THEN
         RAISE EXCEPTION 'MD08_F2D4_WINDOW_DENIED';
@@ -140,7 +137,10 @@ BEGIN
     -- Recheck expiry after any lock wait and validation, before insertion.
     IF NOT EXISTS (
         SELECT 1 FROM md08_restricted.approved_window AS w
-         WHERE w.singleton IS TRUE AND w.expires_at > clock_timestamp()
+         WHERE w.singleton IS TRUE AND w.instrument_key = p_key
+           AND w.instrument_id = p_instrument
+           AND p_day BETWEEN w.window_start AND w.window_end
+           AND w.expires_at > clock_timestamp()
     ) THEN
         RAISE EXCEPTION 'MD08_F2D4_WINDOW_DENIED';
     END IF;
