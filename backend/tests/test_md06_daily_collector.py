@@ -13,7 +13,10 @@ from app.kis_shared_state import (
     TokenReadiness, TOKEN_USABLE, TOKEN_ISSUABLE, TOKEN_ISSUE_GAP_ACTIVE,
     TOKEN_ISSUE_DENIED, MIN_TOKEN_ISSUE_GAP,
 )
-from app.market_data import InstrumentIdentity, DailyBarCandidate, DailyBarBatch
+from app.market_data import InstrumentIdentity, DailyBarCandidate, DailyBarBatch, MarketDataContractError
+from app.kis_readonly import KisReadOnlyError
+from app.price_repository import PriceBarStorageError
+from sqlalchemy.exc import SQLAlchemyError
 from app.md06_daily_collector import (
     Target, collection_window, reserve_run, run_collection, main,
     CollectionError, MAX_TARGETS, MAX_DEFER_SECONDS, resolve_token_readiness,
@@ -393,3 +396,66 @@ def test_cap_denied_does_not_create_marker(tmp_path):
     )
     assert result == ("TOKEN_NOT_READY_DENIED", 0, 0, 0, 0)
     assert not any(state.glob("md06-*.attempted"))
+
+
+@pytest.mark.parametrize("where,exc,expected,attempts", [
+    ("init", RuntimeError("synthetic private detail"), ("PROVIDER_INIT", "UNKNOWN"), 0),
+    ("fetch", KisReadOnlyError("KIS_SHARED_TOKEN_REQUEST_FAILED"), ("FETCH", "TOKEN"), 1),
+    ("fetch", KisReadOnlyError("KIS_SHARED_DAILY_CAP"), ("FETCH", "RATE_LIMIT"), 1),
+    ("fetch", KisReadOnlyError("synthetic private token=secret"), ("FETCH", "KIS_ERROR"), 1),
+    ("fetch", MarketDataContractError("synthetic private payload"), ("FETCH", "DATA_CONTRACT"), 1),
+    ("batch", None, ("BATCH_CONTRACT", "COLLECTION_GUARD"), 1),
+    ("quality", None, ("QUALITY", "QUALITY"), 1),
+    ("store", PriceBarStorageError("PRICE_BAR_CONFLICT_NEEDS_REVIEW"), ("STORE", "PRICE_CONFLICT"), 1),
+    ("store", SQLAlchemyError("synthetic private SQL"), ("STORE", "DB_ERROR"), 1),
+    ("store", RuntimeError("synthetic private detail"), ("STORE", "UNKNOWN"), 1),
+])
+def test_safe_failure_stage_and_reason(tmp_path, where, exc, expected, attempts):
+    state = tmp_path / "private"
+    state.mkdir(mode=0o700)
+    failures, calls = [], []
+
+    def fetch(*args):
+        calls.append("fetch")
+        if where == "fetch":
+            raise exc
+        if where == "batch":
+            return object()
+        if where == "quality":
+            b = batch()
+            return replace(b, bars=(replace(b.bars[0], low=Decimal("200")),))
+        return batch()
+
+    def factory():
+        if where == "init":
+            raise exc
+        return SimpleNamespace(fetch_daily=fetch)
+
+    def store(*args):
+        calls.append("store")
+        raise exc
+
+    kwargs = dict(clock=lambda: NOW, list_targets=lambda m: (Target(uuid4(), KR),),
+                  provider_factory=factory, store=store, state_dir=state,
+                  on_failure=lambda *x: failures.append(x))
+    assert run_collection("KR", **kwargs) == ("STOPPED_ON_ERROR", attempts, 0, 0, 0)
+    assert failures == [expected]
+    assert (state / "md06-KR-2026-11-24.attempted").is_file()
+    before = list(calls)
+    assert run_collection("KR", **kwargs)[0] == "ALREADY_ATTEMPTED_OR_BUSY"
+    assert calls == before and failures == [expected]
+
+
+def test_diagnostic_callback_failure_preserves_result(tmp_path):
+    state = tmp_path / "private"
+    state.mkdir(mode=0o700)
+
+    def fail(*args):
+        raise RuntimeError("synthetic private detail")
+
+    result = run_collection("KR", clock=lambda: NOW,
+                            list_targets=lambda m: (Target(uuid4(), KR),),
+                            provider_factory=fail, store=fail, state_dir=state,
+                            on_failure=fail)
+    assert result == ("STOPPED_ON_ERROR", 0, 0, 0, 0)
+    assert (state / "md06-KR-2026-11-24.attempted").is_file()

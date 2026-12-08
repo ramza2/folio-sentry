@@ -51,6 +51,7 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual(self.calls[-1], ["exec", "--user", "1000:1000",
             "-e", "FOLIOSENTRY_MD06_AUTO_COLLECT_ENABLED=yes",
             "-e", "FOLIOSENTRY_MD06_STORAGE_ENABLED=yes",
+            "-e", "FOLIOSENTRY_MD06_SAFE_DIAGNOSTICS=yes",
             "-e", "FOLIOSENTRY_MD06_NEW_TOKEN_ISSUE_ALLOWED=no", CID,
             "timeout", "--kill-after=30s", "1140s",
             "python", "-m", "app.md06_daily_collector", "--market", "KR",
@@ -78,6 +79,33 @@ class ScheduleTest(unittest.TestCase):
         self.result = (1, "MD06_STATUS=STOPPED_ON_ERROR ATTEMPTS=1 INSERTED=0 UNCHANGED=0 EMPTY=0")
         self.assertEqual(self.run_collection()[0], "STOPPED_ON_ERROR")
         self.assertEqual(len(self.calls), 6)
+
+    def test_safe_failure_diagnostic_and_legacy_contract(self):
+        base = "MD06_STATUS=STOPPED_ON_ERROR ATTEMPTS=1 INSERTED=0 UNCHANGED=0 EMPTY=0"
+        observed = []
+        def run():
+            with patch.object(schedule.os, "geteuid", return_value=1000), patch.object(schedule.os, "getegid", return_value=1000):
+                return schedule.collect("KR", self.config, self.fake,
+                                        on_failure=lambda *x: observed.append(x))
+        self.result = (1, base + "\nMD06_FAILURE_STAGE=FETCH MD06_FAILURE_REASON=TOKEN")
+        self.assertEqual(run()[0], "STOPPED_ON_ERROR")
+        self.assertEqual(observed, [("FETCH", "TOKEN")])
+        self.result = (1, base)
+        self.assertEqual(run()[0], "STOPPED_ON_ERROR")
+        self.assertEqual(len(observed), 1)
+        for suffix in (
+            "MD06_FAILURE_STAGE=FETCH MD06_FAILURE_REASON=SECRET_PRIVATE",
+            "MD06_FAILURE_STAGE=UNKNOWN MD06_FAILURE_REASON=TOKEN",
+            "MD06_FAILURE_STAGE=FETCH MD06_FAILURE_REASON=TOKEN\nprivate",
+            "private upstream detail",
+        ):
+            self.result = (1, base + "\n" + suffix)
+            self.assertEqual(run(), ("REVIEW_REQUIRED", None, 1))
+        self.result = (0, base.replace("STOPPED_ON_ERROR", "COMPLETE")
+                       + "\nMD06_FAILURE_STAGE=FETCH MD06_FAILURE_REASON=TOKEN")
+        self.assertEqual(run(), ("REVIEW_REQUIRED", None, 1))
+        self.assertEqual(len(observed), 1)
+        self.assertEqual(sum(args[0] == "exec" for args in self.calls), 7)
 
     def test_window_exit_and_duplicate(self):
         self.result = (0, "MD06_STATUS=OUTSIDE_WINDOW")
