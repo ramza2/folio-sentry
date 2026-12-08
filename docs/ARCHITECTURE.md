@@ -84,3 +84,8 @@ AI News Explainer (later): optional external ModelOps Gateway API
 - ModelOps Gateway의 개인 사용 허용 여부, endpoint/API 인증/데이터 전송 범위 및 장애시 fallback 검증
 - 신호 평가 기준(단일 전략 vs 복수 전략) 및 가상 데이터 fixture 정의
 - 사용자 로그인/접근 제어 방식 확정
+
+## MD08 장기 시세 수집 실행 경계 (C5-F1 제안)
+- E1/E2 격리 실환경 인수 완료. 실제 운영 실행은 계속 차단.
+- `network=none` 유지와 실행별 고정 목적지 Unix 소켓 relay를 후보로 검토한다. DB 최소 권한, host deadline, cleanup 및 격리 검증은 활성화 전 필수.
+- 상세 및 미검증 사항: [MD08C5F1_LIVE_BOUNDARY.md](MD08C5F1_LIVE_BOUNDARY.md).
