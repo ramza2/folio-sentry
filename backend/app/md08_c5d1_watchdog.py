@@ -117,22 +117,38 @@ def _assert_safe_parent(parent: Path) -> None:
             raise OneshotError("MD08_C5D_OPS_SCRATCH_FORBIDDEN")
 
 
+def _inspect_mapping(value: object) -> dict:
+    if not isinstance(value, dict):
+        raise OneshotError("MD08_C5D_INSPECT_INVALID")
+    return value
+
+
+def _container_state(item: dict) -> dict:
+    state = _inspect_mapping(item.get("State"))
+    if state.get("Status") not in ("created", "running", "paused", "restarting",
+                                   "removing", "exited", "dead"):
+        raise OneshotError("MD08_C5D_INSPECT_INVALID")
+    return state
+
+
 def _container_identity(item: dict, plan, cid: str) -> None:
+    labels = _inspect_mapping(_inspect_mapping(item.get("Config")).get("Labels"))
     if (item.get("Id") != cid or item.get("Name") != "/" + plan.container_name
             or item.get("Image") != plan.image_digest
-            or any((item.get("Config", {}).get("Labels") or {}).get(k) != v
+            or any(labels.get(k) != v
                    for k, v in plan.labels.items())):
         raise OneshotError("MD08_C5D_CONTAINER_IDENTITY_MISMATCH")
 
 
 def _assert_container_policy(item: dict, plan) -> None:
-    host = item.get("HostConfig") or {}
-    config = item.get("Config") or {}
+    host = _inspect_mapping(item.get("HostConfig"))
+    config = _inspect_mapping(item.get("Config"))
+    restart = _inspect_mapping(host.get("RestartPolicy"))
     if (host.get("NetworkMode") != "none" or host.get("Privileged") is not False
             or host.get("ReadonlyRootfs") is not True or host.get("Init") is not False
             or host.get("CapDrop") != ["ALL"] or host.get("PortBindings")
             or host.get("PidMode") == "host" or host.get("IpcMode") == "host"
-            or host.get("RestartPolicy", {}).get("Name") != "no"
+            or restart.get("Name") != "no"
             or config.get("User") != plan.user
             or config.get("Entrypoint") != ["python", "-m", "app.md08_c4b_entrypoint"]):
         raise OneshotError("MD08_C5D_CONTAINER_POLICY_MISMATCH")
@@ -145,11 +161,18 @@ def _assert_container_policy(item: dict, plan) -> None:
         str(m.container_kis_appsecret): (str(m.host_kis_appsecret), False),
     }
     actual = {}
-    for mount in item.get("Mounts") or []:
+    mounts = item.get("Mounts")
+    if not isinstance(mounts, list):
+        raise OneshotError("MD08_C5D_INSPECT_INVALID")
+    for raw_mount in mounts:
+        mount = _inspect_mapping(raw_mount)
         dest = mount.get("Destination")
+        if not isinstance(dest, str):
+            raise OneshotError("MD08_C5D_INSPECT_INVALID")
         if mount.get("Type") == "tmpfs" and dest == "/tmp":
             continue
-        if mount.get("Type") != "bind" or dest in actual:
+        if (mount.get("Type") != "bind" or dest in actual
+                or type(mount.get("RW")) is not bool):
             raise OneshotError("MD08_C5D_CONTAINER_MOUNT_MISMATCH")
         actual[dest] = (mount.get("Source"), mount.get("RW"))
     if actual != expected:
@@ -198,7 +221,7 @@ def execute_supervised_synthetic(
     """
     started = mono_clock()
     budget = estimate_run_budget_seconds(hard_timeout_seconds)
-    if not math.isfinite(started):
+    if type(started) not in (int, float) or not math.isfinite(started):
         raise OneshotError("MD08_C5D2_CLOCK_INVALID")
     registry = _registry_root()
     try:
@@ -253,16 +276,54 @@ def _execute_supervised_synthetic(
     intent = parent / f"md08c5d1-{run_id}.intent.json"
     evidence_path = root / "watchdog-result.json"
 
-    def call(args, *, until=deadline, cap=5.0):
-        remaining = until - mono_clock()
+    last_clock = started
+    clock_invalid = False
+
+    def read_clock():
+        nonlocal last_clock, clock_invalid
+        value = mono_clock()
+        if (clock_invalid or type(value) not in (int, float)
+                or not math.isfinite(value) or value < last_clock):
+            clock_invalid = True
+            raise OneshotError("MD08_C5D2_CLOCK_INVALID")
+        last_clock = value
+        return value
+
+    def require_time(until):
+        remaining = until - read_clock()
         if not math.isfinite(remaining) or remaining <= 0:
             raise OneshotError("MD08_C5D_WATCHDOG_DEADLINE")
+        return remaining
+
+    def call(args, *, until=deadline, cap=5.0):
+        nonlocal cid
+        before = read_clock()
+        command_deadline = min(until, before + cap)
+        timeout = command_deadline - before
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise OneshotError("MD08_C5D_WATCHDOG_DEADLINE")
         try:
-            return runner(args, min(remaining, cap))
+            result = runner(args, timeout)
         except subprocess.TimeoutExpired as exc:
             raise OneshotError("MD08_C5D_DOCKER_TIMEOUT") from exc
         except OSError as exc:
             raise OneshotError("MD08_C5D_DOCKER_UNAVAILABLE") from exc
+        if (type(getattr(result, "returncode", None)) is not int
+                or not isinstance(getattr(result, "stdout", None), (str, type(None)))):
+            raise OneshotError("MD08_C5D_DOCKER_RESPONSE_INVALID")
+        if args[0] == "create" and result.returncode == 0:
+            # Retain a known create result even if the runner returns late.
+            # This is evidence, not permission to start; a valid exact ID
+            # permits identity-checked cleanup within the remaining reserve.
+            raw_id = (result.stdout or "").strip()
+            if not _CID.fullmatch(raw_id):
+                raise OneshotError("MD08_C5D_CREATE_ID_UNKNOWN")
+            cid = raw_id
+            _write_once(root / "watchdog-container-id.json", {
+                "run_id": run_id, "container_id": cid, "image_id": image_id,
+            })
+        require_time(command_deadline)
+        return result
 
     def checked(args, **kwargs):
         result = call(args, **kwargs)
@@ -295,13 +356,14 @@ def _execute_supervised_synthetic(
             pinned = _fingerprint(mounts)
             _verify_synthetic_credentials(mounts)
             image = inspect(image_id, image=True, until=launch_deadline)
-            labels = image.get("Config", {}).get("Labels") or {}
+            image_config = _inspect_mapping(image.get("Config"))
+            labels = _inspect_mapping(image_config.get("Labels"))
             if (image.get("Id") != image_id
                     or labels.get(LABEL_PROJECT) != "oneshot"
                     or labels.get(LABEL_RUN_ID) != run_id
                     or labels.get(LABEL_POLICY) != plan.labels[LABEL_POLICY]
                     or labels.get("org.opencontainers.image.revision") != expected_revision
-                    or image.get("Config", {}).get("Entrypoint") !=
+                    or image_config.get("Entrypoint") !=
                     ["python", "-m", "app.md08_c4b_entrypoint"]):
                 raise OneshotError("MD08_C5D_IMAGE_IDENTITY_MISMATCH")
             if list_run(until=launch_deadline, all_oneshot=True) or list_run(until=launch_deadline):
@@ -335,17 +397,13 @@ def _execute_supervised_synthetic(
                                   "revision": expected_revision, "scratch": str(root)})
             info = pending.lstat()
             pending_identity = (info.st_dev, info.st_ino)
-            raw_id = checked(create_args, until=launch_deadline).strip()
-            if not _CID.fullmatch(raw_id):
+            checked(create_args, until=launch_deadline)
+            if cid is None:
                 raise OneshotError("MD08_C5D_CREATE_ID_UNKNOWN")
-            cid = raw_id
-            _write_once(root / "watchdog-container-id.json", {
-                "run_id": run_id, "container_id": cid, "image_id": image_id,
-            })
             item = inspect(cid, until=launch_deadline)
             _container_identity(item, plan, cid)
             _assert_container_policy(item, plan)
-            if item.get("State", {}).get("Status") != "created":
+            if _container_state(item)["Status"] != "created":
                 raise OneshotError("MD08_C5D_CONTAINER_STATE_INVALID")
             if _fingerprint(mounts) != pinned:
                 raise OneshotError("MD08_C5D_MOUNT_IDENTITY_CHANGED")
@@ -354,6 +412,15 @@ def _execute_supervised_synthetic(
                 projection_dir=mounts.host_md06_ro, kis_shared_dir=mounts.host_kis_shared,
                 now=now, run_budget_seconds=plan.run_budget_seconds, expected_digest=digest,
             )
+            # Reinspect immediately before start after all other admission
+            # work. A changed identity/policy/state cannot reach start.
+            item = inspect(cid, until=launch_deadline)
+            _container_identity(item, plan, cid)
+            _assert_container_policy(item, plan)
+            if _container_state(item)["Status"] != "created":
+                raise OneshotError("MD08_C5D_CONTAINER_STATE_INVALID")
+            if _fingerprint(mounts) != pinned:
+                raise OneshotError("MD08_C5D_MOUNT_IDENTITY_CHANGED")
             # Bound the attached client; cleanup always targets a verified
             # ID, even when timeout leaves the daemon-side container alive.
             run = call(["start", "-a", cid], until=launch_deadline, cap=plan.run_budget_seconds)
@@ -361,8 +428,12 @@ def _execute_supervised_synthetic(
             outcome = any(line.startswith("MD08C3_STATUS=EMPTY_ADVANCED_UNVERIFIED ")
                           and line.endswith("SYNTHETIC=yes")
                           for line in (run.stdout or "").splitlines())
-            state = inspect(cid, until=launch_deadline).get("State", {})
-            if state.get("Status") != "exited" or state.get("ExitCode") != exit_code:
+            item = inspect(cid, until=launch_deadline)
+            _container_identity(item, plan, cid)
+            _assert_container_policy(item, plan)
+            state = _container_state(item)
+            if (state["Status"] != "exited" or type(state.get("ExitCode")) is not int
+                    or state.get("ExitCode") != exit_code):
                 raise OneshotError("MD08_C5D_CONTAINER_EXIT_UNVERIFIED")
             reason = "PASS" if exit_code == 0 and outcome else "MD08_C5D_WORKER_FAILED"
         except OneshotError as exc:
@@ -374,7 +445,7 @@ def _execute_supervised_synthetic(
                 try:
                     item = inspect(cid)
                     _container_identity(item, plan, cid)
-                    status = item.get("State", {}).get("Status")
+                    status = _container_state(item)["Status"]
                     cmd = ["rm", cid] if status in ("created", "exited") else ["rm", "-f", cid]
                     checked(cmd)
                     # Verify using a successful full-ID query, not an
@@ -383,17 +454,24 @@ def _execute_supervised_synthetic(
                     if (any(not _CID.fullmatch(x) for x in remaining) or cid in remaining
                             or list_run() or list_run(all_oneshot=True)):
                         raise OneshotError("MD08_C5D_RESIDUAL_CONTAINER")
+                    require_time(deadline)
                     cleanup = True
-                except OneshotError:
+                except (OneshotError, OSError):
                     reason = "MD08_C5D_CLEANUP_REVIEW_REQUIRED"
+            try:
+                require_time(deadline)
+            except OneshotError:
+                cleanup = False
+                reason = "MD08_C5D_CLEANUP_REVIEW_REQUIRED" if pending_identity is not None else reason
             evidence = WatchdogEvidence(
                 str(root), run_id, image_id, cid, exit_code, cleanup, outcome,
-                mono_clock() - started, reason,
+                last_clock - started, reason,
             )
             _write_once(evidence_path, asdict(evidence))
             # Only a verified cleanup with durable result can release pending.
             # A failure writing evidence or removing the journal propagates;
             # never fabricate successful reconciliation.
             if pending_identity is not None and cleanup:
+                require_time(deadline)
                 _clear_verified_pending(pending, pending_identity)
     return evidence
