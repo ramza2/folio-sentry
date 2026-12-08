@@ -517,3 +517,27 @@ def test_late_evidence_fsync_does_not_release_pending(tmp_path, private_watchdog
         _run_clock(tmp_path, docker, clock)
     assert docker.removed
     assert (private_watchdog_registry / "pending.json").exists()
+
+
+def test_snapshot_invalidated_during_final_inspect_blocks_start(tmp_path):
+    from app.md08_md06_ops_refresh import OPS_LINK_FILENAME
+    from app.md08_path_contracts import container_layout
+
+    docker = Docker()
+    inspected = 0
+
+    def runner(args, timeout):
+        nonlocal inspected
+        result = docker(args, timeout)
+        if args[:2] == ["container", "inspect"]:
+            inspected += 1
+            if inspected == 2:
+                shared = Path(next(m["Source"] for m in docker.item["Mounts"]
+                                   if m["Destination"] == str(container_layout().kis_shared)))
+                (shared / OPS_LINK_FILENAME).unlink()
+        return result
+
+    result = _run(tmp_path, runner)
+    assert result.reason == "MD08_C4A_OPS_LINK_MISSING"
+    assert result.cleanup_verified
+    assert not any(c[0] == "start" for c in docker.commands)
