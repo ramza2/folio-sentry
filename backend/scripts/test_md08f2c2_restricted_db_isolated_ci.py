@@ -273,10 +273,8 @@ def relay_acceptance(admin_engine, ids, password):
                 restricted_engine = engine_for(DB, WORKER_ROLE, secret.read_text(), str(root))
                 try:
                     assert count_active_tracked_targets(lambda: Session(restricted_engine)) == (2, 1)
-                    with Session(restricted_engine) as session:
-                        # Hold one physical connection for all checks, despite
-                        # multiple transactions, so one relay connection suffices.
-                        pass
+                    # Hold one physical connection for all checks, despite
+                    # multiple transactions, so one relay connection suffices.
                     with restricted_engine.connect() as conn:
                         with Session(bind=conn) as session:
                             run_role_checks(session, admin_engine, ids)
