@@ -306,3 +306,214 @@ def test_missing_registry_fails_without_provisioning(tmp_path, monkeypatch):
     with pytest.raises(OneshotError, match="MD08_C5D2_REGISTRY_UNAVAILABLE"):
         _run(tmp_path, runner)
     assert not missing.exists() and runner.commands == []
+
+
+class MutableClock:
+    def __init__(self):
+        self.value = 100.0
+
+    def __call__(self):
+        return self.value
+
+
+def _run_clock(tmp_path, runner, clock):
+    tmp_path.chmod(0o700)
+    return execute_supervised_synthetic(
+        parent=tmp_path, image_id=IMAGE, expected_revision=REVISION,
+        run_id=RUN, runner=runner, mono_clock=clock,
+    )
+
+
+@pytest.mark.parametrize("command", ["image", "create", "start", "rm", "residual-ps"])
+def test_late_success_cannot_bypass_command_deadline(tmp_path, private_watchdog_registry, command):
+    docker = Docker()
+    clock = MutableClock()
+
+    def runner(args, timeout):
+        result = docker(args, timeout)
+        if args[0] == command or (command == "residual-ps" and args[0] == "ps" and docker.removed):
+            clock.value += timeout + 0.01
+        return result
+
+    result = _run_clock(tmp_path, runner, clock)
+    pending = private_watchdog_registry / "pending.json"
+    assert result.reason != "PASS"
+    if command == "image":
+        assert result.reason == "MD08_C5D_WATCHDOG_DEADLINE"
+        assert result.container_id is None and not pending.exists()
+        assert not any(c[0] == "create" for c in docker.commands)
+    elif command == "create":
+        assert result.reason == "MD08_C5D_WATCHDOG_DEADLINE"
+        assert result.container_id == CID and result.cleanup_verified
+        assert not any(c[0] == "start" for c in docker.commands)
+        assert json.loads((Path(result.scratch) / "watchdog-container-id.json").read_text())["container_id"] == CID
+        assert not pending.exists()
+    elif command == "start":
+        assert result.reason == "MD08_C5D_WATCHDOG_DEADLINE"
+        assert result.cleanup_verified and not result.synthetic_outcome_seen
+        assert not pending.exists()
+    else:
+        assert result.reason == "MD08_C5D_CLEANUP_REVIEW_REQUIRED"
+        assert not result.cleanup_verified and pending.exists()
+        assert docker.removed  # late success is NOT verified cleanup evidence
+
+
+@pytest.mark.parametrize("field,value", [
+    ("Config", []),
+    ("HostConfig", "invalid"),
+    ("Mounts", {}),
+    ("Mounts", [None]),
+    ("State", []),
+    ("State", {"Status": "unknown"}),
+])
+def test_nested_malformed_inspect_is_fail_closed(tmp_path, field, value):
+    docker = Docker()
+    inspect_count = 0
+
+    def runner(args, timeout):
+        nonlocal inspect_count
+        result = docker(args, timeout)
+        if args[:2] == ["container", "inspect"]:
+            inspect_count += 1
+            if inspect_count == 1:
+                item = json.loads(result.stdout)[0]
+                item[field] = value
+                return Docker.response(args, json.dumps([item]))
+        return result
+
+    evidence = _run(tmp_path, runner)
+    assert evidence.reason == "MD08_C5D_INSPECT_INVALID"
+    assert evidence.cleanup_verified
+    assert not any(c[0] == "start" for c in docker.commands)
+
+
+def test_nested_labels_malformed_retains_pending(tmp_path, private_watchdog_registry):
+    docker = Docker()
+
+    def runner(args, timeout):
+        result = docker(args, timeout)
+        if args[0] == "create":
+            docker.item["Config"]["Labels"] = []
+        return result
+
+    evidence = _run(tmp_path, runner)
+    assert evidence.reason == "MD08_C5D_CLEANUP_REVIEW_REQUIRED"
+    assert not evidence.cleanup_verified
+    assert (private_watchdog_registry / "pending.json").exists()
+    assert not any(c[0] in ("start", "rm") for c in docker.commands)
+
+
+def test_second_prestart_inspect_detects_drift(tmp_path):
+    docker = Docker()
+    seen = 0
+
+    def runner(args, timeout):
+        nonlocal seen
+        if args[:2] == ["container", "inspect"]:
+            seen += 1
+            if seen == 2:
+                docker.item["HostConfig"]["NetworkMode"] = "bridge"
+        return docker(args, timeout)
+
+    evidence = _run(tmp_path, runner)
+    assert evidence.reason == "MD08_C5D_CONTAINER_POLICY_MISMATCH"
+    assert evidence.cleanup_verified and seen >= 3
+    assert not any(c[0] == "start" for c in docker.commands)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("Image", "sha256:" + "f"*64),
+    ("Name", "/foreign"),
+    ("Config", {"Labels": {}}),
+])
+def test_poststart_foreign_identity_is_not_removed(tmp_path, private_watchdog_registry, field, value):
+    docker = Docker()
+
+    def runner(args, timeout):
+        result = docker(args, timeout)
+        if args[0] == "start":
+            docker.item[field] = value
+        return result
+
+    evidence = _run(tmp_path, runner)
+    assert evidence.reason == "MD08_C5D_CLEANUP_REVIEW_REQUIRED"
+    assert not evidence.cleanup_verified
+    assert (private_watchdog_registry / "pending.json").exists()
+    assert not any(c[0] == "rm" for c in docker.commands)
+
+
+def test_poststart_policy_change_cannot_report_success(tmp_path):
+    docker = Docker()
+
+    def runner(args, timeout):
+        result = docker(args, timeout)
+        if args[0] == "start":
+            docker.item["HostConfig"]["NetworkMode"] = "bridge"
+        return result
+
+    evidence = _run(tmp_path, runner)
+    assert evidence.reason == "MD08_C5D_CONTAINER_POLICY_MISMATCH"
+    assert evidence.cleanup_verified
+
+
+def test_boolean_exit_code_is_not_integer_evidence(tmp_path):
+    docker = Docker()
+
+    def runner(args, timeout):
+        result = docker(args, timeout)
+        if args[0] == "start":
+            docker.item["State"]["ExitCode"] = False
+        return result
+
+    evidence = _run(tmp_path, runner)
+    assert evidence.reason == "MD08_C5D_CONTAINER_EXIT_UNVERIFIED"
+    assert evidence.cleanup_verified
+
+
+@pytest.mark.parametrize("invalid", [99.0, float("nan"), "bad"])
+def test_invalid_monotonic_clock_after_create_preserves_pending(
+        tmp_path, private_watchdog_registry, invalid):
+    docker = Docker()
+    clock = MutableClock()
+
+    def runner(args, timeout):
+        result = docker(args, timeout)
+        if args[0] == "create":
+            clock.value = invalid
+        return result
+
+    evidence = _run_clock(tmp_path, runner, clock)
+    assert evidence.reason == "MD08_C5D_CLEANUP_REVIEW_REQUIRED"
+    assert evidence.container_id == CID and not evidence.cleanup_verified
+    assert (private_watchdog_registry / "pending.json").exists()
+    assert not any(c[0] in ("start", "rm") for c in docker.commands)
+
+
+def test_malformed_docker_result_is_rejected(tmp_path):
+    docker = Docker()
+
+    def runner(args, timeout):
+        if args[0] == "image":
+            return Docker.response(args, stdout=None, rc=True)
+        return docker(args, timeout)
+
+    result = _run(tmp_path, runner)
+    assert result.reason == "MD08_C5D_DOCKER_RESPONSE_INVALID"
+    assert not any(c[0] == "create" for c in docker.commands)
+
+
+def test_late_evidence_fsync_does_not_release_pending(tmp_path, private_watchdog_registry, monkeypatch):
+    docker = Docker()
+    clock = MutableClock()
+    write_once = watchdog._write_once
+
+    def delayed(path, payload):
+        write_once(path, payload)
+        if path.name == "watchdog-result.json":
+            clock.value += 90
+
+    monkeypatch.setattr(watchdog, "_write_once", delayed)
+    with pytest.raises(OneshotError, match="MD08_C5D_WATCHDOG_DEADLINE"):
+        _run_clock(tmp_path, docker, clock)
+    assert docker.removed
+    assert (private_watchdog_registry / "pending.json").exists()
