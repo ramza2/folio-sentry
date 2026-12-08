@@ -321,6 +321,9 @@ def collector_protocol_acceptance(conn, admin_engine, directory, ids, outer_dead
             day += timedelta(days=1)
         assert day <= window.end
         bound = bind_raw_daily_request(key=KR, exchange_mic="XKRX", window=window)
+        attempt_id = bundle.progress.current_attempt_id(KR)
+        observed_phases = []
+        handler_stage = "NOT_ENTERED"
         payload = {"rt_cd": "0", "output2": [{
             "stck_bsop_date": day.strftime("%Y%m%d"),
             "stck_oprc": "100", "stck_hgpr": "110", "stck_lwpr": "90",
@@ -343,7 +346,9 @@ def collector_protocol_acceptance(conn, admin_engine, directory, ids, outer_dead
                 pass
 
             def do_GET(self):
+                nonlocal handler_stage
                 try:
+                    handler_stage = "REQUEST_BINDING"
                     url = urlsplit(self.path)
                     assert url.path == bound.path
                     assert parse_qs(url.query, keep_blank_values=True) == {
@@ -352,12 +357,24 @@ def collector_protocol_acceptance(conn, admin_engine, directory, ids, outer_dead
                     assert self.headers["Host"] == KIS_HOSTNAME + ":9443"
                     assert self.headers["Authorization"] == "Bearer " + FIXTURE_TOKEN
                     assert self.headers["tr_id"] == bound.tr_id
-                    # Observe the durable debit and intent before returning data.
+                    # The controller records INTENT_RECORDED before HTTP;
+                    # REQUEST_ATTEMPTED is recorded on return/failure, not
+                    # while the provider is still responding.
+                    handler_stage = "DURABLE_DEBIT"
                     ledger = json.loads((mounts.host_kis_shared / "kis-shared-state.json").read_text())
                     assert len(ledger["requests"]) == 2
+                    handler_stage = "DURABLE_INTENT"
                     progress = json.loads((mounts.host_md08_progress / state_filename).read_text())
-                    assert "REQUEST_ATTEMPTED" in json.dumps(progress)
+                    current = progress["instruments"][KR]
+                    assert progress["job"]["job_id"] == job.job_id
+                    assert current["http_intent_phase"] == "INTENT_RECORDED"
+                    assert current["http_intent_attempt_id"] == attempt_id
+                    assert current["http_intent_window_index"] == current["next_window_index"] == 0
+                    assert current["windows_done"] == 0
+                    observed_phases.append("INTENT_RECORDED")
                     requests.append("GET")
+                    handler_stage = "RESPONSE"
+
                     raw = json.dumps(payload).encode()
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
@@ -365,6 +382,7 @@ def collector_protocol_acceptance(conn, admin_engine, directory, ids, outer_dead
                     self.send_header("Connection", "close")
                     self.end_headers()
                     self.wfile.write(raw)
+                    handler_stage = "RESPONSE_SENT"
                 except BaseException as exc:
                     errors.append(exc)
                     self.send_error(500)
@@ -411,15 +429,39 @@ def collector_protocol_acceptance(conn, admin_engine, directory, ids, outer_dead
                         )
                         channel = seal_supervisor_channel(approval=approval, allow_synthetic=True)
                         permit = adopt_sealed_permit_in_process(channel, approval=approval)
-                        result = collect_one_window_ops(
-                            bundle, KR, credentials=KisCredentials(FIXTURE_KEY, FIXTURE_SECRET),
-                            supervisor_permit=permit, transport=transport,
-                        )
+                        original_persist = bundle.collector._persist_batch
+
+                        def observe_before_persist(bound, batch, *, now):
+                            # Existing collector must mark the same attempt
+                            # before writing anything. Do not mutate progress
+                            # or substitute the actual restricted persistence.
+                            current = json.loads((mounts.host_md08_progress / state_filename).read_text())["instruments"][KR]
+                            assert current["http_intent_phase"] == "REQUEST_ATTEMPTED"
+                            assert current["http_intent_attempt_id"] == attempt_id
+                            assert current["http_intent_window_index"] == current["next_window_index"] == 0
+                            assert current["windows_done"] == 0
+                            observed_phases.append("REQUEST_ATTEMPTED")
+                            return original_persist(bound, batch, now=now)
+
+                        with patch.object(bundle.collector, "_persist_batch", observe_before_persist):
+                            result = collect_one_window_ops(
+                                bundle, KR, credentials=KisCredentials(FIXTURE_KEY, FIXTURE_SECRET),
+                                supervisor_permit=permit, transport=transport,
+                            )
+                        assert observed_phases == ["INTENT_RECORDED", "REQUEST_ATTEMPTED"]
+                        assert result.progress.http_intent_phase == "NONE"
+
                         assert (result.inserted, result.unchanged) == (1, 0)
                         assert result.progress.windows_done == 1
                         assert result.progress.job_id == job.job_id
                         assert result.coverage_verified is False and result.history_end_proven is False
                         assert (mounts.host_kis_shared / ISSUE_MARKER).is_file()
+                    except Exception:
+                        # Safe fixed fixture stages only; no tokens, SQL,
+                        # request headers, response body or exception details.
+                        print("MD08F2D3_FIXTURE_STAGE=" + handler_stage, flush=True)
+                        print("MD08F2D3_FIXTURE_PHASES=" + ",".join(observed_phases), flush=True)
+                        raise
                     finally:
                         relay_thread.join(22)
                         server_thread.join(10)
