@@ -230,7 +230,7 @@ def run_role_checks(db, admin_engine, ids):
 
 
 
-def collector_protocol_acceptance(conn, admin_engine, directory, ids):
+def collector_protocol_acceptance(conn, admin_engine, directory, ids, outer_deadline):
     """One real HTTPS RAW GET over KIS relay + actual restricted PG transaction.
 
     Test substitutions are confined to loopback dial/resolve and fixture CA.
@@ -249,8 +249,10 @@ def collector_protocol_acceptance(conn, admin_engine, directory, ids):
         IsolatedWindowTlsTransport,
     )
     from app.md08_https_adapter import KIS_HOSTNAME
-    from app.md08_c4b_harness import QUIET, prepare_scratch_workspace
-    from app.md08_c4b_oneshot import load_and_bind_linked_snapshot_for_worker, snapshot_digest
+    from app.md08_c4b_harness import QUIET, prepare_scratch_workspace, _fake_show, _valid_next_fires, _usec
+    from app.md08_c4b_oneshot import snapshot_digest, hold_common_launcher_flock
+    from app.md08_c5c2_host_admission import validate_host_admission, CLEANUP_RESERVE_SECONDS
+    from app.md08_md06_ops_refresh import refresh_projection_and_observation
     from app.md08_collector_runtime import (
         adopt_sealed_permit_in_process, build_ops_bundle, build_pilot_approval,
         collect_one_window_ops, create_pilot_job, seal_supervisor_channel,
@@ -268,10 +270,24 @@ def collector_protocol_acceptance(conn, admin_engine, directory, ids):
     }
     with patch.dict(os.environ, env):
         scratch, mounts, _ = prepare_scratch_workspace(directory, now=QUIET)
-        snap = load_and_bind_linked_snapshot_for_worker(
-            projection_dir=mounts.host_md06_ro, kis_shared_dir=mounts.host_kis_shared,
-            now=QUIET, run_budget_seconds=80,
+        kr_next, us_next = _valid_next_fires(QUIET)
+        table = _fake_show(now=QUIET, kr_next=kr_next, us_next=us_next)
+        table["foliosentry-backup.timer"].update(
+            ActiveState="active", SubState="waiting", UnitFileState="enabled",
+            NextElapseUSecRealtime=_usec(QUIET + timedelta(hours=3)),
         )
+        refresh_projection_and_observation(
+            source_config_dir=scratch / "config", projection_dir=mounts.host_md06_ro,
+            kis_shared_dir=mounts.host_kis_shared, lock_root=mounts.host_kis_shared,
+            show=lambda unit: table[unit], now=QUIET,
+        )
+        with hold_common_launcher_flock(mounts.host_md08_progress):
+            admission = validate_host_admission(
+                mounts=mounts, run_budget_seconds=80, show=lambda unit: table[unit],
+                wall_clock=lambda: QUIET, outer_deadline_monotonic=outer_deadline,
+            )
+        assert admission.deadline_monotonic <= outer_deadline
+        snap = admission.snapshot
         approval = build_pilot_approval("synthetic-f2d3-approval")
         bundle = build_ops_bundle(
             md06_dir=mounts.host_kis_shared, progress_dir=mounts.host_md08_progress,
@@ -362,7 +378,7 @@ def collector_protocol_acceptance(conn, admin_engine, directory, ids):
             port = server.server_port
             server.socket = server_context.wrap_socket(server.socket, server_side=True)
             server_thread = threading.Thread(target=server.handle_request, daemon=True)
-            deadline = time.monotonic() + 20
+            deadline = min(time.monotonic() + 20, admission.deadline_monotonic - CLEANUP_RESERVE_SECONDS)
             kis = kis_relay.KisFixedRelay(directory=directory, deadline=deadline,
                                          limits=RelayLimits(max_connections=1, idle_seconds=8))
             def dial(ip, until):
@@ -436,8 +452,9 @@ def relay_acceptance(admin_engine, ids, password):
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             stream.write(password)
         assert secret.stat().st_mode & 0o777 == 0o600
+        outer_deadline = time.monotonic()+100
         obj = relay.PostgresFixedRelay(directory=root, pin=pin,
-                                       deadline=time.monotonic()+60,
+                                       deadline=outer_deadline,
                                        limits=RelayLimits(max_connections=3, idle_seconds=10))
         errors, results, dials = [], [], []
         def local_dial(_pin, deadline):
@@ -471,10 +488,10 @@ def relay_acceptance(admin_engine, ids, password):
                         with Session(bind=conn) as session:
                             run_role_checks(session, admin_engine, ids)
                     with restricted_engine.connect() as conn:
-                        collector_protocol_acceptance(conn, admin_engine, root, ids)
+                        collector_protocol_acceptance(conn, admin_engine, root, ids, outer_deadline)
                 finally:
                     restricted_engine.dispose()
-                    worker.join(65)
+                    worker.join(105)
                 assert not worker.is_alive()
                 assert not errors, errors
                 assert len(results) == 3 and len(dials) == 3
