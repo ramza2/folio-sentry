@@ -91,6 +91,8 @@ class Docker:
                     "NetworkMode": "none", "Privileged": False,
                     "ReadonlyRootfs": True, "Init": False, "CapDrop": ["ALL"],
                     "RestartPolicy": {"Name": "no"},
+                    "SecurityOpt": ["no-new-privileges:true"], "Memory": 1024 ** 3,
+                    "CpuQuota": 50000, "PidsLimit": 128, "PublishAllPorts": False,
                 },
                 "Mounts": mounts, "State": {"Status": "created", "ExitCode": 0},
             }
@@ -554,7 +556,7 @@ def short_relay_parent():
 
 
 @pytest.mark.parametrize("fault", ["", "missing-marker", "unknown-create",
-                                    "wrong-relay-mount", "socket-replaced", "residual-query-fail"])
+                                    "wrong-relay-mount", "socket-replaced", "residual-query-fail", "resource-drift"])
 def test_relay_lifecycle_under_watchdog(short_relay_parent, private_watchdog_registry, fault):
     from app.md08_c5f2d2_relay_lifecycle import (
         MOUNT_TARGET, NAMES, PROBE_MARKER, probe_synthetic_relays,
@@ -581,6 +583,8 @@ def test_relay_lifecycle_under_watchdog(short_relay_parent, private_watchdog_reg
         result = docker(args, timeout)
         if args[0] == "create" and fault == "wrong-relay-mount":
             next(m for m in docker.item["Mounts"] if m["Destination"] == MOUNT_TARGET)["RW"] = True
+        if args[0] == "create" and fault == "resource-drift":
+            docker.item["HostConfig"]["CapAdd"] = ["NET_ADMIN"]
         if args[0] == "start":
             assert pending.is_file()
             probe_synthetic_relays(relay_dir, deadline=time.monotonic() + 5)
@@ -609,13 +613,13 @@ def test_relay_lifecycle_under_watchdog(short_relay_parent, private_watchdog_reg
     if fault == "":
         assert evidence.reason == "PASS" and evidence.cleanup_verified
         assert not pending.exists()
-    elif fault in ("missing-marker", "wrong-relay-mount"):
+    elif fault in ("missing-marker", "wrong-relay-mount", "resource-drift"):
         assert evidence.reason != "PASS" and evidence.cleanup_verified
         assert not pending.exists()
     else:
         assert evidence.reason != "PASS" and not evidence.cleanup_verified
         assert pending.exists()
-    if fault in ("wrong-relay-mount", "unknown-create"):
+    if fault in ("wrong-relay-mount", "unknown-create", "resource-drift"):
         assert not any(c[0] == "start" for c in docker.commands)
 
 
