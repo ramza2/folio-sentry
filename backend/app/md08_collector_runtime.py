@@ -368,6 +368,7 @@ def build_ops_bundle(
     self_holds_lock: Callable[[], bool] | None = None,
     clock: Callable[[], datetime] | None = None,
     expected_snapshot_digest: str | None = None,
+    restricted_ci_persistence: bool = False,
 ) -> OpsCollectorBundle:
     validate_shared_state_directory(md06_dir)
     require_private_progress_dir(progress_dir)
@@ -420,6 +421,7 @@ def build_ops_bundle(
         session_factory=session_factory,
         enabled=enabled,
         ops_path=True,
+        restricted_ci_persistence=restricted_ci_persistence,
     )
     live_ok = ops_live_https_authorized() and outbound_https
     transport = Md08KisHttpsAdapter(outbound_enabled=live_ok)
