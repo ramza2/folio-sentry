@@ -55,6 +55,10 @@ from app.md08_path_contracts import (
     CONTAINER_MD08_PROGRESS,
 )
 from app.md08_process_isolation import ProcessIsolationError
+from app.md08_c5f2d2_relay_lifecycle import (
+    ENV_SYNTHETIC_RELAY_PROBE, MOUNT_TARGET, PROBE_MARKER, RelayError,
+    probe_synthetic_relays,
+)
 from app.md08_progress_store import instrument_key
 
 # Container path for scratch SQLite (lives on RW progress mount).
@@ -159,6 +163,12 @@ def main(argv: list[str] | None = None) -> int:
         print("MD08C4B_ERROR=MD08_C4B_SYNTHETIC_CLOCK_WITHOUT_INTEGRATION")
         return 1
 
+    relay_probe = os.environ.get(ENV_SYNTHETIC_RELAY_PROBE, "")
+    if relay_probe not in ("", "yes") or (
+            relay_probe == "yes" and (synth != "yes" or not args.allow_synthetic_harness
+                                     or ops_live_https_authorized())):
+        print("MD08C4B_ERROR=MD08_F2D2_SYNTHETIC_PROBE_FORBIDDEN")
+        return 1
     try:
         approval = build_pilot_approval(args.approval_id)
         if approval.scope != PILOT_SCOPE:
@@ -215,6 +225,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         bound = snapshot_digest(snapshot)
 
+        if relay_probe == "yes":
+            # Fixed synthetic payloads only. The host watchdog independently
+            # bounds the attached container and the relay children.
+            probe_synthetic_relays(Path(MOUNT_TARGET),
+                                   deadline=min(deadline, time.monotonic() + 5.0))
+            print(PROBE_MARKER)
+
         if synth == "yes":
             _prepare_synthetic_job(
                 approval=approval, wall=wall, run_budget=run_budget,
@@ -262,7 +279,7 @@ def main(argv: list[str] | None = None) -> int:
             env=env,
             pass_fds=(channel.read_fd,),
         )
-    except (RuntimeErrorCode, ProcessIsolationError, ValueError, OneshotError) as exc:
+    except (RuntimeErrorCode, ProcessIsolationError, ValueError, OneshotError, RelayError, OSError) as exc:
         code = str(exc) if str(exc).startswith("MD08_") else "MD08_C4B_SUPERVISOR_FAILED"
         print(f"MD08C4B_ERROR={code}")
         return 1
