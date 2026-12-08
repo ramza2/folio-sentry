@@ -1,0 +1,192 @@
+"""F2-C2 restricted persistence candidate, not wired to the live Collector.
+
+No DDL or connections on import. The function contract is tested in a fresh,
+disposable PostgreSQL database only. Production deployment requires a separate
+approved privilege/DDL review and runtime integration.
+"""
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Literal
+
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import Session
+
+from app.market_data import DailyBarBatch
+from app.md08_long_history_collector import BoundPilotInstrument, PILOT_DB_IDENTITIES
+from app.price_quality import validate_reference_batch
+from app.price_repository import PriceBarStorageError, PriceBarWriteResult
+
+MD08_F2C2_LIVE_DB_ROLE_ACTIVATED: Literal[False] = False
+WORKER_ROLE = "folio_md08_writer"
+DEFINER_ROLE = "folio_md08_definer"
+
+# Candidate statements. Never execute against a production DB from application
+# startup or migrations. Fixture explicitly creates roles/schema and checks ACLs.
+# Fixed signature, qualified relations, no dynamic SQL, no arbitrary search_path.
+CANDIDATE_SQL = (
+    "CREATE SCHEMA md08_restricted",
+    "REVOKE ALL ON SCHEMA md08_restricted FROM PUBLIC",
+    "GRANT USAGE ON SCHEMA public TO folio_md08_writer, folio_md08_definer",
+    "GRANT USAGE ON SCHEMA md08_restricted TO folio_md08_writer, folio_md08_definer",
+    "GRANT CREATE ON SCHEMA md08_restricted TO folio_md08_definer",
+    """GRANT SELECT (id, market, exchange_mic, normalized_symbol, currency, active)
+       ON public.instrument TO folio_md08_writer, folio_md08_definer""",
+    "GRANT SELECT (instrument_id) ON public.tracked_instrument TO folio_md08_writer, folio_md08_definer",
+    # PostgreSQL row locking requires UPDATE privilege on at least one column.
+    # Only the non-login definer gets this narrow grant, never the collector.
+    "GRANT UPDATE (id) ON public.instrument TO folio_md08_definer",
+    "GRANT SELECT, INSERT ON public.price_bar TO folio_md08_definer",
+    """
+CREATE FUNCTION md08_restricted.write_bar(
+    p_key text, p_instrument uuid, p_day date, p_open numeric, p_high numeric,
+    p_low numeric, p_close numeric, p_volume numeric, p_fetched timestamptz
+) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $body$
+DECLARE
+    locked_id uuid;
+    market_zone text;
+    inserted_id uuid;
+BEGIN
+    IF p_key IS NULL OR p_key NOT IN ('KR:005930', 'US:AAPL') THEN
+        RAISE EXCEPTION 'MD08_F2C2_PILOT_DENIED';
+    END IF;
+
+    -- Preserve the instrument row lock until the enclosing transaction ends.
+    -- Recheck tracking existence as well as active identity at persistence time.
+    SELECT i.id INTO locked_id
+      FROM public.instrument AS i
+     WHERE i.id = p_instrument AND i.active IS TRUE
+       AND ((p_key = 'KR:005930' AND i.market = 'KR' AND i.exchange_mic = 'XKRX'
+             AND i.normalized_symbol = '005930' AND i.currency = 'KRW')
+         OR (p_key = 'US:AAPL' AND i.market = 'US' AND i.exchange_mic = 'XNAS'
+             AND i.normalized_symbol = 'AAPL' AND i.currency = 'USD'))
+       AND EXISTS (SELECT 1 FROM public.tracked_instrument AS t WHERE t.instrument_id = i.id)
+     FOR UPDATE OF i;
+    IF locked_id IS NULL THEN
+        RAISE EXCEPTION 'MD08_F2C2_PILOT_DENIED';
+    END IF;
+    market_zone := CASE p_key WHEN 'KR:005930' THEN 'Asia/Seoul' ELSE 'America/New_York' END;
+
+    -- All classification values are fixed by this function, not caller inputs.
+    -- Existing Python policy is also required; SQL repeats essential bounds.
+    IF p_day IS NULL OR p_fetched IS NULL OR NOT isfinite(p_day) OR NOT isfinite(p_fetched)
+       OR p_fetched > statement_timestamp() + interval '5 seconds'
+       OR p_fetched < statement_timestamp() - interval '24 hours'
+       OR p_day >= (p_fetched AT TIME ZONE market_zone)::date
+       OR p_day >= (statement_timestamp() AT TIME ZONE market_zone)::date
+       OR extract(isodow from p_day) NOT BETWEEN 1 AND 5
+       OR p_open IS NULL OR p_high IS NULL OR p_low IS NULL OR p_close IS NULL
+       OR p_volume IS NULL
+       OR NOT (p_open > 0 AND p_open < 10000000000000000
+           AND p_high > 0 AND p_high < 10000000000000000
+           AND p_low > 0 AND p_low < 10000000000000000
+           AND p_close > 0 AND p_close < 10000000000000000
+           AND scale(p_open) <= 8 AND scale(p_high) <= 8
+           AND scale(p_low) <= 8 AND scale(p_close) <= 8
+           AND p_low <= least(p_open, p_close) AND p_high >= greatest(p_open, p_close)
+           AND p_low <= p_high
+           AND p_volume >= 0 AND p_volume < 10000000000000000000000000000
+           AND p_volume = trunc(p_volume)) THEN
+        RAISE EXCEPTION 'MD08_F2C2_BAR_DENIED';
+    END IF;
+
+    INSERT INTO public.price_bar (
+        id, instrument_id, timeframe, session_date, price_basis,
+        open, high, low, close, volume, source, source_observed_at,
+        fetched_at, is_final, quality_status
+    ) VALUES (
+        gen_random_uuid(), locked_id, '1d', p_day, 'RAW',
+        p_open, p_high, p_low, p_close, p_volume, 'KIS', NULL,
+        p_fetched, false, 'PARTIAL'
+    )
+    ON CONFLICT ON CONSTRAINT uq_price_bar_identity_session_source
+    DO NOTHING RETURNING id INTO inserted_id;
+    IF inserted_id IS NOT NULL THEN
+        RETURN true;
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM public.price_bar AS b
+         WHERE b.instrument_id = locked_id AND b.timeframe = '1d'
+           AND b.session_date = p_day AND b.price_basis = 'RAW' AND b.source = 'KIS'
+           AND b.open = p_open AND b.high = p_high AND b.low = p_low
+           AND b.close = p_close AND b.volume = p_volume
+           AND b.quality_status = 'PARTIAL' AND b.is_final IS FALSE
+           AND b.source_observed_at IS NULL
+    ) THEN
+        RETURN false;
+    END IF;
+    RAISE EXCEPTION 'PRICE_BAR_CONFLICT_NEEDS_REVIEW';
+END
+$body$
+""",
+    """REVOKE ALL ON FUNCTION md08_restricted.write_bar(
+        text, uuid, date, numeric, numeric, numeric, numeric, numeric, timestamptz) FROM PUBLIC""",
+    """ALTER FUNCTION md08_restricted.write_bar(
+        text, uuid, date, numeric, numeric, numeric, numeric, numeric, timestamptz)
+        OWNER TO folio_md08_definer""",
+    "REVOKE CREATE ON SCHEMA md08_restricted FROM folio_md08_definer",
+    """GRANT EXECUTE ON FUNCTION md08_restricted.write_bar(
+        text, uuid, date, numeric, numeric, numeric, numeric, numeric, timestamptz)
+        TO folio_md08_writer""",
+)
+
+_WRITE_BAR = text("""
+SELECT md08_restricted.write_bar(
+    CAST(:key AS text), CAST(:instrument AS uuid), CAST(:day AS date),
+    CAST(:open AS numeric), CAST(:high AS numeric), CAST(:low AS numeric),
+    CAST(:close AS numeric), CAST(:volume AS numeric), CAST(:fetched AS timestamptz)
+)
+""")
+
+
+def persist_restricted_reference_batch(
+    session: Session, bound: BoundPilotInstrument, batch: DailyBarBatch, *, now: datetime,
+    allow_write: bool = False,
+) -> PriceBarWriteResult:
+    """Candidate contract, caller owns transaction, no live runtime wiring.
+
+    All input validation precedes SQL. A nested transaction makes the entire
+    batch atomic if the caller catches a later conflict. No general SELECT,
+    INSERT, UPDATE or DELETE on price_bar is needed by the collector role.
+    """
+    if allow_write is not True:
+        raise PriceBarStorageError("PRICE_BAR_WRITE_DISABLED")
+    if (not isinstance(session, Session) or type(bound) is not BoundPilotInstrument
+            or not isinstance(batch, DailyBarBatch)
+            or PILOT_DB_IDENTITIES.get(bound.key) != bound.identity
+            or batch.instrument != bound.identity or len(batch.bars) > 200):
+        raise PriceBarStorageError("MD08_F2C2_PILOT_DENIED")
+    bars = validate_reference_batch(batch, now=now)
+    if not bars:
+        return PriceBarWriteResult(0, 0)
+    if session.get_bind().dialect.name != "postgresql":
+        raise PriceBarStorageError("MD08_F2C2_POSTGRES_REQUIRED")
+    inserted = unchanged = 0
+    try:
+        with session.begin_nested():
+            for bar in bars:
+                result = session.execute(_WRITE_BAR, {
+                    "key": bound.key, "instrument": bound.instrument_id, "day": bar.session_date,
+                    "open": bar.open, "high": bar.high, "low": bar.low, "close": bar.close,
+                    "volume": bar.volume, "fetched": bar.fetched_at,
+                }).scalar_one()
+                if result is True:
+                    inserted += 1
+                elif result is False:
+                    unchanged += 1
+                else:
+                    raise PriceBarStorageError("MD08_F2C2_RESULT_INVALID")
+    except DBAPIError as exc:
+        # PostgreSQL errors can contain SQL/parameters. Expose only fixed codes.
+        diag = getattr(exc.orig, "diag", None)
+        primary = getattr(diag, "message_primary", None)
+        if getattr(exc.orig, "sqlstate", None) == "P0001" and primary in {
+            "PRICE_BAR_CONFLICT_NEEDS_REVIEW", "MD08_F2C2_PILOT_DENIED", "MD08_F2C2_BAR_DENIED",
+        }:
+            raise PriceBarStorageError(primary) from None
+        raise PriceBarStorageError("MD08_F2C2_DATABASE_FAILED") from None
+    return PriceBarWriteResult(inserted, unchanged)
