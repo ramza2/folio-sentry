@@ -232,11 +232,7 @@ class SyntheticUnixRelay:
             if _peer_uid(client) != os.geteuid():
                 raise RelayError("MD08_F2A_PEER_UID_MISMATCH")
             upstream = upstream_factory(self._deadline)
-            if (not isinstance(upstream, socket.socket)
-                    or upstream.family != socket.AF_UNIX
-                    or upstream.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM):
-                raise RelayError("MD08_F2A_SYNTHETIC_UPSTREAM_REQUIRED")
-            upstream.getpeername()
+            self._validate_upstream(upstream)
             _remaining(self._deadline)
             result = _pump(client, upstream, deadline=self._deadline,
                            limits=self._limits, remaining_bytes=self._limits.max_bytes - self._bytes)
@@ -256,6 +252,15 @@ class SyntheticUnixRelay:
                 client.close()
             if isinstance(upstream, socket.socket):
                 upstream.close()
+
+    def _validate_upstream(self, upstream: socket.socket) -> None:
+        # Default path remains strictly synthetic; dedicated subclasses must
+        # independently enforce a fixed destination before pumping any bytes.
+        if (not isinstance(upstream, socket.socket)
+                or upstream.family != socket.AF_UNIX
+                or upstream.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM):
+            raise RelayError("MD08_F2A_SYNTHETIC_UPSTREAM_REQUIRED")
+        upstream.getpeername()
 
     def close(self) -> None:
         if not self._serving.acquire(blocking=False):
