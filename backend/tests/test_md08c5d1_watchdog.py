@@ -631,3 +631,47 @@ def test_relay_mode_rejects_injected_clock_before_docker(short_relay_parent):
             run_id=RUN, runner=runner, synthetic_relays=True, mono_clock=lambda: 100.0,
         )
     assert not runner.commands
+
+
+@pytest.mark.parametrize("fault", ["second-spawn-failed", "ready-child-killed"])
+def test_relay_startup_failure_blocks_create_and_preserves_pending(
+        short_relay_parent, private_watchdog_registry, monkeypatch, fault):
+    from app.md08_c5f2d2_relay_lifecycle import RelayChildren
+
+    docker = Docker()
+    pending = private_watchdog_registry / "pending.json"
+    processes = []
+    original = RelayChildren.start
+
+    def start(obj):
+        assert pending.is_file()
+        if fault == "second-spawn-failed":
+            popen = subprocess.Popen
+            def spawn(*args, **kwargs):
+                if processes:
+                    raise OSError("synthetic second child spawn failure")
+                proc = popen(*args, **kwargs)
+                processes.append(proc)
+                return proc
+            with monkeypatch.context() as mp:
+                mp.setattr(subprocess, "Popen", spawn)
+                original(obj)
+        else:
+            original(obj)
+            processes.extend(obj.children.values())
+            processes[0].kill()
+            processes[0].wait(timeout=3)
+
+    monkeypatch.setattr(RelayChildren, "start", start)
+    evidence = execute_supervised_synthetic(
+        parent=short_relay_parent, image_id=IMAGE, expected_revision=REVISION,
+        run_id=RUN, runner=docker, synthetic_relays=True,
+    )
+    assert processes
+    assert all(proc.poll() is not None for proc in processes)
+    assert not evidence.cleanup_verified and evidence.reason != "PASS"
+    assert pending.exists()
+    assert not any(c[0] in ("create", "start", "rm") for c in docker.commands)
+    scratch = Path(json.loads(pending.read_text())["scratch"])
+    assert not list((scratch / "relay").iterdir())
+    assert json.loads((scratch / "watchdog-relay-cleanup.json").read_text())["cleanup_verified"]
