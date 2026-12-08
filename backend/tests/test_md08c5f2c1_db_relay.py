@@ -243,12 +243,13 @@ def test_actual_pg_named_unix_relay_to_local_tcp_fixture(pin, monkeypatch):
                 conn.close()
                 raise
         monkeypatch.setattr(relay, "_dial_db", local_dial)
-        def fixture_peer(upstream):
+        def fixture_peer():
             try:
                 raw, _ = listener.accept()
                 with raw:
                     raw.settimeout(3)
-                    assert raw.makefile("rb").read() == b"synthetic-query"
+                    with raw.makefile("rb") as stream:
+                        assert stream.read() == b"synthetic-query"
                     raw.sendall(b"synthetic-response")
                     raw.shutdown(socket.SHUT_WR)
             except BaseException as exc:
@@ -265,7 +266,7 @@ def test_actual_pg_named_unix_relay_to_local_tcp_fixture(pin, monkeypatch):
             monkeypatch.setattr(obj, "_pin", SimpleNamespace(ipv4="127.0.0.1"))
             monkeypatch.setattr(relay, "_dial_db", lambda _pin, until: local_dial(pin, until))
             with obj:
-                threads = [threading.Thread(target=fixture_peer, args=(None,), daemon=True),
+                threads = [threading.Thread(target=fixture_peer, daemon=True),
                            threading.Thread(target=serve, args=(obj,), daemon=True)]
                 for thread in threads:
                     thread.start()
