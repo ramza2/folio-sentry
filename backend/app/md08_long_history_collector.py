@@ -767,6 +767,7 @@ class Md08LongHistoryCollector:
         self._restricted_ci = restricted_ci_persistence
         self._restricted_deadline = None
         self._restricted_socket_dir = None
+        self._restricted_scope = None
         if self._restricted_ci:
             from app.md08_c5f2d3_protocol import require_fixture
             require_fixture()
@@ -811,6 +812,16 @@ class Md08LongHistoryCollector:
         assert LIVE_HTTPS_AUTHORIZED_BY_CONSTANTS_ALONE is False
         assert_c2_does_not_alone_authorize_live()
 
+    def _assert_restricted_scope(self, session: Session) -> None:
+        from app.md08_c5f2c2_restricted_db import require_approved_window, require_ci_restricted_session
+        from app.md08_c5f2d3_protocol import require_fixture, require_time
+        require_fixture()
+        require_time(self._restricted_deadline)
+        require_ci_restricted_session(session, socket_directory=self._restricted_socket_dir)
+        if self._restricted_scope is None:
+            raise CollectorError("MD08_F2D4_WINDOW_DENIED")
+        require_approved_window(session, **self._restricted_scope)
+
     def _default_persist(
         self, bound: BoundPilotInstrument, batch: DailyBarBatch, *, now: datetime,
     ) -> PriceBarWriteResult:
@@ -820,10 +831,10 @@ class Md08LongHistoryCollector:
         try:
             with session.begin():
                 if self._restricted_ci:
-                    from app.md08_c5f2c2_restricted_db import persist_restricted_reference_batch, require_ci_restricted_session
+                    from app.md08_c5f2c2_restricted_db import persist_restricted_reference_batch
                     from app.md08_c5f2d3_protocol import require_fixture
                     require_fixture()
-                    require_ci_restricted_session(session, socket_directory=self._restricted_socket_dir)
+                    self._assert_restricted_scope(session)
                     window = self._require_current_window_matches_plan(bound.key, bound)
                     if any(not window.start <= bar.session_date <= window.end for bar in batch.bars):
                         raise CollectorError("MD08_C2_DATE_OUT_OF_WINDOW")
@@ -845,12 +856,9 @@ class Md08LongHistoryCollector:
             with session.begin():
                 if self._restricted_ci:
                     from app.md08_c5f2d3_protocol import require_fixture
-                    from app.md08_c5f2c2_restricted_db import require_ci_restricted_session
-                    from sqlalchemy import text
                     require_fixture()
-                    require_ci_restricted_session(session, socket_directory=self._restricted_socket_dir)
-                    # Actually open a restricted transaction for empty windows.
-                    session.execute(text("SELECT 1")).scalar_one()
+                    # Empty windows must still match the administrator scope.
+                    self._assert_restricted_scope(session)
         finally:
             session.close()
 
@@ -1010,6 +1018,13 @@ class Md08LongHistoryCollector:
 
         # Re-check identity immediately pre-HTTP (cancel/inactive race).
         bound = self._resolve_bound(key)
+        if self._restricted_ci:
+            self._restricted_scope = {
+                "approval_id": job.approval_id, "job_id": job_id,
+                "attempt_id": attempt_id, "bound": bound, "window": window,
+            }
+            with self._session_factory() as session:
+                self._assert_restricted_scope(session)
 
         finite = wrap_finite_in_flight(
             transport,

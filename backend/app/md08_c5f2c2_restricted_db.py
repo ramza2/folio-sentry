@@ -41,6 +41,31 @@ CANDIDATE_SQL = (
     # Only the non-login definer gets this narrow grant, never the collector.
     "GRANT UPDATE (id) ON public.instrument TO folio_md08_definer",
     "GRANT SELECT, INSERT ON public.price_bar TO folio_md08_definer",
+    # Owner/admin alone installs or replaces the single authorized window.
+    # No grant to writer; definer may only read and lock the scope row.
+    """CREATE TABLE md08_restricted.approved_window (
+        singleton boolean PRIMARY KEY CHECK (singleton IS TRUE),
+        approval_id text NOT NULL CHECK (length(approval_id) BETWEEN 1 AND 128),
+        job_id uuid NOT NULL,
+        attempt_id uuid NOT NULL,
+        instrument_key text NOT NULL CHECK (instrument_key IN ('KR:005930','US:AAPL')),
+        instrument_id uuid NOT NULL REFERENCES public.instrument(id),
+        target_start date NOT NULL,
+        target_end date NOT NULL,
+        window_start date NOT NULL,
+        window_end date NOT NULL,
+        expires_at timestamptz NOT NULL,
+        CHECK (isfinite(target_start) AND isfinite(target_end)
+            AND isfinite(window_start) AND isfinite(window_end)
+            AND isfinite(expires_at)),
+        CHECK (target_end - target_start = 364),
+        CHECK (window_start >= target_start AND window_end <= target_end
+            AND window_end - window_start BETWEEN 0 AND 99
+            AND (target_end - window_end) % 100 = 0
+            AND window_start = greatest(target_start, window_end - 99))
+    )""",
+    "REVOKE ALL ON TABLE md08_restricted.approved_window FROM PUBLIC",
+    "GRANT SELECT, UPDATE (singleton) ON md08_restricted.approved_window TO folio_md08_definer",
     """
 CREATE FUNCTION md08_restricted.write_bar(
     p_key text, p_instrument uuid, p_day date, p_open numeric, p_high numeric,
@@ -53,9 +78,21 @@ DECLARE
     locked_id uuid;
     market_zone text;
     inserted_id uuid;
+    scope_id boolean;
 BEGIN
     IF p_key IS NULL OR p_key NOT IN ('KR:005930', 'US:AAPL') THEN
         RAISE EXCEPTION 'MD08_F2C2_PILOT_DENIED';
+    END IF;
+
+    -- The writer cannot read, create, extend or replace this owner-issued
+    -- scope. Lock it before the instrument; a scope replacement waits for
+    -- the enclosing write transaction. No caller-controlled date expansion.
+    SELECT w.singleton INTO scope_id
+      FROM md08_restricted.approved_window AS w
+     WHERE w.singleton IS TRUE AND w.expires_at > clock_timestamp()
+     FOR SHARE OF w;
+    IF scope_id IS DISTINCT FROM true THEN
+        RAISE EXCEPTION 'MD08_F2D4_WINDOW_DENIED';
     END IF;
 
     -- Preserve the instrument row lock until the enclosing transaction ends.
@@ -97,6 +134,16 @@ BEGIN
         RAISE EXCEPTION 'MD08_F2C2_BAR_DENIED';
     END IF;
 
+    -- Recheck expiry after any lock wait and validation, before insertion.
+    IF NOT EXISTS (
+        SELECT 1 FROM md08_restricted.approved_window AS w
+         WHERE w.singleton IS TRUE AND w.instrument_key = p_key
+           AND w.instrument_id = p_instrument
+           AND p_day BETWEEN w.window_start AND w.window_end
+           AND w.expires_at > clock_timestamp()
+    ) THEN
+        RAISE EXCEPTION 'MD08_F2D4_WINDOW_DENIED';
+    END IF;
     INSERT INTO public.price_bar (
         id, instrument_id, timeframe, session_date, price_basis,
         open, high, low, close, volume, source, source_observed_at,
@@ -131,6 +178,28 @@ $body$
     """ALTER FUNCTION md08_restricted.write_bar(
         text, uuid, date, numeric, numeric, numeric, numeric, numeric, timestamptz)
         OWNER TO folio_md08_definer""",
+    """CREATE FUNCTION md08_restricted.scope_matches(
+        p_approval text, p_job uuid, p_attempt uuid, p_key text,
+        p_instrument uuid, p_start date, p_end date
+    ) RETURNS boolean LANGUAGE sql SECURITY DEFINER
+    SET search_path = pg_catalog, pg_temp
+    AS $body$
+        SELECT EXISTS (
+            SELECT 1 FROM md08_restricted.approved_window w
+            WHERE w.singleton IS TRUE AND w.approval_id = p_approval
+              AND w.job_id = p_job AND w.attempt_id = p_attempt
+              AND w.instrument_key = p_key AND w.instrument_id = p_instrument
+              AND w.window_start = p_start AND w.window_end = p_end
+              AND w.expires_at > clock_timestamp()
+            FOR SHARE OF w
+        )
+    $body$""",
+    """ALTER FUNCTION md08_restricted.scope_matches(text,uuid,uuid,text,uuid,date,date)
+        OWNER TO folio_md08_definer""",
+    """REVOKE ALL ON FUNCTION md08_restricted.scope_matches(text,uuid,uuid,text,uuid,date,date)
+        FROM PUBLIC""",
+    """GRANT EXECUTE ON FUNCTION md08_restricted.scope_matches(text,uuid,uuid,text,uuid,date,date)
+        TO folio_md08_writer""",
     "REVOKE CREATE ON SCHEMA md08_restricted FROM folio_md08_definer",
     """GRANT EXECUTE ON FUNCTION md08_restricted.write_bar(
         text, uuid, date, numeric, numeric, numeric, numeric, numeric, timestamptz)
@@ -163,6 +232,25 @@ def require_ci_restricted_session(session: Session, *, socket_directory: Path | 
             or not socket_directory.is_absolute() or url.host != str(socket_directory)
             or url.port != 5432 or url.query):
         raise PriceBarStorageError("MD08_F2D3_DB_SOCKET_REQUIRED")
+
+
+def require_approved_window(session: Session, *, approval_id: str, job_id: str,
+                            attempt_id: str, bound: BoundPilotInstrument, window) -> None:
+    """Read-only exact scope verdict. No permission to grant/extend a scope."""
+    require_ci_restricted_session(session)
+    try:
+        verdict = session.execute(text("""
+            SELECT md08_restricted.scope_matches(
+                CAST(:approval AS text), CAST(:job AS uuid), CAST(:attempt AS uuid),
+                CAST(:key AS text), CAST(:instrument AS uuid),
+                CAST(:start AS date), CAST(:end AS date))
+        """), {"approval": approval_id, "job": job_id, "attempt": attempt_id,
+                "key": bound.key, "instrument": bound.instrument_id,
+                "start": window.start, "end": window.end}).scalar_one()
+    except DBAPIError:
+        raise PriceBarStorageError("MD08_F2C2_DATABASE_FAILED") from None
+    if verdict is not True:
+        raise PriceBarStorageError("MD08_F2D4_WINDOW_DENIED")
 
 
 def persist_restricted_reference_batch(
@@ -209,6 +297,7 @@ def persist_restricted_reference_batch(
         primary = getattr(diag, "message_primary", None)
         if getattr(exc.orig, "sqlstate", None) == "P0001" and primary in {
             "PRICE_BAR_CONFLICT_NEEDS_REVIEW", "MD08_F2C2_PILOT_DENIED", "MD08_F2C2_BAR_DENIED",
+            "MD08_F2D4_WINDOW_DENIED",
         }:
             raise PriceBarStorageError(primary) from None
         raise PriceBarStorageError("MD08_F2C2_DATABASE_FAILED") from None

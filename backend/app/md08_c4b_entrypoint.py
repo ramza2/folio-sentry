@@ -184,7 +184,7 @@ def main(argv: list[str] | None = None) -> int:
         run_budget = validate_run_budget(float(budget_raw))
         deadline = started + run_budget
         host_deadline_raw = os.environ.get(ENV_HOST_DEADLINE_MONOTONIC, "").strip()
-        if synth == "yes":
+        if synth == "yes" and relay_probe != "yes":
             if host_deadline_raw:
                 raise OneshotError("MD08_C5C2_SYNTHETIC_HOST_DEADLINE_FORBIDDEN")
         else:

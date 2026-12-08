@@ -7,7 +7,7 @@ create, with independently verified name/image/run/policy labels.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import math
 import os
@@ -28,8 +28,12 @@ from app.md08_c4b_oneshot import (
 )
 from app.md08_c4b_harness import (
     APPROVAL_ID, QUIET, prepare_scratch_workspace, seed_progress_synthetic_sqlite,
+    _fake_show, _valid_next_fires, _usec,
 )
-from app.md08_c5c2_host_admission import CLEANUP_RESERVE_SECONDS
+from app.md08_c5c2_host_admission import (
+    CLEANUP_RESERVE_SECONDS, ENV_HOST_DEADLINE_MONOTONIC, validate_host_admission,
+)
+from app.md08_md06_ops_refresh import refresh_projection_and_observation
 from app.md08_https_adapter import MD08C3_LIVE_HTTPS_RUNTIME_ACTIVATED
 from app.md08_c5f2d2_relay_lifecycle import (
     ENV_SYNTHETIC_RELAY_PROBE, MOUNT_TARGET, PROBE_MARKER, RelayChildren, RelayError,
@@ -287,6 +291,21 @@ def _execute_supervised_synthetic(
         raise OneshotError("MD08_C5D_RUN_IDENTITY_INVALID")
     _assert_safe_parent(parent)
     root, mounts, _ = prepare_scratch_workspace(parent, now=now)
+    host_table = None
+    if synthetic_relays:
+        # Host admission requires enabled timers. Only scratch fixtures are
+        # refreshed here; never touch actual systemd or production paths.
+        kr_next, us_next = _valid_next_fires(now)
+        host_table = _fake_show(now=now, kr_next=kr_next, us_next=us_next)
+        host_table["foliosentry-backup.timer"].update(
+            ActiveState="active", SubState="waiting", UnitFileState="enabled",
+            NextElapseUSecRealtime=_usec(now + timedelta(hours=3)),
+        )
+        refresh_projection_and_observation(
+            source_config_dir=root / "config", projection_dir=mounts.host_md06_ro,
+            kis_shared_dir=mounts.host_kis_shared, lock_root=mounts.host_kis_shared,
+            show=lambda unit: host_table[unit], now=now,
+        )
     seed_progress_synthetic_sqlite(mounts.host_md08_progress)
     plan = build_oneshot_launch_plan(
         image_digest=image_id, approval_id=APPROVAL_ID, mounts=mounts,
@@ -382,6 +401,19 @@ def _execute_supervised_synthetic(
             raise OneshotError("MD08_C5D_RESIDUAL_QUERY_INVALID")
         return ids
 
+    def admit_host():
+        admission = validate_host_admission(
+            mounts=mounts, run_budget_seconds=plan.run_budget_seconds,
+            show=lambda unit: host_table[unit], wall_clock=lambda: now,
+            mono_clock=mono_clock, outer_deadline_monotonic=deadline,
+        )
+        # This mode starts the outer clock before scratch creation. Admission
+        # must never grant a later deadline or create a second independent one.
+        if admission.deadline_monotonic != deadline:
+            raise OneshotError("MD08_F2D4_HOST_DEADLINE_MISMATCH")
+        require_time(launch_deadline)
+        return admission.snapshot
+
     with hold_common_launcher_flock(mounts.host_md08_progress):
         try:
             pinned = _fingerprint(mounts)
@@ -399,10 +431,10 @@ def _execute_supervised_synthetic(
                 raise OneshotError("MD08_C5D_IMAGE_IDENTITY_MISMATCH")
             if list_run(until=launch_deadline, all_oneshot=True) or list_run(until=launch_deadline):
                 raise OneshotError("MD08_C5D_RESIDUAL_RUN_BLOCKED")
-            snap = load_and_bind_linked_snapshot_for_worker(
+            snap = (admit_host() if synthetic_relays else load_and_bind_linked_snapshot_for_worker(
                 projection_dir=mounts.host_md06_ro, kis_shared_dir=mounts.host_kis_shared,
                 now=now, run_budget_seconds=plan.run_budget_seconds,
-            )
+            ))
             digest = snapshot_digest(snap)
             argv = docker_run_argv(
                 plan, linked_snapshot_digest=digest, allow_synthetic_harness=True,
@@ -419,6 +451,7 @@ def _execute_supervised_synthetic(
                 argv[image_index:image_index] = [
                     "--mount", f"type=bind,src={relay_dir},dst={MOUNT_TARGET},readonly=true,bind-propagation=rprivate",
                     "-e", f"{ENV_SYNTHETIC_RELAY_PROBE}=yes",
+                    "-e", f"{ENV_HOST_DEADLINE_MONOTONIC}={deadline}",
                 ]
             create_args = ["create", "--pull=never", "--init=false"] + [
                 x for x in argv[2:] if x != "--rm"
@@ -450,6 +483,8 @@ def _execute_supervised_synthetic(
                                  for name, proc in relays.children.items()},
                 })
                 relays.assert_ready()
+                if snapshot_digest(admit_host()) != digest:
+                    raise OneshotError("MD08_C5C2_HOST_SNAPSHOT_CHANGED")
                 require_time(launch_deadline)
             checked(create_args, until=launch_deadline)
             if cid is None:
@@ -483,6 +518,11 @@ def _execute_supervised_synthetic(
             # Bound the attached client; cleanup always targets a verified
             # ID, even when timeout leaves the daemon-side container alive.
             if relays is not None:
+                if snapshot_digest(admit_host()) != digest:
+                    raise OneshotError("MD08_C5C2_HOST_SNAPSHOT_CHANGED")
+                if _fingerprint(mounts) != pinned:
+                    raise OneshotError("MD08_C5D_MOUNT_IDENTITY_CHANGED")
+                _verify_synthetic_credentials(mounts)
                 relays.assert_ready()
             run = call(["start", "-a", cid], until=launch_deadline, cap=plan.run_budget_seconds)
             exit_code = run.returncode

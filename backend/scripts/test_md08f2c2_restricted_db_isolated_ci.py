@@ -19,6 +19,7 @@ import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import patch
+from uuid import uuid4
 
 import psycopg
 from psycopg import sql
@@ -32,7 +33,7 @@ from app import md08_c5f2c1_db_relay as relay
 from app.md08_c5f2a_unix_relay import RelayLimits
 from app.md08_c5f2c2_restricted_db import (
     CANDIDATE_SQL, DEFINER_ROLE, WORKER_ROLE, _WRITE_BAR,
-    persist_restricted_reference_batch,
+    persist_restricted_reference_batch, require_approved_window,
 )
 from app.md08_instrument_resolve import resolve_bound_pilot_from_session
 from app.md08_long_history_collector import CollectorError
@@ -121,14 +122,38 @@ def seed(engine):
     return ids
 
 
+def install_fixture_scope(admin_engine, *, approval, job, attempt, key, instrument,
+                          target_end, window, expired=False):
+    # This admin operation is CI fixture only; no application/runtime scope
+    # provisioning path is introduced. The worker never receives admin creds.
+    with admin_engine.begin() as admin:
+        admin.execute(text("DELETE FROM md08_restricted.approved_window"))
+        admin.execute(text("""
+            INSERT INTO md08_restricted.approved_window (
+                singleton, approval_id, job_id, attempt_id, instrument_key,
+                instrument_id, target_start, target_end, window_start, window_end, expires_at)
+            VALUES (true, :approval, :job, :attempt, :key, :instrument,
+                    :target_start, :target_end, :start, :end,
+                    clock_timestamp() + CAST(:ttl AS integer) * interval '1 second')
+        """), {"approval": approval, "job": job, "attempt": attempt, "key": key,
+                "instrument": instrument, "target_start": target_end-timedelta(days=364),
+                "target_end": target_end, "start": window.start, "end": window.end,
+                "ttl": -1 if expired else 119})
+
+
 def run_role_checks(db, admin_engine, ids):
     now = datetime.now(timezone.utc)
-    day = (now - timedelta(days=3)).date()
+    day = (now - timedelta(days=10)).date()
     while day.weekday() >= 5:
         day -= timedelta(days=1)
     new_day = day - timedelta(days=1)
     while new_day.weekday() >= 5:
         new_day -= timedelta(days=1)
+    from app.md08_long_history_planner import CalendarWindow
+    scope = dict(approval="synthetic-d4-role-test", job=uuid4(), attempt=uuid4(),
+                 key=KR, instrument=ids["005930"], target_end=day,
+                 window=CalendarWindow(day-timedelta(days=99), day))
+    install_fixture_scope(admin_engine, **scope)
     with db.begin():
         assert db.execute(text("SELECT current_user, session_user, current_database()")).one() == (
             WORKER_ROLE, WORKER_ROLE, DB,
@@ -166,12 +191,32 @@ def run_role_checks(db, admin_engine, ids):
             "CREATE TEMP TABLE md08_forbidden (id int)",
             "CREATE SCHEMA md08_forbidden",
             "SET ROLE folio_md08_definer",
+            "SELECT * FROM md08_restricted.approved_window",
+            "UPDATE md08_restricted.approved_window SET expires_at=clock_timestamp()",
+            "DELETE FROM md08_restricted.approved_window",
+            "INSERT INTO md08_restricted.approved_window DEFAULT VALUES",
         ):
             assert_denied(db, statement)
 
         bar = DailyBarCandidate(day, Decimal("100"), Decimal("110"), Decimal("90"),
                                 Decimal("105"), 123, "RAW", "KIS", now)
         batch = DailyBarBatch(kr.identity, (bar,))
+        verdict = dict(approval_id=scope["approval"], job_id=str(scope["job"]),
+                       attempt_id=str(scope["attempt"]), bound=kr, window=scope["window"])
+        require_approved_window(db, **verdict)
+        for changes in (
+            {"approval_id": "wrong"},
+            {"job_id": str(uuid4())},
+            {"attempt_id": str(uuid4())},
+            {"bound": us},
+            {"window": CalendarWindow(scope["window"].start+timedelta(days=1), day)},
+        ):
+            try:
+                require_approved_window(db, **{**verdict, **changes})
+            except PriceBarStorageError as exc:
+                assert str(exc) == "MD08_F2D4_WINDOW_DENIED"
+            else:
+                raise AssertionError("wrong scope accepted")
         first = persist_restricted_reference_batch(db, kr, batch, now=now, allow_write=True)
         assert (first.inserted, first.unchanged) == (1, 0)
         # The function lock survives function return and nested savepoint release.
@@ -184,6 +229,18 @@ def run_role_checks(db, admin_engine, ids):
                 assert exc.orig.sqlstate == "55P03"
             else:
                 raise AssertionError("instrument row lock not held")
+            finally:
+                other.rollback()
+
+        # Owner cannot replace an in-flight scope until the transaction ends.
+        with admin_engine.connect() as other:
+            other.execute(text("SET LOCAL lock_timeout = '100ms'"))
+            try:
+                other.execute(text("UPDATE md08_restricted.approved_window SET expires_at=expires_at"))
+            except DBAPIError as exc:
+                assert exc.orig.sqlstate == "55P03"
+            else:
+                raise AssertionError("approved window row lock not held")
             finally:
                 other.rollback()
 
@@ -201,6 +258,14 @@ def run_role_checks(db, admin_engine, ids):
             ({"fetched": now - timedelta(days=2)}, "MD08_F2C2_BAR_DENIED"),
         ):
             assert_candidate_denied(db, {**params, **overrides}, code)
+        for outside in (scope["window"].start-timedelta(days=7),
+                        day+timedelta(days=1)):
+            # Use valid historical weekdays outside the approved window.
+            while outside.weekday() >= 5:
+                outside += timedelta(days=1)
+            assert_candidate_denied(db, {**params, "day": outside}, "MD08_F2D4_WINDOW_DENIED")
+        assert_candidate_denied(db, {**params, "key": US, "instrument": ids["AAPL"]},
+                                "MD08_F2D4_WINDOW_DENIED")
 
     # Real committed replay preserves first fetched_at; mismatch rolls back
     # earlier insert in the same batch, even if caller commits outer transaction.
@@ -226,6 +291,15 @@ def run_role_checks(db, admin_engine, ids):
                               False, None, now, Decimal("105"))
         assert other.execute(text("SELECT count(*) FROM public.tracked_instrument")).scalar_one() == 3
         assert other.execute(text("SELECT quantity FROM public.tracked_instrument LIMIT 1")).scalar_one() == 2
+    # Missing and expired scopes fail even if the same write was previously valid.
+    install_fixture_scope(admin_engine, **scope, expired=True)
+    with db.begin():
+        assert_candidate_denied(db, params, "MD08_F2D4_WINDOW_DENIED")
+    with admin_engine.begin() as other:
+        other.execute(text("DELETE FROM md08_restricted.approved_window"))
+    with db.begin():
+        assert_candidate_denied(db, params, "MD08_F2D4_WINDOW_DENIED")
+    print("FOLIOSENTRY_MD08F2D4_DB_WINDOW_SCOPE_PASS")
     print("FOLIOSENTRY_MD08F2C2_RESTRICTED_SQL_AND_REPLAY_PASS")
 
 
@@ -322,6 +396,9 @@ def collector_protocol_acceptance(conn, admin_engine, directory, ids, outer_dead
         assert day <= window.end
         bound = bind_raw_daily_request(key=KR, exchange_mic="XKRX", window=window)
         attempt_id = bundle.progress.current_attempt_id(KR)
+        install_fixture_scope(admin_engine, approval=approval.approval_id,
+                              job=job.job_id, attempt=attempt_id, key=KR,
+                              instrument=ids["005930"], target_end=target, window=window)
         observed_phases = []
         handler_stage = "NOT_ENTERED"
         payload = {"rt_cd": "0", "output2": [{
@@ -529,8 +606,18 @@ def relay_acceptance(admin_engine, ids, password):
                     with restricted_engine.connect() as conn:
                         with Session(bind=conn) as session:
                             run_role_checks(session, admin_engine, ids)
-                    with restricted_engine.connect() as conn:
-                        collector_protocol_acceptance(conn, admin_engine, root, ids, outer_deadline)
+                    from app.md08_c5f2d4_worker_db import open_ci_worker_connection
+                    from app.md08_c5f2d3_protocol import ENV_INTEGRATION
+                    with patch.dict(os.environ, {
+                        ENV_INTEGRATION: "yes",
+                        "FOLIOSENTRY_MD08_C3_SYNTHETIC_INTEGRATION": "yes",
+                        "FOLIOSENTRY_MD08_OPS_LIVE_HTTPS_APPROVED": "no",
+                    }):
+                        with open_ci_worker_connection(
+                            directory=root, secret_directory=root, deadline=outer_deadline,
+                        ) as conn:
+                            collector_protocol_acceptance(conn, admin_engine, root, ids, outer_deadline)
+                    print("FOLIOSENTRY_MD08F2D4_WORKER_SECRET_UNIX_DB_PASS")
                 finally:
                     restricted_engine.dispose()
                     worker.join(105)
