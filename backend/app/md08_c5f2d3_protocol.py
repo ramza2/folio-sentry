@@ -80,6 +80,16 @@ class IsolatedWindowTlsTransport:
             overall_timeout=min(10.0, require_time(deadline)),
         )
 
+    @property
+    def deadline(self):
+        return self._deadline
+
+    def assert_window(self, key, window):
+        require_fixture()
+        require_time(self._deadline)
+        if self._attempted or key != self._bound.key or window != self._bound.window:
+            raise CollectorError("MD08_F2D3_WINDOW_INVALID")
+
     def cancel_in_flight(self):
         self._adapter.cancel_in_flight()
 
