@@ -18,6 +18,11 @@ RESULT = re.compile(
     r"TOKEN_NOT_READY_GAP|TOKEN_NOT_READY_DENIED)"
     r" ATTEMPTS=([0-9]+) INSERTED=([0-9]+) UNCHANGED=([0-9]+) EMPTY=([0-9]+)"
 )
+FAILURE = re.compile(
+    r"MD06_FAILURE_STAGE=(PROVIDER_INIT|WINDOW|FETCH|BATCH_CONTRACT|QUALITY|STORE)"
+    r" MD06_FAILURE_REASON=(TOKEN|RATE_LIMIT|KIS_ERROR|DATA_CONTRACT|QUALITY|"
+    r"PRICE_CONFLICT|STORAGE|DB_ERROR|COLLECTION_GUARD|UNKNOWN)"
+)
 KEYS = {"enabled", "allow_new_token", "backend_image"}
 # Stay under systemd TimeoutStartSec=20min. Inner `timeout` SIGTERM/KILL the
 # collector inside the container so a host-side kill of `docker exec` does not
@@ -61,7 +66,7 @@ def checked(run, args):
     return result.stdout.strip()
 
 
-def collect(market, config, run=docker):
+def collect(market, config, run=docker, *, on_failure=None):
     if market not in ("KR", "US"):
         raise ValueError("INVALID_MARKET")
     if not config["enabled"]:
@@ -84,6 +89,7 @@ def collect(market, config, run=docker):
     exec_args = ["exec", "--user", expected_user,
         "-e", "FOLIOSENTRY_MD06_AUTO_COLLECT_ENABLED=yes",
         "-e", "FOLIOSENTRY_MD06_STORAGE_ENABLED=yes",
+        "-e", "FOLIOSENTRY_MD06_SAFE_DIAGNOSTICS=yes",
         "-e", "FOLIOSENTRY_MD06_NEW_TOKEN_ISSUE_ALLOWED=" + ("yes" if config["allow_new_token"] else "no"),
         cid, "timeout", f"--kill-after={KILL_GRACE_SEC}s", f"{WRAPPER_EXEC_TIMEOUT_SEC}s",
         "python", "-m", "app.md06_daily_collector", "--market", market,
@@ -97,12 +103,21 @@ def collect(market, config, run=docker):
         # Host client timed out; inner timeout should already have stopped work.
         return "REVIEW_REQUIRED", None, 1
     line = result.stdout.strip()
-    match = RESULT.fullmatch(line)
+    lines = line.split("\n")
+    match = RESULT.fullmatch(lines[0])
+    failure = FAILURE.fullmatch(lines[1]) if len(lines) == 2 else None
+    if len(lines) != 1 and not (
+        failure and match and match.group(1) == "STOPPED_ON_ERROR"
+        and result.returncode == 1
+    ):
+        return "REVIEW_REQUIRED", None, 1
     if match:
         status = match.group(1)
         counts = dict(zip(("attempts", "inserted", "unchanged", "empty"),
                           (int(v) for v in match.groups()[1:])))
         if result.returncode == (1 if status == "STOPPED_ON_ERROR" else 0):
+            if failure and on_failure is not None:
+                on_failure(*failure.groups())
             return status, counts, result.returncode
     if result.returncode == 0 and line == "MD06_STATUS=OUTSIDE_WINDOW":
         return "OUTSIDE_WINDOW", None, 0
@@ -151,8 +166,11 @@ def main():
     except Exception:
         print("MD06_SCHEDULE_CONFIG_UNAVAILABLE_OR_UNSAFE")
         return 2
+    failures = []
     try:
-        status, counts, code = collect(args.market, config)
+        status, counts, code = collect(
+            args.market, config, on_failure=lambda stage, reason: failures.append((stage, reason)),
+        )
     except Exception:
         status, counts, code = "PREFLIGHT_FAILED", None, 1
     try:
@@ -164,6 +182,9 @@ def main():
     print("MD06_SCHEDULE_STATUS=" + status)
     if counts is not None:
         print(" ".join(k.upper() + "=" + str(v) for k, v in counts.items()))
+    if status == "STOPPED_ON_ERROR" and failures:
+        stage, reason = failures[0]
+        print(f"MD06_FAILURE_STAGE={stage} MD06_FAILURE_REASON={reason}")
     return code
 
 
