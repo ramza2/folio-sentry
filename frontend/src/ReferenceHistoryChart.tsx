@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { loadReferenceHistory, priceUnits, type RealTracked, type ReferenceHistory,
+import { loadReferenceHistory, priceUnits, ReferenceConflictError, type RealTracked, type ReferenceHistory,
   type ReferenceHistoryDays } from "./realPortfolioApi";
 import { indicatorUnits, loadIndicatorCapability, loadReferenceAnalysis, type IndicatorField,
   type IndicatorPoint, type ReferenceAnalysis } from "./referenceAnalysis";
@@ -164,6 +164,7 @@ export default function ReferenceHistoryChart({ item, close }: {
   const [selected, setSelected] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [analysisConflict, setAnalysisConflict] = useState("");
   const [refresh, setRefresh] = useState(0);
   const [capability, setCapability] = useState(false);
   const [analysisMode, setAnalysisMode] = useState(false);
@@ -212,16 +213,24 @@ export default function ReferenceHistoryChart({ item, close }: {
     setHistory(null);
     setAnalysis(null);
     setError("");
+    setAnalysisConflict("");
     const request = analysisMode && capability
       ? loadReferenceAnalysis(item.id, item.instrument.currency, days, controller.signal)
-          .then(result => ({ data: result.history, result }))
+          .then(result => ({ data: result.history, result, conflict: "" }))
+          .catch(async reason => {
+            if (!(reason instanceof ReferenceConflictError) || controller.signal.aborted) throw reason;
+            // The chart is still available as marked reference-only data.
+            const data = await loadReferenceHistory(item.id, item.instrument.currency, days, controller.signal);
+            return { data, result: null, conflict: reason.message };
+          })
       : loadReferenceHistory(item.id, item.instrument.currency, days, controller.signal)
-          .then(data => ({ data, result: null }));
+          .then(data => ({ data, result: null, conflict: "" }));
     void request
-      .then(({data,result}) => {
+      .then(({data,result,conflict}) => {
         if (controller.signal.aborted) return;
         setHistory(data);
         setAnalysis(result);
+        setAnalysisConflict(conflict);
         setSelected(Math.max(0, data.bars.length-1));
       })
       .catch(reason => {
@@ -284,11 +293,12 @@ export default function ReferenceHistoryChart({ item, close }: {
   }, [item.id, backtestMode, backtestCapability, refresh]);
   const data = history?.days === days && history.tracked_id === item.id ? history : null;
   const bar = data?.bars[selected];
-  const activeAnalysis = analysisMode && capability && analysis?.history === data ? analysis : null;
+  const conflictVisible = data?.conflict_review_status === "REVIEW_REQUIRED";
+  const activeAnalysis = !conflictVisible && analysisMode && capability && analysis?.history === data ? analysis : null;
   const point = activeAnalysis?.points[selected];
-  const activeAssessment = assessmentMode && assessmentCapability &&
+  const activeAssessment = !conflictVisible && !analysisConflict && assessmentMode && assessmentCapability &&
     assessment?.tracked_id === item.id ? assessment : null;
-  const activeBacktest = backtestMode && backtestCapability &&
+  const activeBacktest = !conflictVisible && !analysisConflict && backtestMode && backtestCapability &&
     backtest?.tracked_id === item.id ? backtest : null;
   return (
     <section className="card real-card" aria-label="저장된 참고 일봉 차트">
@@ -313,6 +323,10 @@ export default function ReferenceHistoryChart({ item, close }: {
       </div>
       {loading && <p role="status">저장된 일봉을 확인 중입니다.</p>}
       {!loading && error && <p className="real-error" role="alert">{error}</p>}
+      {!loading && analysisConflict && <p className="real-error" role="alert">{analysisConflict}</p>}
+      {!loading && conflictVisible && <p className="real-error" role="alert">미해결 시세 충돌 거래일: {data?.conflict_dates?.join(", ")}. 차트는 기존 저장값을 참고용으로 표시하며 분석 결과는 제공하지 않습니다.</p>}
+      {!loading && data && (!data.conflict_review_status || data.conflict_review_status === "LEGACY_LEDGER_UNAVAILABLE") &&
+        <p className="real-muted">현재 저장소에서는 충돌 이력 확인이 지원되지 않습니다. 미해결 충돌이 없다는 의미는 아닙니다.</p>}
       {assessmentMode && assessmentCapability && <>
         {assessmentLoading && <p role="status">참고 추세 평가를 확인 중입니다.</p>}
         {!assessmentLoading && assessmentError && <p className="real-error" role="alert">{assessmentError}</p>}
@@ -426,7 +440,7 @@ export default function ReferenceHistoryChart({ item, close }: {
               <span>MA 5/20 교차 <b>{point.sma5_20_cross === null ? "데이터 부족" : point.sma5_20_cross === "UP" ? "상향 교차(골든크로스)" : point.sma5_20_cross === "DOWN" ? "하향 교차(데드크로스)" : "교차 없음"}</b></span>
             </div>}
             <label>거래일 선택 <select value={selected} onChange={e => setSelected(Number(e.target.value))}>
-              {data.bars.map((b,i) => <option key={b.session_date} value={i}>{b.session_date}</option>)}
+              {data.bars.map((b,i) => <option key={b.session_date} value={i}>{b.session_date}{data.conflict_dates?.includes(b.session_date) ? " · 검토 필요" : ""}</option>)}
             </select></label>
             {bar && <div className="real-item-values" aria-label="선택 일봉 상세">
               <span>시가 <b>{format(bar.open)} {data.currency}</b></span>
@@ -435,6 +449,7 @@ export default function ReferenceHistoryChart({ item, close }: {
               <span>종가 <b>{format(bar.close)}</b></span>
               <span>거래량 <b>{format(bar.volume)}</b></span>
               <span>앱 수신 <b>{receipt(bar.fetched_at)}</b></span>
+              {data.conflict_dates?.includes(bar.session_date) && <span>시세 상태 <b>미해결 충돌 · 검토 필요</b></span>}
             </div>}
           </>}
       </>}
