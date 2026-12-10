@@ -106,6 +106,8 @@ def require_database(session, scope):
         "SELECT current_database(), current_user, session_user"
     )).one()) != DB_IDENTITY:
         raise ValueError("MD06_RELEASE_DB_IDENTITY")
+    session.execute(text("SET LOCAL lock_timeout = '5s'"))
+    session.execute(text("SET LOCAL statement_timeout = '15s'"))
     require_schema(session)
 
 
@@ -114,11 +116,15 @@ def require_schema(session):
         raise ValueError("MD06_RELEASE_SCHEMA_REQUIRED")
     # Verify visible ledger tables are the public relations and all four
     # append-only triggers are active. No DDL or privilege changes here.
-    for table in TABLES:
+    if session.execute(text("SHOW session_replication_role")).scalar_one() != "origin":
+        raise ValueError("MD06_RELEASE_AUDIT_GUARD")
+    for table in ("alembic_version", "price_bar", "instrument", "tracked_instrument",
+                  "price_quality_evidence", "auth_owner", "auth_session", *TABLES):
         if session.execute(text(
             "SELECT to_regclass(:name) = to_regclass(:qualified)"
         ), {"name": table, "qualified": "public." + table}).scalar_one() is not True:
             raise ValueError("MD06_RELEASE_SCHEMA_REQUIRED")
+    for table in TABLES:
         triggers = session.execute(text("""
             SELECT t.tgname, t.tgtype, t.tgenabled, p.proname, n.nspname
             FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid
@@ -134,3 +140,35 @@ def require_schema(session):
         }
         if {tuple(row) for row in triggers} != expected:
             raise ValueError("MD06_RELEASE_AUDIT_GUARD")
+
+
+def main(argv=None):
+    """Collection-only read-only readiness check; never opens KIS state."""
+    import argparse
+    from sqlalchemy.orm import Session
+    from app.database import get_engine
+
+    parser = argparse.ArgumentParser(description="MD06 release collection preflight")
+    parser.add_argument("--check-collection", action="store_true")
+    args = parser.parse_args(argv)
+    if not args.check_collection or not configured("collection"):
+        print("MD06_RELEASE_COLLECTION_HOLD")
+        return 2
+    engine = None
+    try:
+        engine = get_engine()
+        with Session(engine) as db:
+            db.execute(text("SET TRANSACTION READ ONLY"))
+            require_database(db, "collection")
+        print("FOLIOSENTRY_MD06_RELEASE_COLLECTION_READONLY_PREFLIGHT_PASS")
+        return 0
+    except Exception:
+        print("MD06_RELEASE_COLLECTION_HOLD")
+        return 1
+    finally:
+        if engine is not None:
+            engine.dispose()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
