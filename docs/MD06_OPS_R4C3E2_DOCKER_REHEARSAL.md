@@ -101,3 +101,16 @@ same isolated mounts/networks before edge start. Require the additional marker
 edge diagnostics without printing raw logs. Browser HTTP checks accept repeated
 no-store directives (API plus production proxy) only; no caching policy relaxed.
 The failed run cleanup passed. No application changes or production actions.
+
+## Rehearsal #4 readiness correction
+
+Standard CI #507 passed all eight jobs. Rehearsal #4 (48510602533)
+passed migration, admission/collection, frontend readiness and nginx -t.
+Edge started, but Compose --wait failed with `has no healthcheck configured`.
+The edge intentionally disables the inherited HTTP healthcheck. Start only
+edge without --wait after verified healthy dependencies; require exact running
+container ID plus bounded host HTTPS requests (certificate verification enabled)
+to both frontend root and API readiness. Additional required marker:
+`FOLIOSENTRY_MD06_R4C3E2_EDGE_HTTPS_READY_PASS`. This changes only rehearsal
+orchestration, not the application's readiness policy or live admission.
+Cleanup passed on the failed run; browser and subsequent checks were not reached.
