@@ -104,8 +104,19 @@ def insert_md06_conflict_candidate(
         raise PriceBarStorageError("PRICE_BAR_WRITE_DISABLED")
     if not isinstance(session, Session) or not isinstance(instrument_id, UUID):
         raise PriceBarStorageError("PRICE_BAR_STORAGE_INPUT_INVALID")
+    _require_md06_ci(session, "FOLIOSENTRY_MD06_R4C1_ISOLATED_DB_TEST")
+    bars = validate_reference_batch(batch, now=now)
+    conflicts: list[Md06PriceConflict] = []
+    result = _insert_validated(session, instrument_id, batch, bars,
+                               conflicts=conflicts)
+    return Md06ConflictWriteResult(
+        result.inserted, result.unchanged, tuple(conflicts)
+    )
+
+
+def _require_md06_ci(session: Session, flag: str) -> None:
     if (
-        os.getenv("FOLIOSENTRY_MD06_R4C1_ISOLATED_DB_TEST") != "yes"
+        os.getenv(flag) != "yes"
         or os.getenv("FOLIOSENTRY_DB_HOST") != "127.0.0.1"
         or os.getenv("FOLIOSENTRY_DB_NAME") != "folio_ci"
         or os.getenv("FOLIOSENTRY_DB_USER") != "folio_ci"
@@ -123,19 +134,13 @@ def insert_md06_conflict_candidate(
         "SELECT current_database(), current_user, session_user"
     )).one()) != ("folio_ci", "folio_ci", "folio_ci"):
         raise PriceBarStorageError("MD06_R4C1_ISOLATED_ONLY")
-    bars = validate_reference_batch(batch, now=now)
-    conflicts: list[Md06PriceConflict] = []
-    result = _insert_validated(session, instrument_id, batch, bars,
-                               conflicts=conflicts)
-    return Md06ConflictWriteResult(
-        result.inserted, result.unchanged, tuple(conflicts)
-    )
 
 
 def _insert_validated(
     session: Session, instrument_id: UUID, batch: DailyBarBatch,
     bars: tuple[UnverifiedPriceBar, ...], *,
     conflicts: list[Md06PriceConflict] | None = None,
+    record_conflict=None,
 ) -> PriceBarWriteResult:
     if not bars:
         return PriceBarWriteResult(inserted=0, unchanged=0)
@@ -205,6 +210,8 @@ def _insert_validated(
                 ) if getattr(existing, name) != getattr(bar, name))
                 if not fields:
                     raise PriceBarStorageError("PRICE_BAR_CONFLICT_NEEDS_REVIEW")
+                if record_conflict is not None:
+                    record_conflict(existing, bar)
                 conflicts.append(Md06PriceConflict(bar.session_date, fields))
     # The caller owns commit/rollback; no side effects outside its transaction.
     return PriceBarWriteResult(inserted=added, unchanged=unchanged)
