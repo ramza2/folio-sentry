@@ -2803,3 +2803,30 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
   .real-item-values { grid-template-columns: 1fr; }
   .real-filter button { flex: 1; }
 }
+
+
+/* MD06 conflict management: existing real-portfolio design, local responsive table. */
+.conflict-panel { scroll-margin-top: 16px; }
+.conflict-counts { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; margin:14px 0; }
+.conflict-counts > div { border:1px solid var(--line); border-radius:9px; padding:12px; min-width:0; display:grid; gap:4px; }
+.conflict-counts span { color:var(--muted); font-size:12px; }
+.conflict-counts strong { font-size:23px; overflow-wrap:anywhere; }
+.conflict-list-row { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; border-top:1px solid var(--line); padding:12px 0; overflow-wrap:anywhere; }
+.conflict-detail { margin-top:16px; border-top:1px solid var(--line); padding-top:12px; min-width:0; }
+.conflict-table-scroll { max-width:100%; overflow-x:auto; margin:12px 0; }
+.conflict-table { width:100%; border-collapse:collapse; font-size:13px; font-variant-numeric:tabular-nums; }
+.conflict-table th,.conflict-table td { text-align:right; padding:9px; border-bottom:1px solid var(--line); white-space:nowrap; }
+.conflict-table th:first-child { text-align:left; }
+.conflict-different { background:var(--red-soft); }
+.conflict-review-fields,.conflict-audit { min-width:0; border:1px solid var(--line); border-radius:9px; padding:12px; margin-top:12px; }
+.conflict-review-fields label { display:block; margin:8px 0; }
+.conflict-review-fields textarea { display:block; box-sizing:border-box; width:100%; max-width:100%; margin-top:6px; padding:8px; border:1px solid var(--line); border-radius:7px; color:var(--text); background:transparent; resize:vertical; font:inherit; }
+.conflict-audit code { overflow-wrap:anywhere; word-break:break-word; }
+.conflict-panel .real-item-actions { flex-wrap:wrap; align-items:center; }
+.conflict-panel textarea:focus-visible { outline:2px solid var(--blue); outline-offset:2px; }
+@media(max-width:600px) {
+  .conflict-counts { gap:5px; }
+  .conflict-counts > div { padding:8px; }
+  .conflict-counts strong { font-size:19px; }
+  .conflict-list-row > div { flex-basis:100%; }
+}
