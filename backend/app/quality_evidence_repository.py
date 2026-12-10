@@ -68,7 +68,8 @@ def insert_unverified_evidence(
         raise QualityEvidenceStorageError("QUALITY_EVIDENCE_FINALITY_NOT_ATTESTED")
 
     checked_at = reviewed_at.astimezone(timezone.utc)
-    bar = session.get(PriceBar, price_bar_id)
+    # Serialize evidence creation with conflict correction of this price row.
+    bar = session.get(PriceBar, price_bar_id, populate_existing=True, with_for_update=True)
     if bar is None:
         raise QualityEvidenceStorageError("QUALITY_EVIDENCE_BAR_NOT_FOUND")
     if (
