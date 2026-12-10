@@ -387,6 +387,10 @@ def execute(conflict_id: UUID, payload: ExecuteInput, request: Request):
             db.get(Instrument, tracked.instrument_id, populate_existing=True, with_for_update=True)
             db.get(PriceBar, UUID(snapshot["price_bar_id"]),
                    populate_existing=True, with_for_update=True)
+            # Waiting for row locks does not extend approval or session lifetime.
+            if monotonic() >= approval.expires:
+                raise ReviewError("MD06_REVIEW_APPROVAL_INVALID")
+            _identity(request, db, lock=True)
             snapshot = _detail(db, conflict_id)
             if (not snapshot["review_candidate"] or not hmac.compare_digest(
                     approval.snapshot_sha256, snapshot["snapshot_sha256"])):
