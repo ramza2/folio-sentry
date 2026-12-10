@@ -104,6 +104,22 @@ with Session(get_engine()) as db:
         denied(lambda: ingest(late_failure), "PRICE_CONFLICT_RECEIPT_ORDER")
         assert counts() == (1, 0, 0)
 
+        # Force the real ledger INSERT to fail after the earlier new price.
+        # Savepoint rollback must leave neither price nor ledger residue.
+        with db.begin_nested() as sp:
+            db.execute(text(
+                "ALTER TABLE price_bar_conflict "
+                "ADD CONSTRAINT ci_r4c2_reject_intake CHECK (false)"
+            ))
+            try:
+                ingest()
+            except DBAPIError:
+                pass
+            else:
+                raise AssertionError("LEDGER_INSERT_MUST_FAIL")
+            assert counts() == (1, 0, 0)
+            sp.rollback()
+
         result = ingest()
         cid = result.conflict_ids[0]
         assert (result.storage.inserted, result.storage.unchanged,
