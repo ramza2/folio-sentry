@@ -5,10 +5,11 @@ already-open SQLAlchemy Session and explicitly opts in. This helper never
 opens a connection, commits a transaction, fetches prices, or marks final.
 """
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
+import os
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -26,6 +27,23 @@ class PriceBarStorageError(ValueError):
 class PriceBarWriteResult:
     inserted: int
     unchanged: int
+
+
+@dataclass(frozen=True)
+class Md06PriceConflict:
+    session_date: date
+    different_fields: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Md06ConflictWriteResult:
+    inserted: int
+    unchanged: int
+    conflicts: tuple[Md06PriceConflict, ...]
+
+    @property
+    def status(self) -> str:
+        return "COMPLETE_WITH_CONFLICTS" if self.conflicts else "COMPLETE"
 
 
 def _same_values(persisted: PriceBar, incoming: UnverifiedPriceBar) -> bool:
@@ -71,15 +89,61 @@ def insert_reference_daily_batch(
     return _insert_validated(session, instrument_id, batch, bars)
 
 
+def insert_md06_conflict_candidate(
+    session: Session, instrument_id: UUID, batch: DailyBarBatch, *,
+    now: datetime, allow_write: bool = False,
+) -> Md06ConflictWriteResult:
+    """R4C1 isolated PostgreSQL candidate ONLY, never a production entrypoint.
+
+    Return conflict metadata in memory, not an audit record. No UPDATE/DELETE,
+    no commit. Durable conflict records and analysis gating are prerequisites
+    for any future runtime integration. The existing MD03/MD06/MD08 paths
+    remain strict.
+    """
+    if allow_write is not True:
+        raise PriceBarStorageError("PRICE_BAR_WRITE_DISABLED")
+    if not isinstance(session, Session) or not isinstance(instrument_id, UUID):
+        raise PriceBarStorageError("PRICE_BAR_STORAGE_INPUT_INVALID")
+    if (
+        os.getenv("FOLIOSENTRY_MD06_R4C1_ISOLATED_DB_TEST") != "yes"
+        or os.getenv("FOLIOSENTRY_DB_HOST") != "127.0.0.1"
+        or os.getenv("FOLIOSENTRY_DB_NAME") != "folio_ci"
+        or os.getenv("FOLIOSENTRY_DB_USER") != "folio_ci"
+    ):
+        raise PriceBarStorageError("MD06_R4C1_ISOLATED_ONLY")
+    bind = session.get_bind()
+    url = getattr(bind, "url", None)
+    if url is None:
+        url = bind.engine.url
+    if (url.get_backend_name(), url.host, url.database, url.username) != (
+        "postgresql", "127.0.0.1", "folio_ci", "folio_ci"
+    ):
+        raise PriceBarStorageError("MD06_R4C1_ISOLATED_ONLY")
+    if tuple(session.execute(text(
+        "SELECT current_database(), current_user, session_user"
+    )).one()) != ("folio_ci", "folio_ci", "folio_ci"):
+        raise PriceBarStorageError("MD06_R4C1_ISOLATED_ONLY")
+    bars = validate_reference_batch(batch, now=now)
+    conflicts: list[Md06PriceConflict] = []
+    result = _insert_validated(session, instrument_id, batch, bars,
+                               conflicts=conflicts)
+    return Md06ConflictWriteResult(
+        result.inserted, result.unchanged, tuple(conflicts)
+    )
+
+
 def _insert_validated(
     session: Session, instrument_id: UUID, batch: DailyBarBatch,
-    bars: tuple[UnverifiedPriceBar, ...],
+    bars: tuple[UnverifiedPriceBar, ...], *,
+    conflicts: list[Md06PriceConflict] | None = None,
 ) -> PriceBarWriteResult:
     if not bars:
         return PriceBarWriteResult(inserted=0, unchanged=0)
 
     identity = batch.instrument
-    instrument = session.get(Instrument, instrument_id)
+    instrument = (session.get(Instrument, instrument_id) if conflicts is None
+                  else session.get(Instrument, instrument_id,
+                                   populate_existing=True, with_for_update=True))
     if instrument is None:
         raise PriceBarStorageError("PRICE_BAR_INSTRUMENT_NOT_FOUND")
     if (
@@ -120,9 +184,27 @@ def _insert_validated(
             if new_id is not None:
                 added += 1
             else:
-                existing = session.scalars(select(PriceBar).where(*key)).one_or_none()
-                if existing is None or not _same_values(existing, bar):
+                query = select(PriceBar).where(*key)
+                if conflicts is not None:
+                    query = query.with_for_update().execution_options(populate_existing=True)
+                existing = session.scalars(query).one_or_none()
+                if existing is None:
                     raise PriceBarStorageError("PRICE_BAR_CONFLICT_NEEDS_REVIEW")
-                unchanged += 1
+                if _same_values(existing, bar):
+                    unchanged += 1
+                    continue
+                # Only OHLCV discrepancies on an otherwise valid existing
+                # reference row are isolatable. Identity/metadata anomalies
+                # and all other failures still roll back the entire batch.
+                if (conflicts is None or existing.quality_status != "PARTIAL"
+                        or existing.is_final is not False
+                        or existing.source_observed_at is not None):
+                    raise PriceBarStorageError("PRICE_BAR_CONFLICT_NEEDS_REVIEW")
+                fields = tuple(name.upper() for name in (
+                    "open", "high", "low", "close", "volume"
+                ) if getattr(existing, name) != getattr(bar, name))
+                if not fields:
+                    raise PriceBarStorageError("PRICE_BAR_CONFLICT_NEEDS_REVIEW")
+                conflicts.append(Md06PriceConflict(bar.session_date, fields))
     # The caller owns commit/rollback; no side effects outside its transaction.
     return PriceBarWriteResult(inserted=added, unchanged=unchanged)
