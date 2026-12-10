@@ -35,7 +35,10 @@ from app.portfolio_models import Instrument, TrackedInstrument
 from app.price_models import PriceBar
 from app.price_repository import insert_reference_daily_batch, PriceBarStorageError
 from app.price_quality import validate_reference_batch, PriceBarQualityError
-from app.price_conflict_repository import LedgerResult, store_conflict_batch, REVISION as CONFLICT_REVISION
+from app.price_conflict_repository import (
+    LedgerResult, store_conflict_batch, require as require_conflict_ci,
+    REVISION as CONFLICT_REVISION,
+)
 from app.price_conflict_models import PRICE_CONFLICT, PRICE_RESOLUTION
 
 MAX_TARGETS = 15
@@ -229,6 +232,8 @@ def load_targets(engine, market: str, *, conflict_mode: bool = False) -> tuple[T
             raise CollectionError("MD06_STORAGE_SCHEMA_NOT_READY")
         if conflict_mode and revisions != [CONFLICT_REVISION]:
             raise CollectionError("MD06_CONFLICT_SCHEMA_NOT_READY")
+        if conflict_mode:
+            require_conflict_ci(db, True)  # deny non-CI before any provider/marker
         db.execute(select(PriceBar.id).limit(0))
         if revisions == [CONFLICT_REVISION]:
             # A revision stamp alone is insufficient; verify table availability.
