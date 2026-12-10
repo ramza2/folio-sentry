@@ -117,6 +117,11 @@ export default function ConflictManagementPanel({csrfToken,instruments,target,cl
     setNotice("");setSelected(null);setDetail(null);resetApproval();
     setFilters(old=>({...old,...changes}));setOffset(0);
   };
+  const changePage=(next:number)=>{
+    if(mutationLock.current)return;
+    setSelected(null);setDetail(null);setDetailError("");resetApproval();
+    setOffset(next);
+  };
   const reload=()=>{
     if(mutationLock.current)return;
     setNotice("");setSelected(null);setDetail(null);resetApproval();setRefresh(n=>n+1);
@@ -211,9 +216,9 @@ export default function ConflictManagementPanel({csrfToken,instruments,target,cl
             onClick={()=>{setDetail(null);resetApproval();setSelected(row.conflict_id);}}>상세 비교</button>
         </div>)}
         <div className="real-item-actions">
-          <button type="button" disabled={locked||offset===0} onClick={()=>setOffset(n=>Math.max(0,n-PAGE_SIZE))}>이전</button>
+          <button type="button" disabled={locked||offset===0} onClick={()=>changePage(Math.max(0,offset-PAGE_SIZE))}>이전</button>
           <span>{Math.floor(offset/PAGE_SIZE)+1} 페이지</span>
-          <button type="button" disabled={locked||!page.has_more||offset+PAGE_SIZE>MAX_OFFSET} onClick={()=>setOffset(n=>n+PAGE_SIZE)}>다음</button>
+          <button type="button" disabled={locked||!page.has_more||offset+PAGE_SIZE>MAX_OFFSET} onClick={()=>changePage(offset+PAGE_SIZE)}>다음</button>
         </div>
       </>}
       {detailLoading&&<p role="status">충돌 상세 확인 중입니다.</p>}
