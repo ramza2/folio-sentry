@@ -20,7 +20,7 @@ from fastapi import APIRouter, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
-from sqlalchemy import case, func, select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -222,6 +222,7 @@ def _failure(exc):
         status = {"MD06_REVIEW_NOT_FOUND": 404, "MD06_REVIEW_AUTH_REQUIRED": 401,
                   "MD06_REVIEW_SCHEMA_REQUIRED": 503,
                   "MD06_REVIEW_LIVE_ACTIVATION_REQUIRED": 503,
+                  "MD06_REVIEW_INPUT_INVALID": 422,
                   "MD06_REVIEW_APPROVAL_CAPACITY": 429}.get(code, 409)
         return denied(code, status)
     if isinstance(exc, PriceBarStorageError):
@@ -317,7 +318,10 @@ def _issue(conflict_id, session_hash, payload, snapshot):
         raise ReviewError("MD06_REVIEW_SNAPSHOT_STALE")
     # Server hashes exact submitted UTF-8 review evidence; not proof of price
     # accuracy. Raw evidence is not retained or reflected by this service.
-    digest = sha256(payload.evidence_text.encode("utf-8")).hexdigest()
+    try:
+        digest = sha256(payload.evidence_text.encode("utf-8")).hexdigest()
+    except UnicodeError:
+        raise ReviewError("MD06_REVIEW_INPUT_INVALID") from None
     with _lock:
         now = monotonic()
         _prune(now)
