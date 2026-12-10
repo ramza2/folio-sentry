@@ -441,8 +441,9 @@ export function parseReferenceHistory(raw: unknown, trackedId: string,
     return fail() as never;
   }
   if (hasReview) {
-    if (!["REVIEW_REQUIRED", "NO_PENDING_CONFLICTS", "LEGACY_LEDGER_UNAVAILABLE"]
-          .includes(String(raw.conflict_review_status)) ||
+    if (typeof raw.conflict_review_status !== "string" ||
+        !["REVIEW_REQUIRED", "NO_PENDING_CONFLICTS", "LEGACY_LEDGER_UNAVAILABLE"]
+          .includes(raw.conflict_review_status) ||
         !Array.isArray(raw.conflict_dates) ||
         (raw.conflict_review_status === "REVIEW_REQUIRED") !== (raw.conflict_dates.length > 0) ||
         raw.conflict_dates.length > raw.bars.length) return fail() as never;
