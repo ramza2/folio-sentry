@@ -1,4 +1,4 @@
-"""R4C3-B owner-only conflict review API. Live mutations remain hard blocked.
+"""Owner-only conflict review API. Live mutations require release admission.
 
 Read-only owner views of unverified reference history. Preview approvals are
 bounded, process-local, session-bound, short-lived and single-consumption.
@@ -25,6 +25,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app import auth
+from app import md06_release_admission as admission
 from app.auth_models import AuthSession, Owner
 from app.database import get_engine
 from app.portfolio_api import error
@@ -38,7 +39,6 @@ from app.price_repository import PriceBarStorageError
 
 READ_FLAG = "FOLIOSENTRY_MD06_CONFLICT_REVIEW_ENABLED"
 CI_FLAG = "FOLIOSENTRY_MD06_R4C3B_ISOLATED_API_TEST"
-LIVE_RESOLUTION_ACTIVATED = False
 TTL_SECONDS = 300
 MAX_APPROVALS = 64
 State = Literal["PENDING", "KEEP_EXISTING", "CORRECTED"]
@@ -117,12 +117,14 @@ def _read_guard(db):
         raise ReviewError("MD06_REVIEW_SCHEMA_REQUIRED")
 
 
+def _resolution_requested():
+    return _ci_requested() or admission.configured("resolution")
+
+
 def _write_guard(db):
-    # Hard hold: even if env requests CI mode, repository verifies URL, DB
-    # identity and exact isolated schema. Never relax this guard in R4C3-B.
-    if not _ci_requested():
+    if not _resolution_requested():
         raise ReviewError("MD06_REVIEW_LIVE_ACTIVATION_REQUIRED")
-    require_ci(db, True)
+    require_ci(db, True, scope="resolution")
 
 
 def _identity(request, db, *, lock=False):
@@ -243,8 +245,16 @@ def _filters(stmt, instrument_id, session_date, state=None):
 
 @router.get("/conflict-capabilities")
 def capabilities():
-    return {"conflict_review_enabled": enabled(), "resolution_allowed": False,
-            "live_resolution_activated": LIVE_RESOLUTION_ACTIVATED,
+    allowed = False
+    if enabled() and admission.configured("resolution"):
+        try:
+            with Session(get_engine()) as db:
+                admission.require_database(db, "resolution")
+                allowed = True
+        except (ValueError, SQLAlchemyError):
+            pass
+    return {"conflict_review_enabled": enabled(), "resolution_allowed": allowed,
+            "live_resolution_activated": allowed,
             "approval_ttl_seconds": TTL_SECONDS, "reference_only": True}
 
 
@@ -353,7 +363,7 @@ def _consume(aid, conflict_id, session_hash):
 def preview(conflict_id: UUID, payload: PreviewInput, request: Request):
     if not enabled():
         return denied("MD06_REVIEW_DISABLED", 503)
-    if not _ci_requested():
+    if not _resolution_requested():
         return denied("MD06_REVIEW_LIVE_ACTIVATION_REQUIRED", 503)
     try:
         with Session(get_engine()) as db:
@@ -368,7 +378,7 @@ def preview(conflict_id: UUID, payload: PreviewInput, request: Request):
 def execute(conflict_id: UUID, payload: ExecuteInput, request: Request):
     if not enabled():
         return denied("MD06_REVIEW_DISABLED", 503)
-    if not _ci_requested():
+    if not _resolution_requested():
         return denied("MD06_REVIEW_LIVE_ACTIVATION_REQUIRED", 503)
     if not payload.confirm_resolution:
         return denied("MD06_REVIEW_CONFIRM_REQUIRED")
