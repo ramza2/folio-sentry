@@ -38,7 +38,12 @@ const api=context.request;
 const check=async(res,status)=>{
   res=await res;
   assert.equal(res.status(),status,"E2_HTTP_STATUS_MISMATCH");
-  assert.equal(res.headers()["cache-control"],"no-store");
+  // Production Nginx and the API both emit no-store. HTTP clients may
+  // combine repeated headers into one comma-separated field; accept only
+  // one or more no-store directives, never a cacheable directive.
+  const cache=res.headers()["cache-control"];
+  assert.ok(typeof cache==="string" && cache.split(",").every(v=>v.trim().toLowerCase()==="no-store"),
+    "E2_CACHE_CONTROL_MISMATCH");
   return res.json();
 };
 const get=path=>check(api.get(origin+path),200);
