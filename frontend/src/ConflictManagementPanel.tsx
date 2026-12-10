@@ -59,6 +59,7 @@ export default function ConflictManagementPanel({csrfToken,instruments,target,cl
   useEffect(()=>{
     mounted.current=true;
     section.current?.focus();
+    section.current?.scrollIntoView({block:"nearest"});
     return ()=>{
       mounted.current=false;
       action.current?.abort();action.current=null;
@@ -206,7 +207,7 @@ export default function ConflictManagementPanel({csrfToken,instruments,target,cl
           <div><strong>{options.get(row.instrument_id)??row.symbol} · {row.session_date}</strong>
             <div className="real-muted">{row.market} · {row.different_fields.map(f=>FIELD_LABELS[f.toLowerCase() as keyof typeof FIELD_LABELS]).join(", ")} 불일치 · {LABELS[row.state]}</div>
           </div>
-          <button type="button" className="button secondary" disabled={working} aria-pressed={selected===row.conflict_id}
+          <button type="button" className="button secondary" disabled={working||selected===row.conflict_id} aria-pressed={selected===row.conflict_id}
             onClick={()=>{setDetail(null);resetApproval();setSelected(row.conflict_id);}}>상세 비교</button>
         </div>)}
         <div className="real-item-actions">
