@@ -14,9 +14,10 @@ PROJECT = "foliosentry-prod"
 IMAGE = re.compile(r"sha256:[0-9a-f]{64}")
 CONTAINER = re.compile(r"[0-9a-f]{64}")
 RESULT = re.compile(
-    r"MD06_STATUS=(COMPLETE|STOPPED_ON_ERROR|NO_TARGETS|ALREADY_ATTEMPTED_OR_BUSY|"
+    r"MD06_STATUS=(COMPLETE|COMPLETE_WITH_CONFLICTS|STOPPED_ON_ERROR|NO_TARGETS|ALREADY_ATTEMPTED_OR_BUSY|"
     r"TOKEN_NOT_READY_GAP|TOKEN_NOT_READY_DENIED)"
     r" ATTEMPTS=([0-9]+) INSERTED=([0-9]+) UNCHANGED=([0-9]+) EMPTY=([0-9]+)"
+    r"(?: CONFLICTS=([0-9]{1,4}))?"
 )
 FAILURE = re.compile(
     r"MD06_FAILURE_STAGE=(PROVIDER_INIT|WINDOW|FETCH|BATCH_CONTRACT|QUALITY|STORE)"
@@ -114,7 +115,25 @@ def collect(market, config, run=docker, *, on_failure=None):
     if match:
         status = match.group(1)
         counts = dict(zip(("attempts", "inserted", "unchanged", "empty"),
-                          (int(v) for v in match.groups()[1:])))
+                          (int(v) for v in match.groups()[1:5])))
+        raw_conflicts = match.group(6)
+        if raw_conflicts is not None:
+            conflicts = int(raw_conflicts)
+            attempts = counts["attempts"]
+            total = counts["inserted"] + counts["unchanged"] + conflicts
+            # 15 targets, <=90 calendar dates/target, including empty responses.
+            # Only committed earlier targets count even if a later fetch fails.
+            if (attempts > 15 or counts["empty"] > attempts
+                    or total > 90 * (attempts - counts["empty"])
+                    or (status == "COMPLETE_WITH_CONFLICTS" and conflicts == 0)
+                    or (status == "COMPLETE" and conflicts != 0)
+                    or (status not in ("COMPLETE", "COMPLETE_WITH_CONFLICTS",
+                                       "STOPPED_ON_ERROR")
+                        and any((*counts.values(), conflicts)))):
+                return "REVIEW_REQUIRED", None, 1
+            counts["conflicts"] = conflicts
+        elif status == "COMPLETE_WITH_CONFLICTS":
+            return "REVIEW_REQUIRED", None, 1
         if result.returncode == (1 if status == "STOPPED_ON_ERROR" else 0):
             if failure and on_failure is not None:
                 on_failure(*failure.groups())
