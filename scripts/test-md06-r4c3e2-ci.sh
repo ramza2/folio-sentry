@@ -107,6 +107,7 @@ NGINX
 import json,sys
 c=json.load(sys.stdin);s=c["services"]
 assert set(s)=={"db","backend","frontend","edge"}
+assert s["edge"]["depends_on"]["frontend"]["condition"]=="service_healthy"
 assert c["networks"]["private"]["internal"] is True
 assert all(not s[k].get("ports") for k in ("db","backend","frontend"))
 assert len(s["edge"]["ports"])==1 and s["edge"]["ports"][0]["host_ip"]=="127.0.0.1"
@@ -153,7 +154,39 @@ if run_backend python -m app.md06_release_admission --check-collection; then
 fi
 manifest true false
 fixture collect
-"${dc[@]}" up -d --wait backend frontend edge
+# Stage startup so Nginx resolves a live frontend DNS entry at config load.
+# Record static, bounded synthetic-only failure classes before cleanup.
+"${dc[@]}" up -d --wait backend frontend
+edge_diagnose() {
+    local logs="$FOLIO_E2_DIR/edge-diagnostics"
+    "${dc[@]}" logs --no-color --tail 40 edge > "$logs" 2>&1 || true
+    if grep -qi 'host not found in upstream' "$logs"; then
+        echo E2_EDGE_UPSTREAM_DNS_FAILURE
+    elif grep -qiE 'cannot load certificate|SSL_CTX_use_PrivateKey|BIO_new_file' "$logs"; then
+        echo E2_EDGE_TLS_CONFIG_FAILURE
+    elif grep -qi 'bind()' "$logs"; then
+        echo E2_EDGE_BIND_FAILURE
+    else
+        echo E2_EDGE_START_OR_CONFIG_FAILURE
+    fi
+}
+# Test Nginx configuration with the same private networks and mounts.
+if ! "${dc[@]}" run --rm -T --no-deps edge nginx -t > "$FOLIO_E2_DIR/edge-config-test" 2>&1; then
+    # Config-test output belongs exclusively to the synthetic test container.
+    if grep -qi 'host not found in upstream' "$FOLIO_E2_DIR/edge-config-test"; then
+        echo E2_EDGE_CONFIG_UPSTREAM_DNS_FAILURE
+    elif grep -qiE 'cannot load certificate|SSL_CTX_use_PrivateKey|BIO_new_file' "$FOLIO_E2_DIR/edge-config-test"; then
+        echo E2_EDGE_CONFIG_TLS_FAILURE
+    else
+        echo E2_EDGE_CONFIG_TEST_FAILURE
+    fi
+    exit 1
+fi
+echo FOLIOSENTRY_MD06_R4C3E2_EDGE_CONFIG_PASS
+if ! "${dc[@]}" up -d --wait edge; then
+    edge_diagnose
+    exit 1
+fi
 ready() {
     local i
     for i in $(seq 1 40); do
@@ -162,6 +195,7 @@ ready() {
         sleep 2
     done
     echo E2_HTTPS_READY_HOLD
+    edge_diagnose
     return 1
 }
 ready
