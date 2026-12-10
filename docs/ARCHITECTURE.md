@@ -89,3 +89,9 @@ AI News Explainer (later): optional external ModelOps Gateway API
 - E1/E2 격리 실환경 인수 완료. 실제 운영 실행은 계속 차단.
 - `network=none` 유지와 실행별 고정 목적지 Unix 소켓 relay를 후보로 검토한다. DB 최소 권한, host deadline, cleanup 및 격리 검증은 활성화 전 필수.
 - 상세 및 미검증 사항: [MD08C5F1_LIVE_BOUNDARY.md](MD08C5F1_LIVE_BOUNDARY.md).
+
+## MD06 충돌 데이터 분석 경계 (R4C3-C)
+- 충돌 이력 스키마에서는 저장 일봉과 미해결 충돌 상태를 PostgreSQL REPEATABLE READ / READ ONLY 동일 스냅샷에서 조회한다.
+- 차트는 기존 저장값과 검토 필요 거래일을 함께 표시한다. SIG01/SIG02의 90일 입력 및 SIG03 최신 120행 입력에 미해결 충돌이 있으면 계산 전에 거부한다. 기존 스키마는 충돌 이력 미지원으로 표시하며 확정성·신호·알림 허용 조건은 완화하지 않는다.
+- 신규 차트 응답과 엄격한 프런트엔드 파서의 호환성 때문에 통합 배포가 필요하다. 운영 수집/정정 활성화는 별도 승인 및 검증 전 차단한다.
+- 상세: [MD06_OPS_R4C3C_ANALYSIS_CONFLICT_GUARD.md](MD06_OPS_R4C3C_ANALYSIS_CONFLICT_GUARD.md).
