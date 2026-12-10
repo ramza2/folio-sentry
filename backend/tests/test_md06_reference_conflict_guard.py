@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import insert, select
+from sqlalchemy import insert, text
 from sqlalchemy.orm import Session
 
 from app import portfolio_api, md07_reference_history as history
@@ -162,5 +162,14 @@ def test_unavailable_ledger_fails_closed(enabled, monkeypatch):
     def unavailable(*a, **kw):
         raise ValueError("REFERENCE_CONFLICT_SCHEMA_UNSUPPORTED")
     monkeypatch.setattr(history, "begin_reference_snapshot", unavailable)
+    for suffix in ("history", "indicators", "assessment", "backtest"):
+        assert get(tid, suffix).status_code == 503
+
+
+def test_missing_conflict_table_is_not_clean(enabled):
+    tid, _ = make_tracked("880037", 1)
+    # This disposable SQLite fixture is recreated per test.
+    with Session(portfolio_api.get_engine()) as db, db.begin():
+        db.execute(text("DROP TABLE price_bar_conflict_resolution"))
     for suffix in ("history", "indicators", "assessment", "backtest"):
         assert get(tid, suffix).status_code == 503
