@@ -40,6 +40,7 @@ from app.price_conflict_repository import (
     REVISION as CONFLICT_REVISION,
 )
 from app.price_conflict_models import PRICE_CONFLICT, PRICE_RESOLUTION
+from app import md06_release_admission as admission
 
 MAX_TARGETS = 15
 AUTO_REQUEST_CAP = 40
@@ -51,9 +52,7 @@ MAX_DEFER_SECONDS = 600
 ZONES = {"KR": "Asia/Seoul", "US": "America/New_York"}
 SCHEMA_REVISIONS = {"20261120_pricebar01", "20261123_quality01", "20261123_quality02", CONFLICT_REVISION}
 CONFLICT_LEDGER_ENABLED_FLAG = "FOLIOSENTRY_MD06_CONFLICT_LEDGER_ENABLED"
-# R4C3-A: never enable the live path by environment alone. R4C3-B/C/E
-# and separately approved activation must replace the isolated DB guard.
-MD06_CONFLICT_LEDGER_LIVE_ACTIVATED = False
+# Release mode requires separately approved admission, not an environment flag alone.
 READY_CODES = frozenset({TOKEN_USABLE, TOKEN_ISSUABLE})
 
 
@@ -233,7 +232,7 @@ def load_targets(engine, market: str, *, conflict_mode: bool = False) -> tuple[T
         if conflict_mode and revisions != [CONFLICT_REVISION]:
             raise CollectionError("MD06_CONFLICT_SCHEMA_NOT_READY")
         if conflict_mode:
-            require_conflict_ci(db, True)  # deny non-CI before any provider/marker
+            require_conflict_ci(db, True)  # exact CI or operator-admitted release before provider/marker
         db.execute(select(PriceBar.id).limit(0))
         if revisions == [CONFLICT_REVISION]:
             # A revision stamp alone is insufficient; verify table availability.
@@ -264,7 +263,7 @@ def store_batch(engine, target: Target, batch: DailyBarBatch, now: datetime, *,
         if row is None or not row.active:
             raise CollectionError("MD06_TARGET_INACTIVE")
         if conflict_mode:
-            # R4C2 repository still requires the exact isolated CI DB and flag.
+            # Repository rechecks exact CI or admitted collection scope.
             # Transaction commits both normal rows and ledger, or neither.
             return store_conflict_batch(db, target.instrument_id, batch,
                                         now=now, allow_write=True)
@@ -389,7 +388,7 @@ def main(argv=None):
         print("MD06_COLLECTION_DISABLED")
         return 2
     conflict_mode = os.getenv(CONFLICT_LEDGER_ENABLED_FLAG) == "yes"
-    if conflict_mode and not MD06_CONFLICT_LEDGER_LIVE_ACTIVATED:
+    if conflict_mode and not admission.configured("collection"):
         print("MD06_CONFLICT_LEDGER_ACTIVATION_REQUIRED")
         return 2
     clock = lambda: datetime.now(timezone.utc)
@@ -398,6 +397,9 @@ def main(argv=None):
             print("MD06_STATUS=OUTSIDE_WINDOW")
             return 0
         engine = get_engine()
+        if conflict_mode:
+            with Session(engine) as db:
+                require_conflict_ci(db, True)
         state_dir = Path(os.getenv("FOLIOSENTRY_KIS_SHARED_STATE_DIR", ""))
         allow_new_token = os.getenv("FOLIOSENTRY_MD06_NEW_TOKEN_ISSUE_ALLOWED") == "yes"
         # Credentials and readiness happen before marker reservation.
@@ -411,10 +413,22 @@ def main(argv=None):
             return shared.inspect_token_readiness(creds, allow_new_token=allow_new_token)
 
         def provider_factory():
-            return KisReadOnlyDailyProvider(
+            if conflict_mode and not admission.configured("collection"):
+                raise CollectionError("MD06_RELEASE_ADMISSION_REQUIRED")
+            provider = KisReadOnlyDailyProvider(
                 creds, live_enabled=True, shared_state=shared,
                 allow_shared_token_issue=allow_new_token,
             )
+            if not conflict_mode:
+                return provider
+
+            class AdmittedProvider:
+                def fetch_daily(self, *args):
+                    if not admission.configured("collection"):
+                        raise CollectionError("MD06_RELEASE_ADMISSION_REQUIRED")
+                    return provider.fetch_daily(*args)
+
+            return AdmittedProvider()
         failures = []
         result = run_collection(
             args.market, clock=clock,

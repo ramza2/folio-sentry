@@ -1,6 +1,6 @@
-"""MD06 R4C2 isolated-only conflict ledger and explicit resolution candidate.
+"""MD06 conflict ledger and explicit resolution candidate.
 
-No scheduler/API caller. Caller owns outer commit; every operation is staged
+CI or separately admitted release scope only. Caller owns outer commit; every operation is staged
 in a savepoint. Approval/evidence identifiers are caller assertions, not
 authentication or verification. Never output source values or raw exceptions.
 """
@@ -23,18 +23,27 @@ from app.price_repository import (
 )
 from app.price_conflict_models import PRICE_CONFLICT as C, PRICE_RESOLUTION as R
 from app.quality_evidence_models import PriceQualityEvidence
+from app import md06_release_admission as admission
 
 FIELDS = ("open", "high", "low", "close", "volume")
 FLAG = "FOLIOSENTRY_MD06_R4C2_ISOLATED_DB_TEST"
 REVISION = "20261210_conflict01"
 
 
-def require(session, allow_write):
+def require(session, allow_write, *, scope="collection"):
     if allow_write is not True:
         raise PriceBarStorageError("PRICE_CONFLICT_WRITE_DISABLED")
     if not isinstance(session, Session):
         raise PriceBarStorageError("PRICE_CONFLICT_INPUT_INVALID")
-    _require_md06_ci(session, FLAG)
+    if scope not in ("collection", "resolution"):
+        raise PriceBarStorageError("PRICE_CONFLICT_INPUT_INVALID")
+    if admission.configured(scope):
+        try:
+            admission.require_database(session, scope)
+        except ValueError:
+            raise PriceBarStorageError("MD06_RELEASE_ADMISSION_REQUIRED") from None
+    else:
+        _require_md06_ci(session, FLAG)
     if session.execute(text("SELECT version_num FROM alembic_version")).scalars().all() != [REVISION]:
         raise PriceBarStorageError("PRICE_CONFLICT_SCHEMA_REQUIRED")
 
@@ -104,7 +113,7 @@ def resolve_conflict(session: Session, conflict_id: UUID, *,
                      approval_id: UUID, decision: str, evidence_sha256: str,
                      now: datetime, allow_write: bool = False,
                      confirm_resolution: bool = False) -> str:
-    require(session, allow_write)
+    require(session, allow_write, scope="resolution")
     if confirm_resolution is not True:
         raise PriceBarStorageError("PRICE_CONFLICT_APPROVAL_REQUIRED")
     if (not isinstance(conflict_id, UUID) or not isinstance(approval_id, UUID)

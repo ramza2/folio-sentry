@@ -92,6 +92,33 @@ jobs:
         env:
           FOLIOSENTRY_DB_PASSWORD: ci-placeholder-not-a-real-secret
         run: docker compose -f compose.yaml config -q
+
+      - name: MD06 R4C3-E1 default-off release overlay contract (no services started)
+        env:
+          FOLIOSENTRY_DOMAIN: folio-ci.invalid
+          FOLIOSENTRY_DB_SECRET_FILE: /tmp/folio-ci-not-a-real-secret
+          FOLIOSENTRY_MD05_RUNTIME_UID: "1000"
+          FOLIOSENTRY_MD05_RUNTIME_GID: "1000"
+          FOLIOSENTRY_MD05_APPKEY_HOST_FILE: /tmp/folio-ci-no-key
+          FOLIOSENTRY_MD05_APPSECRET_HOST_FILE: /tmp/folio-ci-no-secret
+          FOLIOSENTRY_MD05_STATE_HOST_DIR: /tmp/folio-ci-state
+          FOLIOSENTRY_MD06_ADMISSION_HOST_FILE: /tmp/folio-ci-no-admission
+        run: |
+          set -Eeuo pipefail
+          docker compose -f compose.production.yml -f compose.md05.yml -f compose.md06-conflict.yml config --format json | python3 -c '
+          import json,sys
+          b=json.load(sys.stdin)["services"]["backend"]
+          assert b["user"]=="1000:1000"
+          assert b["command"]==["uvicorn","app.main:app","--host","0.0.0.0","--port","8000","--workers","1"]
+          for name in ("LEDGER","REVIEW","RESOLUTION"):
+              assert b["environment"]["FOLIOSENTRY_MD06_CONFLICT_"+name+"_ENABLED"]=="no"
+          mount=[v for v in b["volumes"] if v["target"]=="/run/md06-release/admission.json"]
+          assert len(mount)==1 and mount[0]["type"]=="bind"
+          assert mount[0]["read_only"] is True and mount[0]["bind"]["create_host_path"] is False
+          assert b["environment"]["FOLIOSENTRY_AUTH_COOKIE_SECURE"]=="true"
+          assert b["environment"]["FOLIOSENTRY_ALLOW_HTTP_DEV"]=="false"
+          print("FOLIOSENTRY_MD06_R4C3E1_DEFAULT_OFF_COMPOSE_PASS")
+          '
       - name: MiniPC preflight syntax and read-only smoke
         run: |
           bash -n scripts/minipc-auth-preflight.sh
@@ -357,6 +384,13 @@ jobs:
           FOLIOSENTRY_MD06_R4C2_ISOLATED_DB_TEST: "yes"
           FOLIOSENTRY_MD06_R4C3C_ISOLATED_READ_TEST: "yes"
         run: python scripts/test_md06_r4c3c_snapshot_isolated_ci.py
+
+      - name: MD06 R4C3-E1 integrated collector, owner API and analysis chain
+        env:
+          FOLIOSENTRY_MD06_R4C2_ISOLATED_DB_TEST: "yes"
+          FOLIOSENTRY_MD06_R4C3B_ISOLATED_API_TEST: "yes"
+          FOLIOSENTRY_MD06_R4C3E1_ISOLATED_TEST: "yes"
+        run: python scripts/test_md06_r4c3e1_integrated_isolated_ci.py
 
   deploy01-production-config:
     needs: changes

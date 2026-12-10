@@ -1,0 +1,17 @@
+# Optional MD06 conflict release overlay. Never load automatically.
+# Use only with the existing production + MD05 + MD07 + SIG overlays.
+# Host admission file is created only after separate operator approval.
+services:
+  backend:
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+    environment:
+      FOLIOSENTRY_MD06_CONFLICT_LEDGER_ENABLED: "${FOLIOSENTRY_MD06_CONFLICT_LEDGER_ENABLED:-no}"
+      FOLIOSENTRY_MD06_CONFLICT_REVIEW_ENABLED: "${FOLIOSENTRY_MD06_CONFLICT_REVIEW_ENABLED:-no}"
+      FOLIOSENTRY_MD06_CONFLICT_RESOLUTION_ENABLED: "${FOLIOSENTRY_MD06_CONFLICT_RESOLUTION_ENABLED:-no}"
+    volumes:
+      - type: bind
+        source: ${FOLIOSENTRY_MD06_ADMISSION_HOST_FILE:?Set separately approved private admission file}
+        target: /run/md06-release/admission.json
+        read_only: true
+        bind:
+          create_host_path: false
