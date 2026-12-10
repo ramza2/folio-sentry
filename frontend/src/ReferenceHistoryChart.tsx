@@ -159,8 +159,8 @@ const DETAIL_FIELDS: [IndicatorField, string][] = [
   ["volume_sma20","거래량 MA 20"], ["volume_ratio20","거래량 비율"],
 ];
 
-export default function ReferenceHistoryChart({ item, close }: {
-  item: RealTracked; close: () => void;
+export default function ReferenceHistoryChart({ item, close, onReview }: {
+  item: RealTracked; close: () => void; onReview?: (day:string)=>void;
 }) {
   const [days, setDays] = useState<ReferenceHistoryDays>(90);
   const [history, setHistory] = useState<ReferenceHistory | null>(null);
@@ -453,6 +453,7 @@ export default function ReferenceHistoryChart({ item, close }: {
               <span>거래량 <b>{format(bar.volume)}</b></span>
               <span>앱 수신 <b>{receipt(bar.fetched_at)}</b></span>
               {data.conflict_dates?.includes(bar.session_date) && <span>시세 상태 <b>미해결 충돌 · 검토 필요</b></span>}
+              {onReview && data.conflict_dates?.includes(bar.session_date) && <button type="button" className="button secondary" onClick={()=>onReview(bar.session_date)}>선택 거래일 충돌 검토</button>}
             </div>}
           </>}
       </>}

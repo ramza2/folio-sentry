@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { useOwnerAuth } from "./AuthGate";
 import LongHistoryManagementPanel from "./LongHistoryManagementPanel";
 import ReferenceHistoryChart from "./ReferenceHistoryChart";
+import ConflictManagementPanel, { type ReviewTarget } from "./ConflictManagementPanel";
 import { hiddenQuoteLabel } from "./realQuoteStatus";
 import { calculateValuation, summarizeValuations, formatMoney, formatReturn } from "./referenceValuation";
 import {
@@ -128,6 +129,9 @@ export default function RealPortfolioPage() {
   const [valuationEnabled, setValuationEnabled] = useState(false);
   const [historyEnabled, setHistoryEnabled] = useState(false);
   const [chartId, setChartId] = useState<string | null>(null);
+  const [review, setReview] = useState<{key:number;target:ReviewTarget|null}|null>(null);
+  const [chartVersion,setChartVersion] = useState(0);
+  const openReview = (target:ReviewTarget|null) => setReview(old=>({key:(old?.key??0)+1,target}));
   const [nowMs, setNowMs] = useState(() => Date.now());
   // Manual current prices are volatile, never stored in RealTracked or PnL.
   const [currentById, setCurrentById] = useState<Record<string, ManualCurrentQuote>>({});
@@ -300,6 +304,13 @@ export default function RealPortfolioPage() {
         </section>
       )}
 
+      <section className="card real-card">
+        <div className="real-section-title"><h3>시세 충돌 관리</h3>
+          <button type="button" className="button secondary" disabled={busy||!!review} onClick={()=>openReview(null)}>충돌 이력 조회</button>
+        </div>
+        <p className="real-muted">미해결 참고 일봉 충돌과 정정 이력을 확인합니다.</p>
+      </section>
+
       <LongHistoryManagementPanel
         csrfToken={csrfToken}
         busy={busy}
@@ -447,7 +458,11 @@ export default function RealPortfolioPage() {
         )}
       </section>
 
-      {chartItem && <ReferenceHistoryChart key={chartItem.id} item={chartItem} close={() => setChartId(null)} />}
+      {chartItem && <ReferenceHistoryChart key={chartItem.id+":"+chartVersion} item={chartItem} close={() => setChartId(null)}
+        onReview={review ? undefined : day=>openReview({instrument_id:chartItem.instrument.id,session_date:day})} />}
+      {review && <ConflictManagementPanel key={review.key} csrfToken={csrfToken}
+        instruments={instruments} target={review.target} close={()=>setReview(null)}
+        onResolved={()=>setChartVersion(n=>n+1)} />}
 
       {editing && (
         <section className="card real-card">
