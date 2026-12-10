@@ -4,6 +4,8 @@ from app.auth_models import AuthBase
 from app import price_models  # register price_bar FK target
 
 def build_tables(metadata):
+    # PostgreSQL-specific checks are installed by the existing migration.
+    # SQLite metadata-only unit fixtures must not execute PostgreSQL syntax.
     conflict = sa.Table(
         "price_bar_conflict", metadata,
         sa.Column("id", sa.Uuid(), primary_key=True),
@@ -35,7 +37,7 @@ def build_tables(metadata):
             f"AND {p}_high >= GREATEST({p}_open, {p}_close) "
             f"AND {p}_high < 10000000000000000 "
             f"AND {p}_volume >= 0 AND {p}_volume < 10000000000000000000000000000",
-            name=f"ck_price_conflict_{p}_ohlcv")
+            name=f"ck_price_conflict_{p}_ohlcv").ddl_if(dialect="postgresql")
           for p in ("old", "incoming")],
     )
     resolution = sa.Table(
@@ -49,7 +51,7 @@ def build_tables(metadata):
         sa.CheckConstraint("decision IN ('KEEP_EXISTING','CORRECTED')",
                            name="ck_price_conflict_resolution_decision"),
         sa.CheckConstraint("evidence_sha256 ~ '^[0-9a-f]{64}$'",
-                           name="ck_price_conflict_resolution_digest"),
+                           name="ck_price_conflict_resolution_digest").ddl_if(dialect="postgresql"),
     )
     return conflict, resolution
 
