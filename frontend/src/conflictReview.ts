@@ -151,7 +151,7 @@ export function canResolve(cap: Capability | null, row: Conflict | null): boolea
 }
 export function canConfirm(cap: Capability | null,row: Conflict | null,approval: Approval | null,
   deadline: number,now: number,confirmed: boolean): boolean {
-  return canResolve(cap,row) && !!approval && approval.conflict_id===row?.conflict_id
+  return canResolve(cap,row) && !!row && !!approval && approval.conflict_id===row.conflict_id
     && approval.snapshot_sha256===row.snapshot_sha256 && confirmed
     && Number.isFinite(deadline) && Number.isFinite(now) && now<deadline;
 }
@@ -180,11 +180,12 @@ const ERROR_TEXT: Record<string,string> = {
 };
 async function request(path:string, signal?:AbortSignal, csrf?:string, body?:object):Promise<unknown> {
   if (body && (!csrf || csrf.length<32)) throw new Error("유효한 인증 세션이 필요합니다.");
-  const response=await fetch(ROOT+path,{
+  let response:Response;
+  try { response=await fetch(ROOT+path,{
     method:body?"POST":"GET",credentials:"same-origin",cache:"no-store",signal,
     headers:{Accept:"application/json",...(body?{"X-CSRF-Token":csrf!,"Content-Type":"application/json"}:{})},
     ...(body?{body:JSON.stringify(body)}:{}),
-  });
+  }); } catch { throw new Error("시세 충돌 서버에 연결할 수 없습니다."); }
   if (!response.ok) {
     if (response.status===401) throw new Error("세션이 만료됐습니다. 다시 로그인하세요.");
     if (response.status===403) throw new Error("요청 인증이 거부됐습니다.");
@@ -194,7 +195,7 @@ async function request(path:string, signal?:AbortSignal, csrf?:string, body?:obj
     if (typeof code==="string" && Object.hasOwn(ERROR_TEXT,code)) throw new Error(ERROR_TEXT[code]);
     throw new Error("시세 충돌 요청 실패 (HTTP "+response.status+").");
   }
-  return response.json();
+  try { return await response.json(); } catch { return fail(); }
 }
 function query(f:Filters,offset?:number):string {
   if ((f.instrument_id&&!uuid(f.instrument_id)) || (f.session_date&&!date(f.session_date))
