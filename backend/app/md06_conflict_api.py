@@ -2,8 +2,8 @@
 
 Read-only owner views of unverified reference history. Preview approvals are
 bounded, process-local, session-bound, short-lived and single-consumption.
-Only explicitly guarded PostgreSQL CI can exercise the resolution endpoint.
-No KIS, arbitrary price input, external evidence verification or live activation.
+Explicit isolated PostgreSQL CI or separately admitted release resolution only.
+No KIS, arbitrary price input or external evidence verification.
 """
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
