@@ -106,6 +106,10 @@ def require_database(session, scope):
         "SELECT current_database(), current_user, session_user"
     )).one()) != DB_IDENTITY:
         raise ValueError("MD06_RELEASE_DB_IDENTITY")
+    require_schema(session)
+
+
+def require_schema(session):
     if session.execute(text("SELECT version_num FROM alembic_version")).scalars().all() != [REVISION]:
         raise ValueError("MD06_RELEASE_SCHEMA_REQUIRED")
     # Verify visible ledger tables are the public relations and all four
