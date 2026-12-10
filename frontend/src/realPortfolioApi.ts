@@ -359,6 +359,7 @@ export interface ReferenceHistoryBar {
   fetched_at: string;
   is_final: false;
 }
+export type ConflictReviewStatus = "REVIEW_REQUIRED" | "NO_PENDING_CONFLICTS" | "LEGACY_LEDGER_UNAVAILABLE";
 export interface ReferenceHistory {
   tracked_id: string;
   currency: "KRW" | "USD";
@@ -373,6 +374,9 @@ export interface ReferenceHistory {
   latest_session_date: string | null;
   latest_receipt: string | null;
   bars: ReferenceHistoryBar[];
+  // Optional only for compatibility with an older backend; absent is unknown.
+  conflict_review_status?: ConflictReviewStatus;
+  conflict_dates?: string[];
 }
 
 function validDate(value: unknown): value is string {
@@ -400,7 +404,10 @@ export function parseReferenceHistory(raw: unknown, trackedId: string,
   const keys = ["tracked_id", "currency", "source", "price_basis", "quality_status",
     "status", "days", "start_date", "end_date", "stored_rows", "latest_session_date",
     "latest_receipt", "bars"];
-  if (!isRecord(raw) || Object.keys(raw).length !== keys.length ||
+  if (!isRecord(raw)) return fail() as never;
+  const hasReview = Object.hasOwn(raw, "conflict_review_status") || Object.hasOwn(raw, "conflict_dates");
+  if (hasReview) keys.push("conflict_review_status", "conflict_dates");
+  if (Object.keys(raw).length !== keys.length ||
       keys.some(key => !Object.hasOwn(raw, key)) ||
       raw.tracked_id !== trackedId || raw.currency !== currency ||
       raw.source !== "KIS" || raw.price_basis !== "RAW" || raw.quality_status !== "PARTIAL" ||
@@ -433,7 +440,38 @@ export function parseReferenceHistory(raw: unknown, trackedId: string,
   } else if (raw.latest_session_date !== null || raw.latest_receipt !== null) {
     return fail() as never;
   }
+  if (hasReview) {
+    if (!["REVIEW_REQUIRED", "NO_PENDING_CONFLICTS", "LEGACY_LEDGER_UNAVAILABLE"]
+          .includes(String(raw.conflict_review_status)) ||
+        !Array.isArray(raw.conflict_dates) ||
+        (raw.conflict_review_status === "REVIEW_REQUIRED") !== (raw.conflict_dates.length > 0) ||
+        raw.conflict_dates.length > raw.bars.length) return fail() as never;
+    const dates = new Set(raw.bars.map(b => b.session_date));
+    let previous = "";
+    for (const day of raw.conflict_dates) {
+      if (!validDate(day) || !dates.has(day) || day <= previous) return fail() as never;
+      previous = day;
+    }
+  }
   return raw as unknown as ReferenceHistory;
+}
+
+/** Static analysis conflict denial, never echo backend response text. */
+export class ReferenceConflictError extends Error {
+  constructor() {
+    super("분석 대상 기간에 미해결 시세 충돌이 있습니다. 충돌 검토 후 다시 조회하세요.");
+    this.name = "ReferenceConflictError";
+  }
+}
+
+export async function checkReferenceConflict(response: Response): Promise<void> {
+  if (response.status !== 409) return;
+  let raw: unknown;
+  try { raw = await response.json(); } catch { return; }
+  if (isRecord(raw) && isRecord(raw.error) &&
+      raw.error.code === "REFERENCE_PRICE_CONFLICT_REVIEW_REQUIRED") {
+    throw new ReferenceConflictError();
+  }
 }
 
 export async function loadReferenceHistoryCapability(signal?: AbortSignal): Promise<boolean> {
