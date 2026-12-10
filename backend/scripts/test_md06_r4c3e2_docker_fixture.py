@@ -56,7 +56,8 @@ def guard(db, revision):
 
 
 def clock():
-    day = datetime.now(ZONE).date()
+    at = datetime.fromisoformat(os.environ['FOLIO_E2_AT'].replace('Z','+00:00'))
+    day = at.astimezone(ZONE).date()
     # Prior local 09:00 in the collector's Tue-Sat window.
     day -= timedelta(days=1)
     while day.weekday() not in (1,2,3,4,5):
