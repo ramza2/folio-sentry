@@ -68,8 +68,14 @@ def race(worker):
 try:
     with Session(engine) as db, db.begin():
         require(db, True)
-        for table in (Instrument, TrackedInstrument, PriceBar, C, R):
+        # Prior MD08C3 test intentionally retains other synthetic tracked
+        # instruments in this disposable service. Never delete/reuse them.
+        for table in (PriceBar, C, R):
             assert db.scalar(select(func.count()).select_from(table)) == 0
+        assert db.scalar(select(func.count()).select_from(Instrument).where(
+            Instrument.normalized_symbol == identity.symbol)) == 0
+        prior_instruments = db.scalar(select(func.count()).select_from(Instrument))
+        prior_tracked = db.scalar(select(func.count()).select_from(TrackedInstrument))
         inst = Instrument(market="KR", exchange_mic="XKRX", symbol=identity.symbol,
                           normalized_symbol=identity.symbol, name="CI synthetic only",
                           currency="KRW", asset_type="STOCK", timezone="Asia/Seoul")
@@ -81,12 +87,14 @@ try:
         insert_reference_daily_batch(
             db, iid, replace(batch, bars=(baseline,)), now=first, allow_write=True)
     targets = load_targets(engine, "KR", conflict_mode=True)
-    assert len(targets) == 1 and targets[0].instrument_id == iid
+    matches = tuple(t for t in targets if t.instrument_id == iid)
+    assert len(matches) == 1 and matches[0].identity == identity
+    target = matches[0]
     assert load_targets(engine, "KR") == targets
 
     # Two connections compete for exactly the same mixed batch; both use the
     # actual collector storage adapter with its own commit boundary.
-    results = race(lambda: store_batch(engine, targets[0], incoming, now,
+    results = race(lambda: store_batch(engine, target, incoming, now,
                                        conflict_mode=True))
     assert sorted((r.storage.inserted, r.storage.unchanged,
                    r.created_conflicts, r.existing_conflicts) for r in results) == [
@@ -119,6 +127,8 @@ try:
         assert row.close == 106 and row.fetched_at == now
         assert row.quality_status == "PARTIAL" and not row.is_final and row.source_observed_at is None
         assert db.execute(select(C.c.old_close, C.c.incoming_close)).one() == (105, 106)
+        assert db.scalar(select(func.count()).select_from(Instrument)) == prior_instruments + 1
+        assert db.scalar(select(func.count()).select_from(TrackedInstrument)) == prior_tracked + 1
     print("FOLIOSENTRY_MD06_R4C3A_CONCURRENT_RESOLUTION_PASS")
     print("R4C3A_SYNTHETIC_COMMITTED_ROWS_RETAINED_ONLY_UNTIL_CI_SERVICE_TEARDOWN")
 finally:
