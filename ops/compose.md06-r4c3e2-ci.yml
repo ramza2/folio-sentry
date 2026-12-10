@@ -4,6 +4,7 @@ services:
   backend:
     environment:
       FOLIOSENTRY_DB_PASSWORD_FILE: /run/secrets/folio_db_password
+      FOLIO_E2_AT: ${FOLIO_E2_AT:?CI rehearsal clock required}
       FOLIO_E2_TOKEN: ${FOLIO_E2_TOKEN:?CI rehearsal token required}
   frontend:
     restart: "no"
