@@ -183,15 +183,29 @@ if ! "${dc[@]}" run --rm -T --no-deps edge nginx -t > "$FOLIO_E2_DIR/edge-config
     exit 1
 fi
 echo FOLIOSENTRY_MD06_R4C3E2_EDGE_CONFIG_PASS
-if ! "${dc[@]}" up -d --wait edge; then
+# Edge deliberately has no inherited frontend HTTP healthcheck.
+# Dependencies are already healthy; gate it on real host HTTPS readiness.
+if ! "${dc[@]}" up -d --no-deps edge; then
     edge_diagnose
     exit 1
 fi
+edge_id="$("${dc[@]}" ps -q edge)"
+[[ "$edge_id" =~ ^[0-9a-f]{64}$ ]]
 ready() {
     local i
     for i in $(seq 1 40); do
+        if [[ "$(docker inspect --format '{{.State.Running}}' "$edge_id")" != true ]]; then
+            echo E2_EDGE_NOT_RUNNING
+            edge_diagnose
+            return 1
+        fi
         if curl --noproxy '*' --cacert "$FOLIO_E2_DIR/tls/cert.pem" -fsS --max-time 3 \
-            "https://127.0.0.1:18443/api/health/ready" >/dev/null; then return 0; fi
+            "https://127.0.0.1:18443/api/health/ready" >/dev/null && \
+           curl --noproxy '*' --cacert "$FOLIO_E2_DIR/tls/cert.pem" -fsS --max-time 3 \
+            "https://127.0.0.1:18443/" >/dev/null; then
+            echo FOLIOSENTRY_MD06_R4C3E2_EDGE_HTTPS_READY_PASS
+            return 0
+        fi
         sleep 2
     done
     echo E2_HTTPS_READY_HOLD
