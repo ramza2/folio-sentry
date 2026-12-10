@@ -95,8 +95,11 @@ function Candles({ history, selected, select, points, lines, volumeAverage }: {
         const top = Math.min(y(bar.open), y(bar.close));
         const h = Math.max(1.4, Math.abs(y(bar.open) - y(bar.close)));
         const volume = maxVolume === 0n ? 0 : 46 * ratio(BigInt(bar.volume) * 100000000n, maxVolume);
+        const pending = history.conflict_dates?.includes(bar.session_date) === true;
         return <g key={bar.session_date} onClick={() => select(i)} style={{ cursor: "pointer" }}>
-          <title>{bar.session_date + " 종가 " + format(bar.close) + " " + history.currency}</title>
+          <title>{bar.session_date + " 종가 " + format(bar.close) + " " + history.currency + (pending ? " · 미해결 충돌" : "")}</title>
+          {pending && <rect x={x-dx/2+0.5} y="13" width={Math.max(1,dx-1)} height="246"
+            fill="none" stroke="#d97706" strokeWidth="1.5" strokeDasharray="3 2"/>}
           {i === selected && <rect x={x-dx/2} y="12" width={dx} height="248" rx="2"
             fill="currentColor" opacity={0.09}/>}
           <line x1={x} x2={x} y1={y(bar.high)} y2={y(bar.low)} stroke={color} strokeWidth="1.3"/>
