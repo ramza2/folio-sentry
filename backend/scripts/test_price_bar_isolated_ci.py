@@ -278,3 +278,119 @@ with Session(get_engine()) as db:
     finally:
         db.rollback()
 print("FOLIOSENTRY_MD06_REFERENCE_STORAGE_POSTGRES_PASS")
+
+# R4C1: isolated conflict handling candidate; no runtime caller, KIS or audit
+# storage. Keep earlier strict checks above and assert rollback again below.
+from app.price_repository import insert_md06_conflict_candidate
+
+candidate_identity = InstrumentIdentity("KR", "XKRX", "000007", "KRW")
+candidate_batch = normalize_kis_daily_response(
+    {"rt_cd": "0", "output2": [
+        dict(sample, stck_bsop_date="20261119"),
+        dict(sample, stck_bsop_date="20261120"),
+        dict(sample, stck_bsop_date="20261123"),
+    ]}, identity=candidate_identity, price_basis="RAW", fetched_at=reference_fetch,
+)
+left, middle, right = candidate_batch.bars
+baseline = replace(candidate_batch, bars=(middle,))
+mixed = replace(candidate_batch, bars=(left, replace(middle, close=middle.close + 1), right))
+with Session(get_engine()) as db:
+    try:
+        instrument = Instrument(
+            market="KR", exchange_mic="XKRX", symbol="000007",
+            normalized_symbol="000007", name="MD06 R4C1 synthetic only",
+            currency="KRW", asset_type="STOCK", timezone="Asia/Seoul",
+        )
+        db.add(instrument)
+        db.flush()
+        insert_reference_daily_batch(db, instrument.id, baseline,
+                                     now=reference_fetch, allow_write=True)
+
+        def rows():
+            return db.scalars(select(PriceBar)
+                              .where(PriceBar.instrument_id == instrument.id)
+                              .order_by(PriceBar.session_date)
+                              .execution_options(populate_existing=True)).all()
+
+        def denied(call, code):
+            try:
+                call()
+            except PriceBarStorageError as exc:
+                assert str(exc) == code
+            else:
+                raise AssertionError("expected storage denial")
+
+        assert len(rows()) == 1
+        original = (rows()[0].id, rows()[0].close, rows()[0].fetched_at)
+        denied(lambda: insert_md06_conflict_candidate(
+            db, instrument.id, mixed, now=reference_fetch),
+            "PRICE_BAR_WRITE_DISABLED")
+        # Opt-in must not be inherited from the ordinary MD03 CI guard.
+        old_flag = os.environ.pop("FOLIOSENTRY_MD06_R4C1_ISOLATED_DB_TEST", None)
+        try:
+            denied(lambda: insert_md06_conflict_candidate(
+                db, instrument.id, mixed, now=reference_fetch, allow_write=True),
+                "MD06_R4C1_ISOLATED_ONLY")
+            assert len(rows()) == 1
+            os.environ["FOLIOSENTRY_MD06_R4C1_ISOLATED_DB_TEST"] = "yes"
+            # Strict reference policy (also used by MD08) still rolls back
+            # the earlier insertion and never processes the later one.
+            denied(lambda: insert_reference_daily_batch(
+                db, instrument.id, mixed, now=reference_fetch, allow_write=True),
+                "PRICE_BAR_CONFLICT_NEEDS_REVIEW")
+            assert len(rows()) == 1
+
+            invalid = replace(mixed, bars=(left, replace(right, volume=-1)))
+            try:
+                insert_md06_conflict_candidate(
+                    db, instrument.id, invalid, now=reference_fetch, allow_write=True)
+            except PriceBarQualityError:
+                pass
+            else:
+                raise AssertionError("full-batch validation must reject invalid data")
+            assert len(rows()) == 1
+
+            result = insert_md06_conflict_candidate(
+                db, instrument.id, mixed, now=reference_fetch, allow_write=True)
+            assert (result.inserted, result.unchanged, result.status) == (
+                2, 0, "COMPLETE_WITH_CONFLICTS")
+            assert [(x.session_date, x.different_fields) for x in result.conflicts] == [
+                (middle.session_date, ("CLOSE",))]
+            saved = rows()
+            assert len(saved) == 3
+            assert (saved[1].id, saved[1].close, saved[1].fetched_at) == original
+            assert all(x.quality_status == "PARTIAL" and not x.is_final
+                       and x.source_observed_at is None for x in saved)
+            replay = insert_md06_conflict_candidate(
+                db, instrument.id, mixed, now=reference_fetch, allow_write=True)
+            assert (replay.inserted, replay.unchanged, replay.conflicts) == (
+                0, 2, result.conflicts)
+            same = insert_md06_conflict_candidate(
+                db, instrument.id, candidate_batch, now=reference_fetch, allow_write=True)
+            assert (same.inserted, same.unchanged, same.conflicts, same.status) == (
+                0, 3, (), "COMPLETE")
+            changed = replace(candidate_batch, bars=(
+                replace(left, volume=left.volume + 1),
+                replace(middle, close=middle.close + 1, volume=middle.volume + 1),
+            ))
+            only_conflicts = insert_md06_conflict_candidate(
+                db, instrument.id, changed, now=reference_fetch, allow_write=True)
+            assert (only_conflicts.inserted, only_conflicts.unchanged,
+                    only_conflicts.status) == (0, 0, "COMPLETE_WITH_CONFLICTS")
+            assert [x.different_fields for x in only_conflicts.conflicts] == [
+                ("VOLUME",), ("CLOSE", "VOLUME")]
+            assert [x.close for x in rows()] == [left.close, middle.close, right.close]
+            assert [x.volume for x in rows()] == [left.volume, middle.volume, right.volume]
+        finally:
+            if old_flag is None:
+                os.environ.pop("FOLIOSENTRY_MD06_R4C1_ISOLATED_DB_TEST", None)
+            else:
+                os.environ["FOLIOSENTRY_MD06_R4C1_ISOLATED_DB_TEST"] = old_flag
+    finally:
+        db.rollback()
+
+with Session(get_engine()) as db:
+    assert db.scalar(select(func.count()).select_from(PriceBar)) == 0
+    assert db.scalar(select(func.count()).select_from(Instrument).where(
+        Instrument.normalized_symbol == "000007")) == 0
+print("FOLIOSENTRY_MD06_R4C1_CONFLICT_ISOLATION_POSTGRES_PASS")
