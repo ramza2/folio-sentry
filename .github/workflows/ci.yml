@@ -149,6 +149,23 @@ jobs:
       - name: Apply isolated CI authentication and Phase 1 migrations
         # Keep existing version-pinned integration contracts on their original schema.
         run: alembic upgrade 20261123_quality02
+
+      - name: MD06 R4C3-A old schema compatibility and ledger denial
+        run: |
+          python - <<'PY'
+          from app.database import get_engine
+          from app.md06_daily_collector import load_targets, CollectionError
+          engine = get_engine()
+          assert load_targets(engine, "KR") == ()
+          try:
+              load_targets(engine, "KR", conflict_mode=True)
+          except CollectionError as exc:
+              assert str(exc) == "MD06_CONFLICT_SCHEMA_NOT_READY"
+          else:
+              raise AssertionError("Old schema must not admit ledger mode")
+          print("FOLIOSENTRY_MD06_R4C3A_LEGACY_SCHEMA_GUARD_PASS")
+          engine.dispose()
+          PY
       - name: Verify single owner bootstrap and authenticated readiness
         run: |
           python - <<'PY'
@@ -311,6 +328,14 @@ jobs:
         run: |
           alembic upgrade head
           python scripts/test_md06_r4c2_conflict_isolated_ci.py
+
+      # Last DB test: committed synthetic rows are intentionally immutable.
+      # The ephemeral PostgreSQL service itself is disposed by Actions.
+      - name: MD06 R4C3-A collector integration and concurrent ledger
+        env:
+          FOLIOSENTRY_MD06_R4C2_ISOLATED_DB_TEST: "yes"
+          FOLIOSENTRY_MD06_R4C3A_CONCURRENT_CI_TEST: "yes"
+        run: python scripts/test_md06_r4c3a_concurrent_isolated_ci.py
 
   deploy01-production-config:
     needs: changes
