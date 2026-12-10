@@ -52,8 +52,7 @@ MAX_DEFER_SECONDS = 600
 ZONES = {"KR": "Asia/Seoul", "US": "America/New_York"}
 SCHEMA_REVISIONS = {"20261120_pricebar01", "20261123_quality01", "20261123_quality02", CONFLICT_REVISION}
 CONFLICT_LEDGER_ENABLED_FLAG = "FOLIOSENTRY_MD06_CONFLICT_LEDGER_ENABLED"
-# R4C3-A: never enable the live path by environment alone. R4C3-B/C/E
-# and separately approved activation must replace the isolated DB guard.
+# Release mode requires separately approved admission, not an environment flag alone.
 READY_CODES = frozenset({TOKEN_USABLE, TOKEN_ISSUABLE})
 
 
@@ -414,10 +413,22 @@ def main(argv=None):
             return shared.inspect_token_readiness(creds, allow_new_token=allow_new_token)
 
         def provider_factory():
-            return KisReadOnlyDailyProvider(
+            if conflict_mode and not admission.configured("collection"):
+                raise CollectionError("MD06_RELEASE_ADMISSION_REQUIRED")
+            provider = KisReadOnlyDailyProvider(
                 creds, live_enabled=True, shared_state=shared,
                 allow_shared_token_issue=allow_new_token,
             )
+            if not conflict_mode:
+                return provider
+
+            class AdmittedProvider:
+                def fetch_daily(self, *args):
+                    if not admission.configured("collection"):
+                        raise CollectionError("MD06_RELEASE_ADMISSION_REQUIRED")
+                    return provider.fetch_daily(*args)
+
+            return AdmittedProvider()
         failures = []
         result = run_collection(
             args.market, clock=clock,
