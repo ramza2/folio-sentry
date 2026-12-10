@@ -24,12 +24,6 @@ class ConflictReview:
     status: str
     dates: tuple[date, ...]
 
-    def for_range(self, start, end):
-        if self.status == "LEGACY_LEDGER_UNAVAILABLE":
-            return self
-        return checked(tuple(day for day in self.dates if start <= day <= end))
-
-
 def checked(dates):
     return ConflictReview("REVIEW_REQUIRED" if dates else "NO_PENDING_CONFLICTS", dates)
 
@@ -54,9 +48,11 @@ def begin_reference_snapshot(db: Session) -> bool:
         # Never treat a mismatched stamp with existing ledger as legacy.
         tables = db.execute(text(
             "SELECT to_regclass('public.price_bar_conflict'), "
-            "to_regclass('public.price_bar_conflict_resolution')"
+            "to_regclass('public.price_bar_conflict_resolution'), "
+            "to_regclass('price_bar_conflict'), "
+            "to_regclass('price_bar_conflict_resolution')"
         )).one()
-        if tuple(tables) == (None, None):
+        if tuple(tables) == (None, None, None, None):
             return False
     raise ValueError("REFERENCE_CONFLICT_SCHEMA_UNSUPPORTED")
 
