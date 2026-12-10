@@ -36,6 +36,7 @@ await context.route("**/*",route=>{
 });
 const api=context.request;
 const check=async(res,status)=>{
+  res=await res;
   assert.equal(res.status(),status,"E2_HTTP_STATUS_MISMATCH");
   assert.equal(res.headers()["cache-control"],"no-store");
   return res.json();
