@@ -50,3 +50,10 @@ test("signed plotting conversion avoids floating-point price rounding", () => {
   assert.equal(indicatorUnits("1234567890123456.12345678"), 123456789012345612345678n);
   assert.equal(indicatorUnits("0"), 0n);
 });
+
+test("reject successful indicator payload with pending chart conflict", () => {
+  const value=sample();
+  value.history.conflict_review_status="REVIEW_REQUIRED";
+  value.history.conflict_dates=[value.history.bars[0].session_date];
+  assert.throws(()=>parse(value));
+});
