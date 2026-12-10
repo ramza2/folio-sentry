@@ -16,11 +16,13 @@ project="folio-e2-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 test -z "$(docker ps -aq --filter "label=com.docker.compose.project=$project")"
 test -z "$(docker volume ls -q --filter "label=com.docker.compose.project=$project")"
 test -z "$(docker network ls -q --filter "label=com.docker.compose.project=$project")"
+test -z "$(docker image ls -q --filter "label=com.docker.compose.project=$project")"
 test -z "$(ss -ltnH 'sport = :18443')"
 # Bounded disk admission. No host/global prune.
 test "$(df -Pk "$RUNNER_TEMP" | awk 'NR==2{print $4}')" -ge 5242880
 export FOLIO_E2_DIR="$(mktemp -d "$RUNNER_TEMP/folio-e2.XXXXXXXX")"
 export FOLIO_E2_TOKEN="$(openssl rand -hex 16)"
+export FOLIO_E2_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 export FOLIOSENTRY_DOMAIN=127.0.0.1:18443
 export FOLIOSENTRY_DB_SECRET_FILE="$FOLIO_E2_DIR/db-password"
 export FOLIOSENTRY_MD05_RUNTIME_UID="$(id -u)" FOLIOSENTRY_MD05_RUNTIME_GID="$(id -g)"
@@ -46,13 +48,16 @@ dc=(docker compose --project-name "$project" --project-directory "$root"
     -f compose.md06-conflict.yml -f compose.md07.yml -f compose.sig01.yml
     -f compose.sig02.yml -f compose.sig03.yml -f ops/compose.md06-r4c3e2-ci.yml)
 cleanup() {
-    local rc=$? clean=0
+    local rc=$? clean=0 svc
     trap - EXIT
     set +e
     "${dc[@]}" down --volumes --remove-orphans --rmi local >"$FOLIO_E2_DIR/cleanup.log" 2>&1 || clean=1
     [[ -z "$(docker ps -aq --filter "label=com.docker.compose.project=$project")" ]] || clean=1
     [[ -z "$(docker volume ls -q --filter "label=com.docker.compose.project=$project")" ]] || clean=1
     [[ -z "$(docker network ls -q --filter "label=com.docker.compose.project=$project")" ]] || clean=1
+    for svc in backend frontend edge; do
+        if docker image inspect "$project-$svc" >/dev/null 2>&1; then clean=1; fi
+    done
     rm -rf -- "$FOLIO_E2_DIR"
     [[ ! -e "$FOLIO_E2_DIR" ]] || clean=1
     if (( clean )); then
