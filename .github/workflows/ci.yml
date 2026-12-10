@@ -147,7 +147,8 @@ jobs:
       - name: Install backend
         run: python -m pip install -e .
       - name: Apply isolated CI authentication and Phase 1 migrations
-        run: alembic upgrade head
+        # Keep existing version-pinned integration contracts on their original schema.
+        run: alembic upgrade 20261123_quality02
       - name: Verify single owner bootstrap and authenticated readiness
         run: |
           python - <<'PY'
@@ -303,6 +304,13 @@ jobs:
         env:
           FOLIOSENTRY_MD08F2C2_ISOLATED_DB_TEST: "yes"
         run: python scripts/test_md08f2c2_restricted_db_isolated_ci.py
+
+      - name: MD06 R4C2 additive conflict audit schema and isolated resolution
+        env:
+          FOLIOSENTRY_MD06_R4C2_ISOLATED_DB_TEST: "yes"
+        run: |
+          alembic upgrade head
+          python scripts/test_md06_r4c2_conflict_isolated_ci.py
 
   deploy01-production-config:
     needs: changes
