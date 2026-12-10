@@ -35,6 +35,8 @@ from app.portfolio_models import Instrument, TrackedInstrument
 from app.price_models import PriceBar
 from app.price_repository import insert_reference_daily_batch, PriceBarStorageError
 from app.price_quality import validate_reference_batch, PriceBarQualityError
+from app.price_conflict_repository import LedgerResult, store_conflict_batch, REVISION as CONFLICT_REVISION
+from app.price_conflict_models import PRICE_CONFLICT, PRICE_RESOLUTION
 
 MAX_TARGETS = 15
 AUTO_REQUEST_CAP = 40
@@ -44,7 +46,11 @@ LOOKBACK_DAYS = 89  # 90 calendar days inclusive; not guaranteed provider covera
 # wrapper uses an inner 19min kill so container work stops before systemd.
 MAX_DEFER_SECONDS = 600
 ZONES = {"KR": "Asia/Seoul", "US": "America/New_York"}
-SCHEMA_REVISIONS = {"20261120_pricebar01", "20261123_quality01", "20261123_quality02"}
+SCHEMA_REVISIONS = {"20261120_pricebar01", "20261123_quality01", "20261123_quality02", CONFLICT_REVISION}
+CONFLICT_LEDGER_ENABLED_FLAG = "FOLIOSENTRY_MD06_CONFLICT_LEDGER_ENABLED"
+# R4C3-A: never enable the live path by environment alone. R4C3-B/C/E
+# and separately approved activation must replace the isolated DB guard.
+MD06_CONFLICT_LEDGER_LIVE_ACTIVATED = False
 READY_CODES = frozenset({TOKEN_USABLE, TOKEN_ISSUABLE})
 
 
@@ -215,13 +221,19 @@ def reserve_run(directory: Path, market: str, day, *, before_marker=None):
         os.close(lock)
 
 
-def load_targets(engine, market: str) -> tuple[Target, ...]:
+def load_targets(engine, market: str, *, conflict_mode: bool = False) -> tuple[Target, ...]:
     with Session(engine) as db:
         # Fail before credentials/network if the production schema is not ready.
         revisions = db.execute(text("SELECT version_num FROM alembic_version")).scalars().all()
         if len(revisions) != 1 or revisions[0] not in SCHEMA_REVISIONS:
             raise CollectionError("MD06_STORAGE_SCHEMA_NOT_READY")
+        if conflict_mode and revisions != [CONFLICT_REVISION]:
+            raise CollectionError("MD06_CONFLICT_SCHEMA_NOT_READY")
         db.execute(select(PriceBar.id).limit(0))
+        if revisions == [CONFLICT_REVISION]:
+            # A revision stamp alone is insufficient; verify table availability.
+            db.execute(select(PRICE_CONFLICT).limit(0))
+            db.execute(select(PRICE_RESOLUTION).limit(0))
         rows = db.scalars(select(Instrument)
             .join(TrackedInstrument, TrackedInstrument.instrument_id == Instrument.id)
             .where(Instrument.active.is_(True), Instrument.market == market)
@@ -233,7 +245,8 @@ def load_targets(engine, market: str) -> tuple[Target, ...]:
         )) for row in rows)
 
 
-def store_batch(engine, target: Target, batch: DailyBarBatch, now: datetime):
+def store_batch(engine, target: Target, batch: DailyBarBatch, now: datetime, *,
+                conflict_mode: bool = False):
     # Network is finished before opening this short write transaction.
     with Session(engine) as db, db.begin():
         tracked = db.scalars(select(TrackedInstrument)
@@ -245,17 +258,33 @@ def store_batch(engine, target: Target, batch: DailyBarBatch, now: datetime):
                          .with_for_update()).one_or_none()
         if row is None or not row.active:
             raise CollectionError("MD06_TARGET_INACTIVE")
+        if conflict_mode:
+            # R4C2 repository still requires the exact isolated CI DB and flag.
+            # Transaction commits both normal rows and ledger, or neither.
+            return store_conflict_batch(db, target.instrument_id, batch,
+                                        now=now, allow_write=True)
         return insert_reference_daily_batch(db, target.instrument_id, batch,
                                             now=now, allow_write=True)
 
 
 def run_collection(market, *, clock, list_targets, provider_factory, store,
                    state_dir, sleep=time.sleep, token_readiness=None,
-                   max_defer_seconds=MAX_DEFER_SECONDS, on_failure=None):
-    """Dependency-injected bounded runner. Failure stops remaining requests."""
+                   max_defer_seconds=MAX_DEFER_SECONDS, on_failure=None,
+                   conflict_mode: bool = False):
+    """Legacy 5-tuple, opt-in ledger mode adds committed conflict count.
+
+    Count observed conflict rows (including exact duplicate ledger pairs), not
+    newly created records or outstanding reviews. Fatal errors stop requests;
+    counts cover only successfully committed earlier targets.
+    """
+    conflicts = 0
+
+    def receipt(status, attempts=0, inserted=0, unchanged=0, empty=0):
+        result = (status, attempts, inserted, unchanged, empty)
+        return (*result, conflicts) if conflict_mode else result
     window = collection_window(market, clock())
     if window is None:
-        return "OUTSIDE_WINDOW", 0, 0, 0, 0
+        return receipt("OUTSIDE_WINDOW")
     day, start, end = window
     targets = tuple(list_targets(market))
     if len(targets) > MAX_TARGETS or len({t.instrument_id for t in targets}) != len(targets):
@@ -263,14 +292,14 @@ def run_collection(market, *, clock, list_targets, provider_factory, store,
     if any(t.identity.market != market for t in targets):
         raise CollectionError("MD06_TARGET_MARKET_MISMATCH")
     if not targets:
-        return "NO_TARGETS", 0, 0, 0, 0
+        return receipt("NO_TARGETS")
     if token_readiness is not None:
         blocked = resolve_token_readiness(
             token_readiness, market=market, window=window, clock=clock,
             sleep=sleep, max_defer_seconds=max_defer_seconds,
         )
         if blocked is not None:
-            return blocked, 0, 0, 0, 0
+            return receipt(blocked)
 
     def before_marker():
         # Noon and other window edges: fail closed without burning the day.
@@ -285,9 +314,9 @@ def run_collection(market, *, clock, list_targets, provider_factory, store,
 
     with reserve_run(state_dir, market, day, before_marker=before_marker) as reserved:
         if reserved is False:
-            return "ALREADY_ATTEMPTED_OR_BUSY", 0, 0, 0, 0
+            return receipt("ALREADY_ATTEMPTED_OR_BUSY")
         if reserved is not True:
-            return reserved, 0, 0, 0, 0
+            return receipt(reserved)
         attempts = inserted = unchanged = empty = 0
         stage = "PROVIDER_INIT"
         try:
@@ -314,8 +343,24 @@ def run_collection(market, *, clock, list_targets, provider_factory, store,
                     continue
                 stage = "STORE"
                 result = store(target, batch, now)
-                inserted += result.inserted
-                unchanged += result.unchanged
+                if conflict_mode:
+                    if not isinstance(result, LedgerResult):
+                        raise CollectionError("MD06_LEDGER_RESULT_REQUIRED")
+                    stored = result.storage
+                    count = len(stored.conflicts)
+                    totals = (stored.inserted, stored.unchanged,
+                              result.created_conflicts, result.existing_conflicts)
+                    if (any(type(n) is not int or n < 0 for n in totals)
+                            or sum(totals[2:]) != count
+                            or len(result.conflict_ids) != count
+                            or sum(totals[:2]) + count != len(batch.bars)):
+                        raise CollectionError("MD06_LEDGER_RESULT_INVALID")
+                    inserted += stored.inserted
+                    unchanged += stored.unchanged
+                    conflicts += count
+                else:
+                    inserted += result.inserted
+                    unchanged += result.unchanged
         except Exception as exc:
             # Diagnostics are optional and cannot alter the fail-closed result.
             if on_failure is not None:
@@ -323,8 +368,9 @@ def run_collection(market, *, clock, list_targets, provider_factory, store,
                     on_failure(stage, failure_reason(exc))
                 except Exception:
                     pass
-            return "STOPPED_ON_ERROR", attempts, inserted, unchanged, empty
-        return "COMPLETE", attempts, inserted, unchanged, empty
+            return receipt("STOPPED_ON_ERROR", attempts, inserted, unchanged, empty)
+        return receipt("COMPLETE_WITH_CONFLICTS" if conflicts else "COMPLETE",
+                       attempts, inserted, unchanged, empty)
 
 
 def main(argv=None):
@@ -336,6 +382,10 @@ def main(argv=None):
         "FOLIOSENTRY_MD06_AUTO_COLLECT_ENABLED", "FOLIOSENTRY_MD06_STORAGE_ENABLED",
     )):
         print("MD06_COLLECTION_DISABLED")
+        return 2
+    conflict_mode = os.getenv(CONFLICT_LEDGER_ENABLED_FLAG) == "yes"
+    if conflict_mode and not MD06_CONFLICT_LEDGER_LIVE_ACTIVATED:
+        print("MD06_CONFLICT_LEDGER_ACTIVATION_REQUIRED")
         return 2
     clock = lambda: datetime.now(timezone.utc)
     try:
@@ -361,13 +411,20 @@ def main(argv=None):
                 allow_shared_token_issue=allow_new_token,
             )
         failures = []
-        status, attempts, inserted, unchanged, empty = run_collection(
-            args.market, clock=clock, list_targets=lambda market: load_targets(engine, market),
-            provider_factory=provider_factory, store=lambda t,b,n: store_batch(engine,t,b,n),
+        result = run_collection(
+            args.market, clock=clock,
+            list_targets=lambda market: load_targets(engine, market, conflict_mode=conflict_mode),
+            provider_factory=provider_factory,
+            store=lambda t,b,n: store_batch(engine,t,b,n, conflict_mode=conflict_mode),
             state_dir=state_dir, token_readiness=token_readiness,
             on_failure=lambda stage, reason: failures.append((stage, reason)),
+            conflict_mode=conflict_mode,
         )
-        print(f"MD06_STATUS={status} ATTEMPTS={attempts} INSERTED={inserted} UNCHANGED={unchanged} EMPTY={empty}")
+        status, attempts, inserted, unchanged, empty = result[:5]
+        line = f"MD06_STATUS={status} ATTEMPTS={attempts} INSERTED={inserted} UNCHANGED={unchanged} EMPTY={empty}"
+        if conflict_mode:
+            line += f" CONFLICTS={result[5]}"
+        print(line)
         if (status == "STOPPED_ON_ERROR" and failures
                 and os.getenv("FOLIOSENTRY_MD06_SAFE_DIAGNOSTICS") == "yes"):
             stage, reason = failures[0]
