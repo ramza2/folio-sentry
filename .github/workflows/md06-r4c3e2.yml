@@ -1,0 +1,68 @@
+name: MD06 R4C3-E2 Docker Rehearsal
+
+# The expensive rehearsal runs on relevant PR changes and explicit dispatch.
+# Do not duplicate every successful PR rehearsal on main automatically.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/md06-r4c3e2.yml'
+      - 'ops/compose.md06-r4c3e2-ci.yml'
+      - 'scripts/test-md06-r4c3e2-ci.sh'
+      - 'backend/scripts/test_md06_r4c3e2_docker_fixture.py'
+      - 'frontend/e2e/md06-r4c3e2-browser.mjs'
+      - 'backend/app/md06_*.py'
+      - 'backend/app/price_conflict*.py'
+      - 'backend/app/quality_evidence_repository.py'
+      - 'backend/app/reference_conflict_guard.py'
+      - 'backend/app/md07_reference_history.py'
+      - 'backend/app/auth*.py'
+      - 'backend/app/main.py'
+      - 'backend/app/database.py'
+      - 'backend/app/config.py'
+      - 'backend/migrations/**'
+      - 'backend/Dockerfile'
+      - 'backend/pyproject.toml'
+      - 'frontend/src/**'
+      - 'frontend/Dockerfile.prod'
+      - 'frontend/nginx.prod.conf'
+      - 'frontend/package*.json'
+      - 'compose.production.yml'
+      - 'compose.md05.yml'
+      - 'compose.md06-conflict.yml'
+      - 'compose.md07.yml'
+      - 'compose.sig*.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: md06-r4c3e2-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  isolated-rehearsal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.17.0"
+      - name: Validate rehearsal scripts
+        run: |
+          bash -n scripts/test-md06-r4c3e2-ci.sh
+          node --check frontend/e2e/md06-r4c3e2-browser.mjs
+          python3 -m py_compile backend/scripts/test_md06_r4c3e2_docker_fixture.py
+      - name: Install test-only browser driver
+        working-directory: frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npm install --no-save --no-package-lock --no-audit --no-fund playwright@1.56.1
+          google-chrome --version
+      - name: Isolated production-shaped Docker and HTTPS browser rehearsal
+        run: bash scripts/test-md06-r4c3e2-ci.sh
+      # No raw screenshots, session state, backups or container logs uploaded.
+      # Static PASS markers and job status are the retained evidence.

@@ -1,0 +1,44 @@
+# CI-only isolation overlay: no production network, domain, or host paths.
+# Loaded by scripts/test-md06-r4c3e2-ci.sh only.
+services:
+  backend:
+    environment:
+      FOLIOSENTRY_DB_PASSWORD_FILE: /run/secrets/folio_db_password
+      FOLIO_E2_AT: ${FOLIO_E2_AT:?CI rehearsal clock required}
+      FOLIO_E2_TOKEN: ${FOLIO_E2_TOKEN:?CI rehearsal token required}
+  frontend:
+    restart: "no"
+  edge:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile.prod
+    command: ["nginx", "-g", "daemon off;"]
+    restart: "no"
+    depends_on:
+      frontend:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:18443:8443"
+    volumes:
+      - type: bind
+        source: ${FOLIO_E2_DIR:?CI rehearsal directory required}/edge.conf
+        target: /etc/nginx/conf.d/default.conf
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${FOLIO_E2_DIR:?CI rehearsal directory required}/tls
+        target: /run/e2-tls
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      - private
+      - edge_ci
+    healthcheck:
+      disable: true
+networks:
+  private:
+    internal: true
+  edge_ci:
+    driver: bridge
