@@ -88,3 +88,16 @@ cover scheduler receipt/MD08 observation compatibility, existing backup
 CI covers backup scripts. Release candidate runtime behavior is tested
 here without real KIS. Existing E1 and R4C3-C browser-independent checks
 remain applicable. R4D requires separate owner approval.
+
+## Rehearsal #1 startup correction
+
+Standard CI #504 passed; rehearsal #1 (48509563242) reached legacy seed,
+migration preservation, real admission/collection and healthy backend/frontend.
+Edge exited 1 after starting before frontend. Exact Nginx error was not retained;
+upstream DNS startup ordering is the leading hypothesis, not a confirmed cause.
+Require frontend health dependency and staged startup, then run nginx -t on the
+same isolated mounts/networks before edge start. Require the additional marker
+`FOLIOSENTRY_MD06_R4C3E2_EDGE_CONFIG_PASS`. On failure, classify bounded synthetic
+edge diagnostics without printing raw logs. Browser HTTP checks accept repeated
+no-store directives (API plus production proxy) only; no caching policy relaxed.
+The failed run cleanup passed. No application changes or production actions.
