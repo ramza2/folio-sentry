@@ -1,3 +1,5 @@
+import { checkReferenceConflict } from "./realPortfolioApi.ts";
+
 export type AssessmentStatus =
   | "UPWARD_BIAS"
   | "DOWNWARD_BIAS"
@@ -214,6 +216,7 @@ async function get(path: string, signal?: AbortSignal): Promise<unknown> {
     method: "GET", credentials: "same-origin", cache: "no-store",
     headers: { Accept: "application/json" }, signal,
   });
+  if (!r.ok) await checkReferenceConflict(r);
   if (!r.ok) throw new Error(r.status === 401 ? "세션이 만료됐습니다. 다시 로그인하세요." :
     "참고 추세 평가 조회 실패 (HTTP " + r.status + ")");
   return r.json();

@@ -18,6 +18,7 @@ from app.portfolio_api import error
 from app.portfolio_models import Instrument, TrackedInstrument
 from app.price_models import PriceBar
 from app.price_quality import UnverifiedPriceBar
+from app.reference_conflict_guard import begin_reference_snapshot, review_selected
 from app.reference_backtest_stats import (
     COMPLETED_CONTRADICTIONS,
     MAX_INPUT_BARS as SIG03_MAX_INPUT_BARS,
@@ -76,6 +77,13 @@ class ReferenceHistory(StrictHistoryDTO):
     latest_session_date: date | None
     latest_receipt: datetime | None
     bars: list[ReferenceHistoryBar]
+    conflict_review_status: Literal["REVIEW_REQUIRED", "NO_PENDING_CONFLICTS", "LEGACY_LEDGER_UNAVAILABLE"]
+    conflict_dates: list[date]
+
+
+def conflict_blocked():
+    return error(409, "REFERENCE_PRICE_CONFLICT_REVIEW_REQUIRED",
+                 "분석 대상 기간에 미해결 시세 충돌이 있습니다. 충돌 검토 후 다시 조회하세요.")
 
 
 def enabled():
@@ -100,6 +108,7 @@ def reference_history(tracked_id: UUID, days: int = 90):
         return error(503, "MD07_HISTORY_DISABLED", "참고 일봉 차트가 아직 활성화되지 않았습니다.")
     try:
         with Session(get_engine()) as db:
+            ledger = begin_reference_snapshot(db)
             row = db.scalars(select(Instrument).join(
                 TrackedInstrument, TrackedInstrument.instrument_id == Instrument.id
             ).where(TrackedInstrument.id == tracked_id,
@@ -118,6 +127,7 @@ def reference_history(tracked_id: UUID, days: int = 90):
                 PriceBar.is_final.is_(False), PriceBar.source_observed_at.is_(None),
                 PriceBar.session_date >= start, PriceBar.session_date <= end,
             ).order_by(PriceBar.session_date).limit(days)).all()
+            review = review_selected(db, bars, ledger=ledger)
             values = []
             for bar in bars:
                 fetched = bar.fetched_at
@@ -142,6 +152,8 @@ def reference_history(tracked_id: UUID, days: int = 90):
                 "latest_session_date": values[-1]["session_date"] if values else None,
                 "latest_receipt": max(v["fetched_at"] for v in values) if values else None,
                 "bars": values,
+                "conflict_review_status": review.status,
+                "conflict_dates": list(review.dates),
             }
     except MarketDataContractError:
         return error(422, "MD07_UNSUPPORTED_INSTRUMENT", "지원하지 않는 종목입니다.")
@@ -172,6 +184,8 @@ def reference_indicators(tracked_id: UUID, days: int = 90):
     history = reference_history(tracked_id, 90)
     if not isinstance(history, dict):
         return history
+    if history["conflict_review_status"] == "REVIEW_REQUIRED":
+        return conflict_blocked()
     try:
         rows = tuple(UnverifiedPriceBar(
             session_date=b["session_date"], price_basis="RAW",
@@ -228,6 +242,8 @@ def reference_assessment(tracked_id: UUID):
     history = reference_history(tracked_id, 90)
     if not isinstance(history, dict):
         return history
+    if history["conflict_review_status"] == "REVIEW_REQUIRED":
+        return conflict_blocked()
     try:
         rows = tuple(UnverifiedPriceBar(
             session_date=b["session_date"], price_basis="RAW",
@@ -323,6 +339,7 @@ def _load_backtest_snapshot(tracked_id: UUID):
     or a JSONResponse error. Read-only SELECT; never writes or calls KIS.
     """
     with Session(get_engine()) as db:
+        ledger = begin_reference_snapshot(db)
         row = db.scalars(select(Instrument).join(
             TrackedInstrument, TrackedInstrument.instrument_id == Instrument.id
         ).where(TrackedInstrument.id == tracked_id,
@@ -337,6 +354,7 @@ def _load_backtest_snapshot(tracked_id: UUID):
         # Single-statement snapshot: do not split COUNT and SELECT (MD08B2).
         rows = db.execute(_snapshot_stmt(filters)).all()
         if not rows:
+            review_selected(db, (), ledger=ledger)
             return identity, latest_allowed, tuple(), False, 0
         total_available = int(rows[0].snapshot_total)
         truncated = total_available > SIG03_MAX_INPUT_BARS
@@ -346,6 +364,8 @@ def _load_backtest_snapshot(tracked_id: UUID):
             raise ValueError("SIG03D_SNAPSHOT_INCONSISTENT")
         if truncated and len(selected) != SIG03_MAX_INPUT_BARS:
             raise ValueError("SIG03D_SNAPSHOT_INCONSISTENT")
+        if review_selected(db, selected, ledger=ledger).dates:
+            return conflict_blocked()
         bars: list[UnverifiedPriceBar] = []
         for bar in selected:
             fetched = bar.fetched_at

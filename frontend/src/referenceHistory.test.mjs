@@ -50,3 +50,25 @@ test("invalid finality, currency, date, OHLC, volume, duplicates and counts reje
 test("large prices retain differences at fixed precision", () => {
   assert.equal(priceUnits("9999999999999999.00000001")-priceUnits("9999999999999999.00000000"),1n);
 });
+
+test("optional conflict review metadata is strict and backward compatible", () => {
+  assert.deepEqual(parseReferenceHistory(data,id,"KRW",30),data);
+  for (const [status,dates] of [
+    ["LEGACY_LEDGER_UNAVAILABLE",[]],["NO_PENDING_CONFLICTS",[]],
+    ["REVIEW_REQUIRED",[bar.session_date]],
+  ]) {
+    const v={...data,conflict_review_status:status,conflict_dates:dates};
+    assert.deepEqual(parseReferenceHistory(v,id,"KRW",30),v);
+  }
+  for (const fields of [
+    {conflict_review_status:"REVIEW_REQUIRED"},
+    {conflict_dates:[bar.session_date]},
+    {conflict_review_status:"REVIEW_REQUIRED",conflict_dates:[]},
+    {conflict_review_status:"NO_PENDING_CONFLICTS",conflict_dates:[bar.session_date]},
+    {conflict_review_status:"LEGACY_LEDGER_UNAVAILABLE",conflict_dates:[bar.session_date]},
+    {conflict_review_status:"UNKNOWN",conflict_dates:[]},
+    {conflict_review_status:["NO_PENDING_CONFLICTS"],conflict_dates:[]},
+    {conflict_review_status:"REVIEW_REQUIRED",conflict_dates:["2026-11-22"]},
+    {conflict_review_status:"REVIEW_REQUIRED",conflict_dates:[bar.session_date,bar.session_date]},
+  ]) assert.throws(()=>parseReferenceHistory({...data,...fields},id,"KRW",30),/올바르지/);
+});

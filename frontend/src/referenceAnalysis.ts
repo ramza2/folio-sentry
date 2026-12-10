@@ -1,4 +1,4 @@
-import { parseReferenceHistory, type ReferenceHistory, type ReferenceHistoryDays } from "./realPortfolioApi.ts";
+import { checkReferenceConflict, parseReferenceHistory, type ReferenceHistory, type ReferenceHistoryDays } from "./realPortfolioApi.ts";
 
 export const numericFields = [
   "sma5", "sma20", "sma60", "ema12", "ema26", "rsi14",
@@ -35,6 +35,7 @@ export function parseReferenceAnalysis(raw: unknown, id: string,
       raw.input_rows < 0 || raw.input_rows > 90 ||
       typeof raw.input_start_date !== "string" || !Array.isArray(raw.points)) return fail();
   const history = parseReferenceHistory(raw.history, id, currency, days);
+  if (history.conflict_review_status === "REVIEW_REQUIRED") return fail();
   const start = new Date(Date.parse(history.end_date) - 89 * 86400000).toISOString().slice(0, 10);
   if (raw.input_start_date !== start || raw.input_rows < history.stored_rows ||
       (days === 90 && raw.input_rows !== history.stored_rows) ||
@@ -60,6 +61,7 @@ async function get(path: string, signal?: AbortSignal): Promise<unknown> {
     method: "GET", credentials: "same-origin", cache: "no-store",
     headers: { Accept: "application/json" }, signal,
   });
+  if (!r.ok) await checkReferenceConflict(r);
   if (!r.ok) throw new Error(r.status === 401 ? "세션이 만료됐습니다. 다시 로그인하세요." :
     "참고 기술적 지표 조회 실패 (HTTP " + r.status + ")");
   return r.json();
