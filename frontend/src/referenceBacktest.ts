@@ -1,3 +1,5 @@
+import { checkReferenceConflict } from "./realPortfolioApi.ts";
+
 export type SampleStatus = "NO_SAMPLES" | "LOW_SAMPLE" | "THRESHOLD_MET";
 export type StatsGroup = "UPWARD_BIAS" | "DOWNWARD_BIAS" | "MIXED" | "ALL_SCORED";
 export type BacktestHorizon = 1 | 5 | 10 | 20;
@@ -479,6 +481,7 @@ async function get(path: string, signal?: AbortSignal): Promise<unknown> {
     method: "GET", credentials: "same-origin", cache: "no-store",
     headers: { Accept: "application/json" }, signal,
   });
+  if (!r.ok) await checkReferenceConflict(r);
   if (!r.ok) throw new Error(r.status === 401 ? "세션이 만료됐습니다. 다시 로그인하세요." :
     "참고 백테스트 연구 조회 실패 (HTTP " + r.status + ")");
   return r.json();
