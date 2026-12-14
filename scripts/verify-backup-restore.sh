@@ -123,18 +123,42 @@ SELECT CASE
     SELECT 1 FROM public.alembic_version v
     WHERE v.version_num IN (
       '20261119_auth01', '20261119_portfolio01',
-      '20261120_pricebar01', '20261123_quality01', '20261123_quality02'
+      '20261120_pricebar01', '20261123_quality01', '20261123_quality02',
+      '20261210_conflict01'
     )
     AND (v.version_num = '20261119_auth01' OR (
       to_regclass('public.instrument') IS NOT NULL
       AND to_regclass('public.tracked_instrument') IS NOT NULL
     ))
-    AND (v.version_num NOT IN ('20261120_pricebar01', '20261123_quality01', '20261123_quality02')
+    AND (v.version_num NOT IN ('20261120_pricebar01', '20261123_quality01', '20261123_quality02', '20261210_conflict01')
       OR to_regclass('public.price_bar') IS NOT NULL)
-    AND (v.version_num NOT IN ('20261123_quality01', '20261123_quality02')
+    AND (v.version_num NOT IN ('20261123_quality01', '20261123_quality02', '20261210_conflict01')
       OR to_regclass('public.price_quality_evidence') IS NOT NULL)
-    AND (v.version_num <> '20261123_quality02'
+    AND (v.version_num NOT IN ('20261123_quality02', '20261210_conflict01')
       OR to_regclass('public.evidence_reference_revision') IS NOT NULL)
+    AND (v.version_num <> '20261210_conflict01' OR (
+      to_regclass('public.price_bar_conflict') IS NOT NULL
+      AND to_regclass('public.price_bar_conflict_resolution') IS NOT NULL
+      AND NOT EXISTS (
+        SELECT 1 FROM (VALUES
+          ('price_bar_conflict', 'tr_price_bar_conflict_immutable', 27),
+          ('price_bar_conflict', 'tr_price_bar_conflict_no_truncate', 34),
+          ('price_bar_conflict_resolution', 'tr_price_bar_conflict_resolution_immutable', 27),
+          ('price_bar_conflict_resolution', 'tr_price_bar_conflict_resolution_no_truncate', 34)
+        ) AS expected(table_name, trigger_name, trigger_type)
+        WHERE NOT EXISTS (
+          SELECT 1 FROM pg_trigger t
+          JOIN pg_proc p ON p.oid = t.tgfoid
+          JOIN pg_namespace n ON n.oid = p.pronamespace
+          WHERE t.tgrelid = to_regclass('public.' || expected.table_name)
+            AND t.tgname = expected.trigger_name
+            AND t.tgtype = expected.trigger_type
+            AND t.tgenabled = 'O' AND NOT t.tgisinternal
+            AND p.proname = 'folio_md06_block_conflict_mutation'
+            AND n.nspname = 'public'
+        )
+      )
+    ))
   )
   AND (SELECT count(*) FROM public.auth_owner) = 1
   AND (SELECT count(*) FROM public.auth_owner WHERE id = 1 AND length(password_hash) > 0) = 1
@@ -150,7 +174,7 @@ revision="$(docker exec "$cid" psql -X -w -q -At -v ON_ERROR_STOP=1 \
   -U folio_restore_test -d folio_restore_test \
   -c 'SELECT version_num FROM public.alembic_version')"
 case "$revision" in
-  20261119_auth01|20261119_portfolio01|20261120_pricebar01|20261123_quality01|20261123_quality02) ;;
+  20261119_auth01|20261119_portfolio01|20261120_pricebar01|20261123_quality01|20261123_quality02|20261210_conflict01) ;;
   *) echo "ERROR=UNEXPECTED_RESTORE_REVISION" >&2; exit 1 ;;
 esac
 echo "RESTORED_DB_REVISION=$revision"

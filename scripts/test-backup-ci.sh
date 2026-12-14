@@ -9,8 +9,11 @@ umask 077
 
 name="foliosentry-backup-ci-${GITHUB_RUN_ID:?}"
 cid=""
+scratch=""
 cleanup() {
   if [[ -n "$cid" ]]; then docker rm -f "$cid" >/dev/null 2>&1 || :; fi
+  # Only this invocation's private synthetic backup directory.
+  if [[ -n "$scratch" && -d "$scratch" ]]; then rm -rf -- "$scratch"; fi
 }
 trap cleanup EXIT
 
@@ -143,6 +146,68 @@ SQL
   grep -qx "RESTORED_DB_REVISION=$revision" <<< "$result"
   echo "FOLIOSENTRY_BACKUP_RESTORE_REVISION_PASS=$revision"
 done
+
+# Conflict01 backup compatibility. Existing real migration and ledger DML
+# are covered by R4C3-E1/E2; this tests the production shell guards.
+docker exec -i "$cid" psql -X -w -q -v ON_ERROR_STOP=1 -U folio -d folio <<'SQL'
+UPDATE public.alembic_version SET version_num='20261210_conflict01';
+SQL
+conflict_home="$(mktemp -d "$scratch/conflict.XXXXXXXX")"
+if HOME="$conflict_home" bash scripts/backup-db.sh --confirm-daily-backup >/dev/null 2>&1; then
+  echo "ERROR=CONFLICT_REVISION_WITHOUT_LEDGER_ACCEPTED" >&2; exit 1
+fi
+docker exec -i "$cid" psql -X -w -q -v ON_ERROR_STOP=1 -U folio -d folio <<'SQL'
+CREATE TABLE public.price_bar_conflict (id integer PRIMARY KEY);
+CREATE TABLE public.price_bar_conflict_resolution (
+  conflict_id integer PRIMARY KEY REFERENCES public.price_bar_conflict);
+INSERT INTO public.price_bar_conflict VALUES (1),(2);
+INSERT INTO public.price_bar_conflict_resolution VALUES (1);
+CREATE FUNCTION public.folio_md06_block_conflict_mutation()
+RETURNS trigger LANGUAGE plpgsql AS $md06_audit$
+BEGIN
+  RAISE EXCEPTION 'PRICE_CONFLICT_APPEND_ONLY';
+END;
+$md06_audit$;
+CREATE TRIGGER tr_price_bar_conflict_immutable
+BEFORE UPDATE OR DELETE ON public.price_bar_conflict
+FOR EACH ROW EXECUTE FUNCTION public.folio_md06_block_conflict_mutation();
+CREATE TRIGGER tr_price_bar_conflict_no_truncate
+BEFORE TRUNCATE ON public.price_bar_conflict
+FOR EACH STATEMENT EXECUTE FUNCTION public.folio_md06_block_conflict_mutation();
+CREATE TRIGGER tr_price_bar_conflict_resolution_immutable
+BEFORE UPDATE OR DELETE ON public.price_bar_conflict_resolution
+FOR EACH ROW EXECUTE FUNCTION public.folio_md06_block_conflict_mutation();
+CREATE TRIGGER tr_price_bar_conflict_resolution_no_truncate
+BEFORE TRUNCATE ON public.price_bar_conflict_resolution
+FOR EACH STATEMENT EXECUTE FUNCTION public.folio_md06_block_conflict_mutation();
+ALTER TABLE public.price_bar_conflict_resolution
+DISABLE TRIGGER tr_price_bar_conflict_resolution_no_truncate;
+SQL
+if HOME="$conflict_home" bash scripts/backup-db.sh --confirm-daily-backup >/dev/null 2>&1; then
+  echo "ERROR=DISABLED_CONFLICT_TRIGGER_ACCEPTED" >&2; exit 1
+fi
+# Negative restore: valid checksum but a disabled audit trigger.
+bad_dir="$conflict_home/.local/share/folio-sentry/backups"
+mkdir -p -m 700 "$bad_dir"
+bad="$bad_dir/daily-20261214T000000Z.BADTRIG1.pgdump"
+docker exec "$cid" pg_dump -U folio -d folio -Fc --no-owner --no-acl > "$bad"
+printf '%s  %s\n' "$(sha256sum "$bad" | awk '{print $1}')" "$(basename "$bad")" > "$bad.sha256"
+chmod 600 "$bad" "$bad.sha256"
+if HOME="$conflict_home" bash scripts/verify-backup-restore.sh --confirm-isolated-restore "$bad" >/dev/null 2>&1; then
+  echo "ERROR=RESTORED_DISABLED_CONFLICT_TRIGGER_ACCEPTED" >&2; exit 1
+fi
+rm -- "$bad" "$bad.sha256"
+docker exec "$cid" psql -X -w -q -v ON_ERROR_STOP=1 -U folio -d folio \
+  -c 'ALTER TABLE public.price_bar_conflict_resolution ENABLE TRIGGER tr_price_bar_conflict_resolution_no_truncate'
+HOME="$conflict_home" bash scripts/run-daily-backup.sh --confirm-daily-backup
+conflict_archives=("$bad_dir"/daily-*.pgdump)
+[[ "${#conflict_archives[@]}" -eq 1 ]]
+result="$(HOME="$conflict_home" bash scripts/verify-backup-restore.sh \
+  --confirm-isolated-restore "${conflict_archives[0]}")"
+grep -qx 'RESTORED_DB_REVISION=20261210_conflict01' <<< "$result"
+grep -qx 'FOLIOSENTRY_ISOLATED_RESTORE_TEST_PASS' <<< "$result"
+echo "FOLIOSENTRY_MD06_R4D1_BACKUP_CONFLICT_SCHEMA_PASS"
+echo "FOLIOSENTRY_MD06_R4D1_BACKUP_INCOMPLETE_AUDIT_DENIAL_PASS"
 
 docker exec "$cid" psql -X -w -q -v ON_ERROR_STOP=1 -U folio -d folio \
   -c "UPDATE public.alembic_version SET version_num='unknown_future_revision'"

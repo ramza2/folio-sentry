@@ -42,26 +42,51 @@ SELECT CASE WHEN
     SELECT 1 FROM public.alembic_version v
     WHERE v.version_num IN (
       '20261119_auth01', '20261119_portfolio01',
-      '20261120_pricebar01', '20261123_quality01', '20261123_quality02'
+      '20261120_pricebar01', '20261123_quality01', '20261123_quality02',
+      '20261210_conflict01'
     )
     AND (v.version_num = '20261119_auth01' OR (
       to_regclass('public.instrument') IS NOT NULL
       AND to_regclass('public.tracked_instrument') IS NOT NULL
     ))
-    AND (v.version_num NOT IN ('20261120_pricebar01', '20261123_quality01', '20261123_quality02')
+    AND (v.version_num NOT IN ('20261120_pricebar01', '20261123_quality01', '20261123_quality02', '20261210_conflict01')
       OR to_regclass('public.price_bar') IS NOT NULL)
-    AND (v.version_num NOT IN ('20261123_quality01', '20261123_quality02')
+    AND (v.version_num NOT IN ('20261123_quality01', '20261123_quality02', '20261210_conflict01')
       OR to_regclass('public.price_quality_evidence') IS NOT NULL)
-    AND (v.version_num <> '20261123_quality02'
+    AND (v.version_num NOT IN ('20261123_quality02', '20261210_conflict01')
       OR to_regclass('public.evidence_reference_revision') IS NOT NULL)
+    AND (v.version_num <> '20261210_conflict01' OR (
+      to_regclass('public.price_bar_conflict') IS NOT NULL
+      AND to_regclass('public.price_bar_conflict_resolution') IS NOT NULL
+      AND NOT EXISTS (
+        SELECT 1 FROM (VALUES
+          ('price_bar_conflict', 'tr_price_bar_conflict_immutable', 27),
+          ('price_bar_conflict', 'tr_price_bar_conflict_no_truncate', 34),
+          ('price_bar_conflict_resolution', 'tr_price_bar_conflict_resolution_immutable', 27),
+          ('price_bar_conflict_resolution', 'tr_price_bar_conflict_resolution_no_truncate', 34)
+        ) AS expected(table_name, trigger_name, trigger_type)
+        WHERE NOT EXISTS (
+          SELECT 1 FROM pg_trigger t
+          JOIN pg_proc p ON p.oid = t.tgfoid
+          JOIN pg_namespace n ON n.oid = p.pronamespace
+          WHERE t.tgrelid = to_regclass('public.' || expected.table_name)
+            AND t.tgname = expected.trigger_name
+            AND t.tgtype = expected.trigger_type
+            AND t.tgenabled = 'O' AND NOT t.tgisinternal
+            AND p.proname = 'folio_md06_block_conflict_mutation'
+            AND n.nspname = 'public'
+        )
+      )
+    ))
   )
-  THEN 'OWNER_SCHEMA_READY'
+  THEN CASE WHEN (SELECT version_num FROM public.alembic_version) = '20261210_conflict01'
+    THEN 'OWNER_SCHEMA_READY_CONFLICT01' ELSE 'OWNER_SCHEMA_READY' END
   ELSE 'BLOCKED'
 END;
 ROLLBACK;
 SQL
 )" || { echo "ERROR=SCHEMA_CHECK_FAILED" >&2; exit 1; }
-[[ "$state" == "OWNER_SCHEMA_READY" ]] || {
+[[ "$state" == "OWNER_SCHEMA_READY" || "$state" == "OWNER_SCHEMA_READY_CONFLICT01" ]] || {
   echo "ERROR=OWNER_SCHEMA_NOT_READY" >&2; exit 1;
 }
 
@@ -98,6 +123,14 @@ grep -Eq 'TABLE DATA[[:space:]]+public[[:space:]]+auth_owner[[:space:]]' <<< "$t
 grep -Eq 'TABLE DATA[[:space:]]+public[[:space:]]+auth_session[[:space:]]' <<< "$toc" || {
   echo "ERROR=SESSION_TABLE_NOT_IN_ARCHIVE" >&2; exit 1;
 }
+# Conflict01 must contain both immutable audit tables, even when empty.
+if [[ "$state" == "OWNER_SCHEMA_READY_CONFLICT01" ]]; then
+  for table in price_bar_conflict price_bar_conflict_resolution; do
+    grep -Eq "TABLE DATA[[:space:]]+public[[:space:]]+${table}[[:space:]]" <<< "$toc" || {
+      echo "ERROR=CONFLICT_LEDGER_TABLE_NOT_IN_ARCHIVE" >&2; exit 1;
+    }
+  done
+fi
 # Read every archive section without connecting to a destination database.
 docker exec -i "$cid" pg_restore --file=/dev/null < "$tmp" || {
   echo "ERROR=BACKUP_ARCHIVE_STREAM_INVALID" >&2; exit 1;
