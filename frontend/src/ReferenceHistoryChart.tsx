@@ -442,7 +442,7 @@ export default function ReferenceHistoryChart({ item, close, onReview }: {
               {DETAIL_FIELDS.map(([key,label])=><span key={key}>{label} <b>{displayIndicator(point[key])}</b></span>)}
               <span>MA 5/20 교차 <b>{point.sma5_20_cross === null ? "데이터 부족" : point.sma5_20_cross === "UP" ? "상향 교차(골든크로스)" : point.sma5_20_cross === "DOWN" ? "하향 교차(데드크로스)" : "교차 없음"}</b></span>
             </div>}
-            <label>거래일 선택 <select value={selected} onChange={e => setSelected(Number(e.target.value))}>
+            <label>거래일 선택 <select aria-label="거래일 선택" value={selected} onChange={e => setSelected(Number(e.target.value))}>
               {data.bars.map((b,i) => <option key={b.session_date} value={i}>{b.session_date}{data.conflict_dates?.includes(b.session_date) ? " · 검토 필요" : ""}</option>)}
             </select></label>
             {bar && <div className="real-item-values" aria-label="선택 일봉 상세">

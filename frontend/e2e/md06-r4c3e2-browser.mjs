@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { readFile, writeFile, unlink } from "node:fs/promises";
 import { chromium } from "playwright";
+import { parseCapability, parseSummary, parsePage } from "../src/conflictReview.ts";
 
 const origin="https://127.0.0.1:18443";
 const dir=process.env.FOLIO_E2_DIR;
@@ -24,7 +25,20 @@ const context=await browser.newContext({
 const page=await context.newPage();
 const errors=[];
 const blocked=[];
+const httpFacts=[];
 page.on("pageerror",()=>errors.push("BROWSER_PAGE_ERROR"));
+page.on("response",response=>{
+  const url=new URL(response.url());
+  if(url.origin!==origin)return;
+  const path=url.pathname;
+  let kind=null;
+  if(path===root+"/conflict-capabilities")kind="capabilities";
+  else if(path===root+"/conflicts/summary")kind="summary";
+  else if(path===root+"/conflicts")kind="list";
+  else if(path.startsWith(root+"/conflicts/"))kind="detail_or_review";
+  else if(/^\/api\/v1\/tracked\/[^/]+\/reference-/.test(path))kind="reference";
+  if(kind && httpFacts.length<40)httpFacts.push(kind+":"+response.status());
+});
 await context.route("**/*",route=>{
   const url=new URL(route.request().url());
   if(url.origin!==origin){blocked.push("EXTERNAL_REQUEST");return route.abort();}
@@ -67,7 +81,12 @@ async function portfolio(){
 async function openPanel(symbol){
   await page.getByRole("button",{name:"충돌 이력 조회",exact:true}).click();
   const panel=page.getByRole("region",{name:"시세 충돌 관리",exact:true});
-  await panel.getByLabel("종목",{exact:true}).waitFor();
+  await panel.waitFor();
+  // A named combobox avoids ambiguous implicit labels containing options.
+  await panel.getByRole("combobox",{name:"종목",exact:true}).waitFor();
+  assert.equal(await panel.getByRole("alert").count(),0,"E2_PANEL_LOAD_ERROR");
+  assert.equal(await panel.getByRole("combobox",{name:"처리 상태",exact:true}).count(),1);
+  assert.equal(await panel.getByLabel("거래일",{exact:true}).count(),1);
   const row=panel.locator(".conflict-list-row").filter({hasText:symbol});
   await row.getByRole("button",{name:"상세 비교",exact:true}).click();
   await panel.getByRole("heading",{name:new RegExp(symbol+" .*미해결")}).waitFor();
@@ -102,7 +121,15 @@ async function preview(row,csrf){
 try{
   assert.equal((await api.get(origin+root+"/conflicts")).status(),previous?200:401);
   const csrf=previous?previous.csrf:await login();
-  const cap=await get(root+"/conflict-capabilities");
+  // Independently validate real wire payloads with the exact frontend
+  // parser, rather than replacing API responses or guessing at a UI timeout.
+  const cap=parseCapability(await get(root+"/conflict-capabilities"));
+  const summary=parseSummary(await get(root+"/conflicts/summary"));
+  const listed=parsePage(await get(root+"/conflicts?limit=20&offset=0"),
+    {instrument_id:"",session_date:"",state:""},0);
+  assert.equal(summary.total,4,"E2_CONFLICT_TOTAL_MISMATCH");
+  assert.equal(listed.items.length,4,"E2_CONFLICT_LIST_MISMATCH");
+  console.log("E2_REAL_WIRE_CONTRACT_PASS stage="+stage);
   const md08=await get(root+"/long-history-capabilities");
   assert.equal(md08.execution_allowed,false);
   assert.equal(md08.live_https_runtime_activated,false);
@@ -132,7 +159,7 @@ try{
       await page.getByRole("button",{name:"CI synthetic 880041 저장 일봉 차트",exact:true}).click();
       const chart=page.getByRole("region",{name:"저장된 참고 일봉 차트",exact:true});
       await chart.getByText("미해결 시세 충돌 거래일:",{exact:false}).waitFor();
-      const select=chart.getByLabel("거래일 선택");
+      const select=chart.getByRole("combobox",{name:"거래일 선택",exact:true});
       const option=select.locator("option").filter({hasText:r.session_date});
       await select.selectOption(await option.getAttribute("value"));
       await chart.getByRole("button",{name:"선택 거래일 충돌 검토",exact:true}).click();
@@ -166,7 +193,7 @@ try{
       assert.equal(after.current.close,"105.00000000");
       await panel.locator(".conflict-list-row").filter({hasText:"880042"})
         .getByRole("button",{name:"상세 비교",exact:true}).click();
-      await panel.getByLabel("정정 감사 이력",{exact:true}).waitFor();
+      await panel.getByRole("group",{name:"정정 감사 이력",exact:true}).waitFor();
       console.log("FOLIOSENTRY_MD06_R4C3E2_MOBILE_KEEP_PASS");
     }else if(stage==="before-restart"){
       const row=await conflict("880044");
@@ -190,6 +217,22 @@ try{
   if(stage!=="before-restart")await post("/api/v1/auth/logout",{},csrf);
   assert.deepEqual(errors,[]);
   assert.deepEqual(blocked,[]);
+}catch(error){
+  // Diagnostics only from the synthetic browser: no body, credentials,
+  // raw values, hashes, session state, screenshots, or arbitrary DOM text.
+  const panel=page.getByRole("region",{name:"시세 충돌 관리",exact:true});
+  const facts=await panel.evaluateAll(nodes=>nodes.map(n=>({
+    selectCount:n.querySelectorAll("select").length,
+    rowCount:n.querySelectorAll(".conflict-list-row").length,
+    alertCount:n.querySelectorAll('[role="alert"]').length,
+    detailCount:n.querySelectorAll(".conflict-detail").length,
+    loading:n.textContent.includes("충돌 관리 상태를 확인 중입니다."),
+    invalidContract:n.textContent.includes("시세 충돌 응답 검증에 실패했습니다."),
+    disabled:n.textContent.includes("충돌 관리 기능이 비활성화되어 있습니다."),
+  }))).catch(()=>[]);
+  console.log("E2_BROWSER_DIAGNOSTICS "+JSON.stringify({stage,facts,httpFacts,
+    pageErrorCount:errors.length,blockedCount:blocked.length}));
+  throw error;
 }finally{
   await context.close();
   await browser.close();

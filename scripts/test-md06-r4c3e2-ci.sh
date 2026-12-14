@@ -223,7 +223,7 @@ assert a.read_manifest()["collection"] is True
 assert a.read_manifest()["resolution"] is False
 print("FOLIOSENTRY_MD06_R4C3E2_REAL_MOUNT_AND_WORKER_PASS")
 PY
-browser() { (cd frontend && node e2e/md06-r4c3e2-browser.mjs "$1"); }
+browser() { (cd frontend && node --experimental-strip-types e2e/md06-r4c3e2-browser.mjs "$1"); }
 browser hold
 # Independent positive resolution scope with collection explicitly denied.
 manifest false true

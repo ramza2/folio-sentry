@@ -114,3 +114,19 @@ to both frontend root and API readiness. Additional required marker:
 `FOLIOSENTRY_MD06_R4C3E2_EDGE_HTTPS_READY_PASS`. This changes only rehearsal
 orchestration, not the application's readiness policy or live admission.
 Cleanup passed on the failed run; browser and subsequent checks were not reached.
+
+## Rehearsal #6 browser diagnosis and accessible controls
+
+Standard CI #509 passed all eight jobs. Rehearsal #6 (48512291661)
+passed HTTPS readiness and real manifest/PID1 verification. It reached
+Owner login and portfolio navigation, then timed out on the exact implicit
+label "종목" in the conflict panel. The log does not distinguish missing
+panel data from ambiguous label text (nested select options). Explicit
+accessible names for filters, evidence and chart date, and a named audit
+group remove this ambiguity. Browser uses named comboboxes and validates
+real capability/summary/page responses using the existing exact production
+parser before interaction. On failure report only allowlisted UI structural
+counts, static flags and endpoint categories/status codes. No security guard,
+price contract or actual browser interaction has been bypassed. The failed
+run cleanup passed. Desktop correction, mobile, restart, race and restore
+remain unverified. No MiniPC or operating data changes.

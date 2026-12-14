@@ -193,12 +193,12 @@ export default function ConflictManagementPanel({csrfToken,instruments,target,cl
         <strong>조회 전용 · 운영 정정 차단</strong><span>별도 활성화 승인 전까지 정정 요청을 보낼 수 없습니다.</span>
       </div>}
       <div className="real-form-grid">
-        <label>종목<select value={filters.instrument_id} disabled={locked} onChange={e=>updateFilters({instrument_id:e.target.value})}>
+        <label>종목<select aria-label="종목" value={filters.instrument_id} disabled={locked} onChange={e=>updateFilters({instrument_id:e.target.value})}>
           <option value="">전체 종목</option>
           {[...options].map(([id,label])=><option key={id} value={id}>{label}</option>)}
         </select></label>
-        <label>거래일<input type="date" value={filters.session_date} disabled={locked} onChange={e=>updateFilters({session_date:e.target.value})}/></label>
-        <label>처리 상태<select value={filters.state} disabled={locked} onChange={e=>updateFilters({state:e.target.value as Filters["state"]})}>
+        <label>거래일<input aria-label="거래일" type="date" value={filters.session_date} disabled={locked} onChange={e=>updateFilters({session_date:e.target.value})}/></label>
+        <label>처리 상태<select aria-label="처리 상태" value={filters.state} disabled={locked} onChange={e=>updateFilters({state:e.target.value as Filters["state"]})}>
           <option value="">전체 상태</option>
           {Object.entries(LABELS).map(([key,label])=><option key={key} value={key}>{label}</option>)}
         </select></label>
@@ -240,7 +240,7 @@ export default function ConflictManagementPanel({csrfToken,instruments,target,cl
           <span>충돌 발견 <b>{stamp(detail.detected_at)}</b></span>
           <span>기존 값 일치 <b>{detail.baseline_matches?"일치":"변경됨"}</b></span>
         </div>
-        {detail.resolution&&<div className="conflict-audit" aria-label="정정 감사 이력">
+        {detail.resolution&&<div className="conflict-audit" role="group" aria-label="정정 감사 이력">
           <strong>정정 감사 이력</strong>
           <p>결정: {LABELS[detail.resolution.decision]} · {stamp(detail.resolution.resolved_at)}</p>
           <p>승인 ID: <code>{detail.resolution.approval_id}</code></p>
@@ -252,7 +252,7 @@ export default function ConflictManagementPanel({csrfToken,instruments,target,cl
             <legend>검토 결정</legend>
             <label><input type="radio" name="md06-decision" checked={choice==="KEEP_EXISTING"} onChange={()=>setChoice("KEEP_EXISTING")}/> 기존 값 유지</label>
             <label><input type="radio" name="md06-decision" checked={choice==="CORRECTED"} onChange={()=>setChoice("CORRECTED")}/> 신규 수신 시세로 정정</label>
-            <label>검토 근거<textarea maxLength={2048} rows={3} value={evidence} onChange={e=>setEvidence(e.target.value)} placeholder="확인 출처와 판단 근거 (인증정보 입력 금지)"/></label>
+            <label>검토 근거<textarea aria-label="검토 근거" maxLength={2048} rows={3} value={evidence} onChange={e=>setEvidence(e.target.value)} placeholder="확인 출처와 판단 근거 (인증정보 입력 금지)"/></label>
             <p className="real-muted">서버는 근거 해시만 보존하며 시세 정확성을 독립적으로 검증하지 않습니다.</p>
             <label><input type="checkbox" checked={reviewed} onChange={e=>setReviewed(e.target.checked)}/> 기존·신규 시세와 검토 근거를 확인했습니다.</label>
             <button type="button" className="button secondary" disabled={!canWrite||working||!!approval||!reviewed||!evidence.trim()} onClick={prepare}>승인 요청</button>
