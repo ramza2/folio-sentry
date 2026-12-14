@@ -78,8 +78,46 @@ async function portfolio(){
   await page.locator("nav").getByRole("button",{name:"실제 종목 관리",exact:true}).click();
   await page.getByRole("heading",{name:"실제 종목 관리",exact:true,level:2}).waitFor();
 }
+// Capture actual UI-originated GET statuses, not just independent API calls.
+async function expectConflictReads(action){
+  const paths=["/conflict-capabilities","/conflicts/summary","/conflicts"];
+  const pending=paths.map(path=>page.waitForResponse(response=>{
+    const url=new URL(response.url());
+    return url.origin===origin && url.pathname===root+path
+      && response.request().method()==="GET";
+  }));
+  const responses=await Promise.all([...pending,action()]);
+  for(const response of responses.slice(0,paths.length)){
+    assert.equal(response.status(),200,"E2_CONFLICT_BROWSER_GET_STATUS");
+  }
+  console.log("FOLIOSENTRY_MD06_R4D6_BROWSER_CONFLICT_GET_PASS");
+}
+// The earlier E2 asserted only the detail table container. Detect page-wide
+// intrinsic sizing/overflow, including the existing long KIS warning.
+async function assertPortfolioWidth(label){
+  await page.evaluate(async()=>{await document.fonts.ready;});
+  const facts=await page.evaluate(()=>{
+    window.scrollTo(0,window.scrollY);
+    const doc=document.documentElement;
+    const width=doc.clientWidth;
+    const warnings=[...document.querySelectorAll(".real-page .real-warning")];
+    const textFits=warnings.every(node=>{
+      const outer=node.getBoundingClientRect();
+      const range=document.createRange();
+      range.selectNodeContents(node);
+      return [...range.getClientRects()].every(rect=>
+        rect.left>=outer.left-1 && rect.right<=outer.right+1);
+    });
+    return {width,viewport:window.innerWidth,documentWidth:doc.scrollWidth,
+      bodyWidth:document.body.scrollWidth,warnings:warnings.length,textFits};
+  });
+  console.log("E2_PORTFOLIO_WIDTH "+JSON.stringify({label,...facts}));
+  assert.ok(facts.warnings>=1 && facts.textFits &&
+    facts.documentWidth<=facts.width+1 && facts.bodyWidth<=facts.width+1,
+    "E2_PORTFOLIO_HORIZONTAL_OVERFLOW");
+}
 async function openPanel(symbol){
-  await page.getByRole("button",{name:"충돌 이력 조회",exact:true}).click();
+  await expectConflictReads(()=>page.getByRole("button",{name:"충돌 이력 조회",exact:true}).click());
   const panel=page.getByRole("region",{name:"시세 충돌 관리",exact:true});
   await panel.waitFor();
   // A named combobox avoids ambiguous implicit labels containing options.
@@ -137,7 +175,27 @@ try{
     assert.equal(cap.conflict_review_enabled,true);
     assert.equal(cap.resolution_allowed,false);
     await portfolio();
+    // Reproduce the operating read-only empty-list state using a filter:
+    // at hold stage the four synthetic conflicts are all still pending.
+    await page.setViewportSize({width:390,height:844});
+    await page.locator(".real-page > .real-warning").waitFor();
+    await assertPortfolioWidth("hold-390-before-panel");
+    await expectConflictReads(()=>page.getByRole("button",{name:"충돌 이력 조회",exact:true}).click());
+    const emptyPanel=page.getByRole("region",{name:"시세 충돌 관리",exact:true});
+    const status=emptyPanel.getByRole("combobox",{name:"처리 상태",exact:true});
+    await status.waitFor();
+    await expectConflictReads(()=>status.selectOption("CORRECTED"));
+    await emptyPanel.getByText("선택 조건의 충돌 이력이 없습니다.",{exact:true}).waitFor();
+    await emptyPanel.getByText("조회 전용 · 운영 정정 차단",{exact:true}).waitFor();
+    await assertPortfolioWidth("hold-390-empty");
+    // 375px also covers the effective width reported with classic scrollbars.
+    await page.setViewportSize({width:375,height:844});
+    await assertPortfolioWidth("hold-375-empty");
+    await emptyPanel.getByRole("button",{name:"닫기",exact:true}).click();
+    await page.setViewportSize({width:390,height:844});
     const panel=await openPanel("880041");
+    await assertPortfolioWidth("hold-390-detail");
+    console.log("FOLIOSENTRY_MD06_R4D6_MOBILE_OVERFLOW_PASS");
     assert.equal(await panel.getByRole("button",{name:"승인 요청",exact:true}).isDisabled(),true);
     assert.equal(await panel.getByLabel("검토 근거",{exact:true}).isDisabled(),true);
     const r=await conflict("880041");
@@ -187,6 +245,7 @@ try{
       const table=panel.locator(".conflict-table-scroll");
       await table.waitFor();
       assert.ok(await table.evaluate(e=>e.clientWidth>0&&e.getBoundingClientRect().right<=window.innerWidth+2));
+      await assertPortfolioWidth("mobile-390-resolution-detail");
       await choose(panel,false);
       const after=await conflict("880042");
       assert.equal(after.state,"KEEP_EXISTING");
