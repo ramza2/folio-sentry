@@ -163,11 +163,11 @@ CREATE TABLE public.price_bar_conflict_resolution (
 INSERT INTO public.price_bar_conflict VALUES (1),(2);
 INSERT INTO public.price_bar_conflict_resolution VALUES (1);
 CREATE FUNCTION public.folio_md06_block_conflict_mutation()
-RETURNS trigger LANGUAGE plpgsql AS $
+RETURNS trigger LANGUAGE plpgsql AS $md06_audit$
 BEGIN
   RAISE EXCEPTION 'PRICE_CONFLICT_APPEND_ONLY';
 END;
-$;
+$md06_audit$;
 CREATE TRIGGER tr_price_bar_conflict_immutable
 BEFORE UPDATE OR DELETE ON public.price_bar_conflict
 FOR EACH ROW EXECUTE FUNCTION public.folio_md06_block_conflict_mutation();
