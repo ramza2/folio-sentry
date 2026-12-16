@@ -261,7 +261,7 @@ def assert_worker_sessions_gone(cid, port):
         time.sleep(0.1)
 
 
-def direct_close_comparison(params):
+def direct_close_comparison(params, *, half_close=True):
     """Independent, read-only CI control, not a worker fallback or retry."""
     conn = psycopg.connect(**params)
     try:
@@ -271,15 +271,43 @@ def direct_close_comparison(params):
         ).fetchone()
         assert row == (WORKER_ROLE, DB_NAME, True)
         conn.rollback()
-        try:
-            tls._close_verified_connection(conn, time.monotonic()+5)
-        except PriceBarStorageError as exc:
-            # Only a known sanitized terminal failure; all other errors fail.
-            code = str(exc)
-            if not re.fullmatch(r"MD08_F3B2_CLOSE_FAILED:OSERROR_[0-9]+", code):
-                raise
-            return code
-        return "CLEAN_EOF"
+        if half_close:
+            try:
+                tls._close_verified_connection(conn, time.monotonic()+5)
+            except PriceBarStorageError as exc:
+                # Only a known sanitized terminal failure; all other errors fail.
+                code = str(exc)
+                if not re.fullmatch(r"MD08_F3B2_CLOSE_FAILED:OSERROR_[0-9]+", code):
+                    raise
+                return code
+            return "CLEAN_EOF"
+
+        # Diagnostic control only: retain the same TCP descriptor while
+        # PQfinish sends Terminate, but do not add SHUT_WR ourselves.
+        # Compare natural peer closure with the existing R2 helper.
+        # No changes to the actual worker or its strict acceptance gate.
+        deadline = time.monotonic()+5
+        with socket.fromfd(conn.pgconn.socket, socket.AF_INET, socket.SOCK_STREAM) as peer:
+            conn.close()
+            remaining = 64 * 1024
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return "DEADLINE"
+                peer.settimeout(min(2, left))
+                try:
+                    data = peer.recv(min(4096, remaining+1))
+                except TimeoutError:
+                    return "TIMEOUT"
+                except OSError as exc:
+                    if type(exc.errno) is not int:
+                        raise
+                    return "OSERROR_" + str(exc.errno)
+                if not data:
+                    return "CLEAN_EOF"
+                remaining -= len(data)
+                if remaining < 0:
+                    raise AssertionError("MD08_F3B2_DIRECT_CONTROL_DRAIN_LIMIT")
     finally:
         if not conn.closed:
             conn.close()
@@ -408,6 +436,9 @@ def main():
             # fixture control, never an alternative connection for the worker.
             print("MD08_F3B2_DIRECT_CLOSE_CONTROL=" + direct_close_comparison(good), flush=True)
             assert_worker_sessions_gone(cid, port)
+            print("MD08_F3B2_DIRECT_CLOSE_NO_EXTRA_FIN="
+                  + direct_close_comparison(good, half_close=False), flush=True)
+            assert_worker_sessions_gone(cid, port)
 
             # Existing DB and role, but not admitted by the HBA allow rule.
             denied({**good, "dbname": "f3b2_other"}, "pg_hba.conf rejects connection")
@@ -415,7 +446,8 @@ def main():
             denied({**good, "sslmode": "disable", "channel_binding": "disable"},
                    "pg_hba.conf rejects connection")
             denied({**good, "hostaddr": "::1"}, "pg_hba.conf rejects connection")
-            denied({**good, "replication": "true"}, "pg_hba.conf rejects connection")
+            denied({**good, "replication": "true"}, "pg_hba.conf rejects replication connection")
+            print("MD08_F3B2_REPLICATION_HBA_DENIED=YES", flush=True)
             local = subprocess.run(
                 ["docker", "exec", cid, "psql", "-X", "-w", "-h", "/var/run/postgresql",
                  "-p", str(port), "-U", WORKER_ROLE, "-d", DB_NAME, "-c", "SELECT 1"],
