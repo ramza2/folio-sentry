@@ -39,6 +39,7 @@ from md08f3c1_acl_lifecycle import DB, REVISION, WRITER, DEFINER, IDENTITY, PREF
 import test_md08f3c1_acl_lifecycle_isolated_ci as acl
 import test_md08f3c2_tls_transition_isolated_ci as net
 from md08f3c2_hba_transition import DB as HBA_DB, BASE_HBA, transition_hba
+from md08f3c3_schema_manifest import parse_manifest, duplicate_keys, manifest_differences
 
 ROOT = Path(__file__).resolve().parents[1]
 OWNER_PASSWORD = "ci-only-f3c3-synthetic-owner"
@@ -392,35 +393,30 @@ ROLLBACK;
 
 
 def logical_manifest(cid):
-    rows = [json.loads(line) for line in q(cid,LOGICAL).splitlines()]
-    assert rows, "F3C3_EMPTY_SCHEMA_MANIFEST"
-    result = {}
-    for kind, key, digest in rows:
-        assert kind in {"relation","column","index","constraint","routine","trigger"}
-        assert type(key) is str and type(digest) is str and len(digest)==64
-        assert (kind,key) not in result, "F3C3_DUPLICATE_SCHEMA_OBJECT"
-        result[kind,key]=digest
-    return result
+    return parse_manifest(q(cid,LOGICAL))
 
 
 def compare_logical(source,target):
     before, after = logical_manifest(source), logical_manifest(target)
-    differences = [
-        (kind,key,before.get((kind,key)),after.get((kind,key)))
-        for kind,key in sorted(before.keys() | after.keys())
-        if before.get((kind,key)) != after.get((kind,key))
-    ]
-    # Catalog of the disposable synthetic cluster only. Print object keys
-    # and hashes, never function bodies, SQL expressions, row values or
-    # credentials. Do not permit a single difference to pass.
+    # Some catalog objects can share a display key. Keep their complete
+    # digest multiset and counts; report the collisions on both sides.
+    for side, manifest in (("source",before),("restore",after)):
+        duplicates = duplicate_keys(manifest)
+        print("F3C3_SCHEMA_DUPLICATE_KEY_COUNT="+side+":"+str(len(duplicates)),flush=True)
+        for kind,key,count in duplicates[:30]:
+            print("F3C3_SCHEMA_DUPLICATE_KEY="+json.dumps(
+                {"side":side,"kind":kind,"object":key,"count":count},
+                ensure_ascii=True,sort_keys=True),flush=True)
+    differences = manifest_differences(before,after)
     if differences:
         print("F3C3_SCHEMA_DIFFERENCE_COUNT="+str(len(differences)),flush=True)
-        for kind,key,old,new in differences[:30]:
+        for kind,key,digest,old,new in differences[:30]:
             print("F3C3_SCHEMA_DIFFERENCE="+json.dumps(
-                {"kind":kind,"object":key,"source_sha256":old,"restore_sha256":new},
+                {"kind":kind,"object":key,"sha256":digest,
+                 "source_count":old,"restore_count":new},
                 ensure_ascii=True,sort_keys=True),flush=True)
         raise AssertionError("F3C3_RESTORED_LOGICAL_SCHEMA_MISMATCH")
-    print("F3C3_SCHEMA_OBJECTS_MATCH="+str(len(before)),flush=True)
+    print("F3C3_SCHEMA_OBJECTS_MATCH="+str(sum(before.values())),flush=True)
 
 
 def synthetic_restore(source, target):
