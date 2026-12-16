@@ -27,7 +27,7 @@ from app.md08_collector_runtime import (
     require_supervisor_permit, resolve_ops_wall_clock,
 )
 from app.md08_path_contracts import CONTAINER_KIS_STATE, CONTAINER_MD06_RO, CONTAINER_MD08_PROGRESS
-from app.md08_progress_store import Md08ProgressStore
+from app.md08_progress_store import Md08ProgressStore, STATE_FILE
 from app.kis_readonly import KisCredentials
 
 ENV_PROTOCOL = "FOLIOSENTRY_MD08F4B1_ISOLATED_COLLECTOR_TEST"
@@ -97,6 +97,8 @@ def run_worker(approval_id):
         expected_digest=digest,
     )
     window = store.current_window(KEY)
+    job = store.load_job()
+    attempt = store.current_attempt_id(KEY)
     ca = RELAY_DIR / "kis-ca.crt"
     pin = _ca_identity(ca)
     context = ssl.create_default_context(cafile=str(ca))
@@ -133,6 +135,22 @@ def run_worker(approval_id):
                     )
                     transport = IsolatedWindowTlsTransport(directory=RELAY_DIR, key=KEY,
                                     window=window, deadline=deadline, context=context)
+                    # Observation only: preserve the actual persistence
+                    # implementation and check intent before its commit.
+                    original_persist=bundle.collector._persist_batch
+                    observed=[]
+                    def observe_before_persist(bound,batch,*,now):
+                        state=json.loads((CONTAINER_MD08_PROGRESS/STATE_FILE).read_text())
+                        current=state["instruments"][KEY]
+                        if (state["job"]["job_id"] != job.job_id
+                                or current["http_intent_phase"] != "REQUEST_ATTEMPTED"
+                                or current["http_intent_attempt_id"] != attempt
+                                or current["http_intent_window_index"] != 0
+                                or current["windows_done"] != 0):
+                            raise RuntimeErrorCode("MD08_F4B1_DURABLE_INTENT_INVALID")
+                        observed.append(1)
+                        return original_persist(bound,batch,now=now)
+                    bundle.collector._persist_batch=observe_before_persist
                     result = collect_one_window_ops(bundle, KEY,
                         credentials=KisCredentials(FIXTURE_KEY,FIXTURE_SECRET),
                         supervisor_permit=permit, transport=transport)
@@ -140,8 +158,9 @@ def run_worker(approval_id):
                             or result.progress.windows_done != 1
                             or result.progress.http_intent_phase != "NONE"
                             or result.coverage_verified or result.history_end_proven
-                            or calls != 1):
+                            or calls != 1 or observed != [1]):
                         raise RuntimeErrorCode("MD08_F4B1_COLLECTOR_RESULT_INVALID")
+                    print("MD08C3_F4B1_REQUEST_ATTEMPTED=YES",flush=True)
                     print("MD08C3_F4B1_COMMIT_ASSERTION=YES",flush=True)
             finally:
                 engine.dispose(close=False)
