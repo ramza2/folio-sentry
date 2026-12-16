@@ -99,3 +99,28 @@ folio_md08_f3c1_ci를 새 cluster에서 사용한다. C2의 hostssl 규칙 중
 F3C3는 합성 장애 주입 및 서버에서 제한된 session 종료를 검사하며
 실제 운영에서의 강제 종료 승인이나 애플리케이션 commit 증거가
 아니다. 기존 운영 활성화 HOLD 유지.
+
+
+## R1 — CI #550/#551 실패 보존 및 보완
+
+- main CI #550 (49733119325) F3B2: 최초 fixture identity SQL의
+  docker/psql 실패. TCP accept만으로 최종 서버 readiness를 판단하던
+  부분을 보완한다. 원본 stderr가 출력되지 않았으므로 startup race는
+  유력한 가설이며 확정 원인이 아니다. PID 1 postgres 및 고정 Unix
+  pg_isready와 TCP readiness를 기존 45초 이내 확인한 후 identity SQL
+  1회 실행. 실패 시 고정 분류 코드만 출력. SQL/인증/relay 재시도,
+  인증 조건 완화, fallback 및 R6 종료 분류 변경 없음.
+- PR #96 CI #551 (49733756720): F3B2/F3C1/F3C2 PASS, F3C3의
+  PRE_CREDENTIAL_FAULT_RECOVERY, CREDENTIAL_FENCE_UNCOMMITTED_ROLLBACK,
+  BACKEND_MD06_AND_INVERSE PASS. pg_restore 명령과 revision 비교 성공,
+  기존 단일 logical schema fingerprint assertion에서 FAIL.
+  원본 실패를 PASS로 변경하지 않는다.
+- R1: source/restore에서 동일한 catalog read-only snapshot 및
+  search_path/timezone/datestyle/문자열 설정을 사용. 기존 relation,
+  column/default, index, constraint, routine, trigger 범위 전부
+  보존하고 명시적 object key 및 SHA256 manifest로 비교한다.
+  누락/추가/변경 객체 모두 FAIL; 최대 30개 차이의 종류/객체 키/
+  양쪽 hash만 기록. 실제 schema 차이 원인은 후속 CI 증거 필요.
+  데이터 비교 및 기존 ACL preflight/보호 trigger 검사 유지.
+- 기존 실패 CI와 실제 통합 성공 마커를 구분한다. R1 신규 CI가
+  성공하기 전 F3C3 완료 또는 운영 적용 승인으로 해석하지 않는다.
