@@ -7,6 +7,7 @@ trusted CA provisioning and supervisor admission are separate gates.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import errno
 import os
 from pathlib import Path
 import socket
@@ -88,8 +89,14 @@ def _one_loopback_bridge(directory: Path, deadline: float):
                 raise RelayError("MD08_F3B2_BRIDGE_SOCKET_CHANGED")
             results.append(_pump(client, upstream, deadline=deadline, limits=limit,
                                  remaining_bytes=limit.max_bytes))
+        except RelayError as exc:
+            # RelayError strings are fixed codes from the bounded relay.
+            errors.append(str(exc))
+        except OSError as exc:
+            # Diagnostic contains only a numeric errno, never socket data.
+            errors.append("OSERROR_" + str(exc.errno))
         except Exception:
-            errors.append("MD08_F3B2_BRIDGE_FAILED")
+            errors.append("UNEXPECTED")
         finally:
             for conn in active:
                 conn.close()
@@ -130,7 +137,55 @@ def _one_loopback_bridge(directory: Path, deadline: float):
                 if worker.is_alive():
                     raise PriceBarStorageError("MD08_F3B2_BRIDGE_CLEANUP_FAILED")
         if normal and (errors or len(results) != 1):
-            raise PriceBarStorageError("MD08_F3B2_BRIDGE_FAILED")
+            detail = errors[0] if errors else "NO_RESULT"
+            # Only known relay codes or numeric errno, not exception contents.
+            if not (detail.startswith("MD08_F2A_") or detail.startswith("MD08_F2D4_")
+                    or detail.startswith("MD08_F3B2_")
+                    or detail in ("UNEXPECTED", "NO_RESULT")
+                    or (detail.startswith("OSERROR_") and detail[8:].isdigit())):
+                detail = "UNKNOWN"
+            raise PriceBarStorageError("MD08_F3B2_BRIDGE_FAILED:" + detail)
+
+
+def _close_verified_connection(conn, deadline: float):
+    """Finish a successful libpq session without prematurely closing TCP.
+
+    PQfinish may send TLS close_notify/Terminate then close its descriptor
+    before the server's final TLS records arrive. A duplicate keeps the same
+    TCP connection alive (no second dial). After PQfinish, half-close writes
+    and drain only the bounded terminal stream until EOF. No application data
+    is interpreted or accepted from this drain. Errors remain fail closed.
+    """
+    peer = None
+    try:
+        require_time(deadline)
+        peer = socket.fromfd(conn.pgconn.socket, socket.AF_INET, socket.SOCK_STREAM)
+        conn.close()
+        peer.settimeout(min(2, require_time(deadline)))
+        try:
+            peer.shutdown(socket.SHUT_WR)
+        except OSError as exc:
+            # A peer may have already completed its FIN handshake.
+            # Only an observed clean EOF can establish that terminal state.
+            if exc.errno != errno.ENOTCONN or peer.recv(1, socket.MSG_PEEK) != b"":
+                raise
+        remaining = 64 * 1024
+        while True:
+            peer.settimeout(min(2, require_time(deadline)))
+            data = peer.recv(min(4096, remaining + 1))
+            if not data:
+                break
+            remaining -= len(data)
+            if remaining < 0:
+                raise PriceBarStorageError("MD08_F3B2_CLOSE_DRAIN_LIMIT")
+        require_time(deadline)
+    except OSError as exc:
+        raise PriceBarStorageError("MD08_F3B2_CLOSE_FAILED:OSERROR_" + str(exc.errno)) from None
+    finally:
+        if peer is not None:
+            peer.close()
+        if not conn.closed:
+            conn.close()
 
 
 @contextmanager
@@ -181,5 +236,8 @@ def open_ci_tls_worker_connection(*, directory: Path, secret_directory: Path, de
             raise
         try:
             yield conn
-        finally:
+        except BaseException:
             conn.close()
+            raise
+        else:
+            _close_verified_connection(conn, deadline)
