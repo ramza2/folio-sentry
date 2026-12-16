@@ -10,6 +10,7 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
+import json
 import os
 from pathlib import Path
 import secrets
@@ -349,34 +350,77 @@ def writer_session(cid, peer, address, source, on_active):
 # Cross-cluster comparison must not use OIDs. The same-cluster ACL snapshot
 # remains mandatory separately. No raw synthetic values need be logged.
 LOGICAL = """
-WITH facts AS (
- SELECT 'table:'||c.relname||':'||pg_get_userbyid(c.relowner) AS item
+BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SET LOCAL search_path=pg_catalog,public;
+SET LOCAL timezone='UTC';
+SET LOCAL datestyle='ISO, YMD';
+SET LOCAL standard_conforming_strings=on;
+WITH facts(kind, object_key, definition) AS (
+ SELECT 'relation', c.relname, jsonb_build_array(c.relkind::text,pg_get_userbyid(c.relowner))
  FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
  WHERE n.nspname='public' AND c.relkind IN ('r','S','v','m','p','f')
  UNION ALL
- SELECT 'column:'||c.relname||':'||a.attname||':'||format_type(a.atttypid,a.atttypmod)||':'||a.attnotnull::text
-        ||':'||coalesce(pg_get_expr(d.adbin,d.adrelid),'')
+ SELECT 'column',c.relname||'.'||a.attname,
+        jsonb_build_array(format_type(a.atttypid,a.atttypmod),a.attnotnull,
+                          pg_get_expr(d.adbin,d.adrelid,false))
  FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid JOIN pg_namespace n ON n.oid=c.relnamespace
  LEFT JOIN pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum
  WHERE n.nspname='public' AND a.attnum>0 AND NOT a.attisdropped AND c.relkind IN ('r','p','v','m','f')
  UNION ALL
- SELECT 'index:'||pg_get_indexdef(i.indexrelid)
+ SELECT 'index',ic.relname,jsonb_build_array(pg_get_indexdef(i.indexrelid,0,false))
  FROM pg_index i JOIN pg_class c ON c.oid=i.indrelid JOIN pg_namespace n ON n.oid=c.relnamespace
+ JOIN pg_class ic ON ic.oid=i.indexrelid
  WHERE n.nspname='public'
  UNION ALL
- SELECT 'constraint:'||c.relname||':'||k.conname||':'||pg_get_constraintdef(k.oid)
+ SELECT 'constraint',c.relname||'.'||k.conname,jsonb_build_array(pg_get_constraintdef(k.oid,false))
  FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid JOIN pg_namespace n ON n.oid=c.relnamespace
  WHERE n.nspname='public'
  UNION ALL
- SELECT 'routine:'||pg_get_functiondef(p.oid)
+ SELECT 'routine',p.proname||'('||pg_get_function_identity_arguments(p.oid)||')',
+        jsonb_build_array(pg_get_functiondef(p.oid))
  FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public'
  UNION ALL
- SELECT 'trigger:'||t.tgenabled::text||':'||pg_get_triggerdef(t.oid)
+ SELECT 'trigger',c.relname||'.'||t.tgname,
+        jsonb_build_array(t.tgenabled::text,pg_get_triggerdef(t.oid,false))
  FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace
  WHERE n.nspname='public' AND NOT t.tgisinternal
 )
-SELECT md5(string_agg(item,E'\\n' ORDER BY item)) FROM facts;
+SELECT jsonb_build_array(kind,object_key,encode(sha256(convert_to(definition::text,'UTF8')),'hex'))::text
+FROM facts ORDER BY kind,object_key,definition::text;
+ROLLBACK;
 """
+
+
+def logical_manifest(cid):
+    rows = [json.loads(line) for line in q(cid,LOGICAL).splitlines()]
+    assert rows, "F3C3_EMPTY_SCHEMA_MANIFEST"
+    result = {}
+    for kind, key, digest in rows:
+        assert kind in {"relation","column","index","constraint","routine","trigger"}
+        assert type(key) is str and type(digest) is str and len(digest)==64
+        assert (kind,key) not in result, "F3C3_DUPLICATE_SCHEMA_OBJECT"
+        result[kind,key]=digest
+    return result
+
+
+def compare_logical(source,target):
+    before, after = logical_manifest(source), logical_manifest(target)
+    differences = [
+        (kind,key,before.get((kind,key)),after.get((kind,key)))
+        for kind,key in sorted(before.keys() | after.keys())
+        if before.get((kind,key)) != after.get((kind,key))
+    ]
+    # Catalog of the disposable synthetic cluster only. Print object keys
+    # and hashes, never function bodies, SQL expressions, row values or
+    # credentials. Do not permit a single difference to pass.
+    if differences:
+        print("F3C3_SCHEMA_DIFFERENCE_COUNT="+str(len(differences)),flush=True)
+        for kind,key,old,new in differences[:30]:
+            print("F3C3_SCHEMA_DIFFERENCE="+json.dumps(
+                {"kind":kind,"object":key,"source_sha256":old,"restore_sha256":new},
+                ensure_ascii=True,sort_keys=True),flush=True)
+        raise AssertionError("F3C3_RESTORED_LOGICAL_SCHEMA_MISMATCH")
+    print("F3C3_SCHEMA_OBJECTS_MATCH="+str(len(before)),flush=True)
 
 
 def synthetic_restore(source, target):
@@ -394,7 +438,7 @@ def synthetic_restore(source, target):
         input=archive,capture_output=True,timeout=60,check=False)
     assert restored.returncode==0 and hashlib.sha256(archive).digest()==digest,"F3C3_SYNTHETIC_RESTORE_FAILED"
     assert q(target,"SELECT version_num FROM public.alembic_version;")==REVISION
-    assert q(target,LOGICAL)==q(source,LOGICAL)
+    compare_logical(source,target)
     assert q(target,acl.DATA)==q(source,acl.DATA)
     for cid in (source,target):
         # Same guarded baseline as F3C1; no mutation in these DO blocks.
