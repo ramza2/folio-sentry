@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import errno
 import json
 import os
 from pathlib import Path
@@ -16,12 +17,13 @@ import ssl
 import tempfile
 import time
 from typing import Callable
+from unittest.mock import patch
 
 from app.md08_c5f2d3_protocol import FIXTURE_KEY, FIXTURE_SECRET, IsolatedWindowTlsTransport, require_time
 from app.md08_c5f3b2_db_tls import open_ci_tls_worker_connection, require_tls_fixture, _ca_identity
 from app.md08_c5f2d4_worker_db import DB_NAME
 from app.md08_c5f2c2_restricted_db import WORKER_ROLE
-from app.md08_c4b_oneshot import ENV_LINKED_SNAPSHOT_DIGEST, ENV_RUN_BUDGET_SECONDS, load_and_bind_linked_snapshot_for_worker
+from app.md08_c4b_oneshot import OneshotError, ENV_LINKED_SNAPSHOT_DIGEST, ENV_RUN_BUDGET_SECONDS, load_and_bind_linked_snapshot_for_worker
 from app.md08_c5c2_host_admission import ENV_HOST_DEADLINE_MONOTONIC, CLEANUP_RESERVE_SECONDS
 from app.md08_collector_runtime import (
     RuntimeErrorCode, build_ops_bundle, build_pilot_approval, collect_one_window_ops,
@@ -29,9 +31,11 @@ from app.md08_collector_runtime import (
 )
 from app.md08_path_contracts import CONTAINER_KIS_STATE, CONTAINER_MD06_RO, CONTAINER_MD08_PROGRESS
 from app.md08_progress_store import Md08ProgressStore, STATE_FILE
+from app.md08_long_history_collector import CollectorError
 from app.kis_readonly import KisCredentials
 
 ENV_PROTOCOL = "FOLIOSENTRY_MD08F4B1_ISOLATED_COLLECTOR_TEST"
+ENV_PROGRESS_FAULT = "FOLIOSENTRY_MD08F4B2_PROGRESS_REPLACE_FAULT"
 RELAY_DIR = Path("/run/md08-relays")
 KEY = "KR:005930"
 CLOSE_MARKER = "f4b1-close-started.json"
@@ -44,6 +48,7 @@ class HostedProtocolFixture:
     assert_ready: Callable
     verify_outcome: Callable
     close: Callable
+    progress_fault: bool = False
 
 
 def require_ci_protocol(*, worker=False):
@@ -86,6 +91,9 @@ def run_worker(approval_id):
     from app.md08_c5d1_watchdog import _write_once
 
     require_ci_protocol(worker=True)
+    fault = os.environ.get(ENV_PROGRESS_FAULT, "")
+    if fault not in ("", "yes"):
+        raise RuntimeErrorCode("MD08_F4B2_FAULT_FLAG_INVALID")
     approval = build_pilot_approval(approval_id)
     permit = require_supervisor_permit(None, approval=approval)
     if not permit.allow_synthetic:
@@ -152,8 +160,41 @@ def run_worker(approval_id):
                                 or current["http_intent_window_index"] != 0
                                 or current["windows_done"] != 0):
                             raise RuntimeErrorCode("MD08_F4B1_DURABLE_INTENT_INVALID")
+                        # Fresh read of the same host-bound snapshot just
+                        # before persistence. No new admission or scope.
+                        try:
+                            load_and_bind_linked_snapshot_for_worker(
+                                projection_dir=CONTAINER_MD06_RO,
+                                kis_shared_dir=CONTAINER_KIS_STATE,
+                                now=wall(),
+                                run_budget_seconds=float(os.environ[ENV_RUN_BUDGET_SECONDS]),
+                                expected_digest=digest,
+                            )
+                        except OneshotError as exc:
+                            print("MD08C3_ERROR="+str(exc),flush=True)
+                            raise CollectorError("MD08_F4B2_PRECOMMIT_SNAPSHOT_DENIED") from None
                         observed.append(1)
-                        return original_persist(bound,batch,now=now)
+                        write = original_persist(bound,batch,now=now)
+                        if fault == "yes":
+                            # Actual commit returned; inject a narrowly scoped
+                            # failure in the existing atomic progress replace.
+                            # The original _save validation/fsync/temp cleanup
+                            # code executes; no fake success or data rollback.
+                            original_save=bundle.progress._save
+                            def fail_advance(state):
+                                current=state.instruments[KEY]
+                                if current.windows_done != 1 or current.next_window_index != 1:
+                                    raise CollectorError("MD08_F4B2_FAULT_BOUNDARY_INVALID")
+                                original_replace=os.replace
+                                def replace_file(src,dst,*args,**kwargs):
+                                    if Path(dst)==CONTAINER_MD08_PROGRESS/STATE_FILE:
+                                        print("MD08C3_F4B2_PROGRESS_REPLACE_FAULT=YES",flush=True)
+                                        raise OSError(errno.EIO,"synthetic progress replace fault")
+                                    return original_replace(src,dst,*args,**kwargs)
+                                with patch.object(os,"replace",replace_file):
+                                    return original_save(state)
+                            bundle.progress._save=fail_advance
+                        return write
                     bundle.collector._persist_batch=observe_before_persist
                     result = collect_one_window_ops(bundle, KEY,
                         credentials=KisCredentials(FIXTURE_KEY,FIXTURE_SECRET),
