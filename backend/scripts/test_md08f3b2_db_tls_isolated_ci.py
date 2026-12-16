@@ -210,6 +210,19 @@ def worker_roundtrip(root, client, port, *, source="127.0.0.1", allowed=True):
     directory.rmdir()
 
 
+def assert_worker_sessions_gone(cid, port):
+    # Read-only, bounded census: PostgreSQL backend exit may lag FIN by a
+    # scheduler tick. Never reconnect as writer or terminate any session.
+    until = time.monotonic() + 2
+    while True:
+        if psql(cid, port, "SELECT count(*) FROM pg_stat_activity "
+                "WHERE usename='folio_md08_writer';") == "0":
+            return
+        if time.monotonic() >= until:
+            raise AssertionError("MD08_F3B2_WRITER_SESSION_REMAINS")
+        time.sleep(0.1)
+
+
 def fixture_state(cid):
     # Fixed projection; never inspect environment, command or mounts.
     return run(["docker", "inspect", "--format",
@@ -301,8 +314,7 @@ def main():
             ca = client / tls.CA_NAME
             good = direct_params(port, ca, password)
             worker_roundtrip(root, client, port)
-            assert psql(cid, port, "SELECT count(*) FROM pg_stat_activity "
-                        "WHERE usename='folio_md08_writer';") == "0"
+            assert_worker_sessions_gone(cid, port)
             print("FOLIOSENTRY_MD08F3B2_E2E_TLS_SCRAM_PASS", flush=True)
 
             # Existing DB and role, but not admitted by the HBA allow rule.
@@ -329,8 +341,7 @@ def main():
             ca.write_bytes(original_ca)
             secret.write_text(secrets.token_hex(32))
             worker_roundtrip(root, client, port, allowed=False)
-            assert psql(cid, port, "SELECT count(*) FROM pg_stat_activity "
-                        "WHERE usename='folio_md08_writer';") == "0"
+            assert_worker_sessions_gone(cid, port)
             print("FOLIOSENTRY_MD08F3B2_CERT_AND_NO_FALLBACK_PASS", flush=True)
         finally:
             # Select only this unique fixture; never touch the CI service.
