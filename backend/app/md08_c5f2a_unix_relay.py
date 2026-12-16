@@ -125,11 +125,23 @@ def _pump(client: socket.socket, upstream: socket.socket, *, deadline: float,
     for conn in sockets:
         conn.setblocking(False)
 
+    def annotate(error: RelayError, side: int | None) -> RelayError:
+        # Diagnostic metadata only; no payload, addresses, TLS keys or SQL.
+        error.stream_side = ("client", "upstream")[side] if side is not None else "both"
+        error.stream_eof = tuple(eof)
+        error.stream_fin = tuple(shut)
+        error.stream_pending = tuple(len(buf) for buf in buffers)
+        error.stream_bytes = tuple(counts)
+        return error
+
     while True:
         _remaining(deadline)
         for i in range(2):
             if eof[i] and not buffers[i] and not shut[i]:
-                _shutdown_write(sockets[1-i], buffers_empty=not any(buffers))
+                try:
+                    _shutdown_write(sockets[1-i], buffers_empty=not any(buffers))
+                except RelayError as exc:
+                    raise annotate(exc, 1-i) from None
                 shut[i] = True
         if all(shut):
             return RelayResult(*counts)
@@ -143,7 +155,7 @@ def _pump(client: socket.socket, upstream: socket.socket, *, deadline: float,
                 reads, writes, [], min(_remaining(deadline), idle_left),
             )
         except OSError as exc:
-            raise _stream_error("select", exc) from None
+            raise annotate(_stream_error("select", exc), None) from None
         for i in range(2):
             _remaining(deadline)
             if sockets[i] in readable:
@@ -152,7 +164,7 @@ def _pump(client: socket.socket, upstream: socket.socket, *, deadline: float,
                 except BlockingIOError:
                     continue
                 except OSError as exc:
-                    raise _stream_error("recv", exc) from None
+                    raise annotate(_stream_error("recv", exc), i) from None
                 if not data:
                     eof[i] = True
                 else:
@@ -167,7 +179,7 @@ def _pump(client: socket.socket, upstream: socket.socket, *, deadline: float,
                 except BlockingIOError:
                     continue
                 except OSError as exc:
-                    raise _stream_error("send", exc) from None
+                    raise annotate(_stream_error("send", exc), 1-i) from None
                 if sent <= 0:
                     raise RelayError("MD08_F2A_STREAM_FAILED")
                 del buffers[i][:sent]
