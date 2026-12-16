@@ -322,7 +322,9 @@ def recover(path,*,interrupt=False):
         if ids:
             created_identity(c,p,root,cid,until)
         names=resource_check(root,issuance,files,authorized_missing=file_intent)
-        check_scope(c["db"],issuance,allow_absent=scoped)
+        scope_present=check_scope(c["db"],issuance,allow_absent=scoped)
+        need(not scoped or not ids,"F4C2_STEP_ORDER")
+        need(not file_intent or not scope_present,"F4C2_STEP_ORDER")
         status=role_state(c["db"])
         if removed:
             need(status=="REVOKED","F4C2_REVOKE_DRIFT")
@@ -369,7 +371,17 @@ def recover(path,*,interrupt=False):
             need(identity(root/"relay"/name,kind)==files[name],"F4C2_RESOURCE_IDENTITY")
             (root/"relay"/name).unlink()
         if (root/"relay").exists():
+            fd=os.open(root/"relay",os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
             (root/"relay").rmdir()
+        fd=os.open(root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
         baseline(c,issuance)
         need(sha(pending)==plan["pending_sha256"] and identity(pending)==plan["pending_identity"]
              and sha(root/"progress"/STATE_FILE)==issuance["progress_sha256"]
@@ -510,6 +522,16 @@ def case_run(mode):
             # No real user authorization or operating release is implied.
             approval.unlink()
             write(approval,expected)
+            # A started-run marker is incompatible with the early-abandon
+            # release authority, even with an otherwise matching approval.
+            incompatible=root/"progress"/CRASH_MARKER
+            write(incompatible,{"phase":"after_commit"})
+            try:
+                invoke("release","F4C2_HOLD=F4C2_UNEXPECTED_EXECUTION_RECORD",2)
+                need(sha(pending)==old and not (root/"f4c2-release-intent.json").exists(),
+                     "F4C2_STARTED_RELEASE_ACCEPTED")
+            finally:
+                incompatible.unlink()
             invoke("release","F4C2_EXPLICIT_ABANDON_RELEASE=YES")
             need(not pending.exists() and read(root/"f4c2-release-result.json")==
                  dict(expected,pending_released=True,automatic_retry_allowed=False),
