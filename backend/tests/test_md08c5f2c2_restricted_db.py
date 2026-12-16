@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from app import md08_c5f2c2_restricted_db as restricted
 from app.market_data import DailyBarBatch, DailyBarCandidate
 from app.md08_long_history_collector import BoundPilotInstrument, PILOT_DB_IDENTITIES
+from app.md08_long_history_planner import CalendarWindow
 from app.price_repository import PriceBarStorageError
 
 NOW = datetime(2026, 12, 1, 1, tzinfo=timezone.utc)
@@ -18,12 +19,20 @@ BOUND = BoundPilotInstrument("KR:005930", uuid4(), PILOT_DB_IDENTITIES["KR:00593
 BAR = DailyBarCandidate(date(2026, 11, 19), Decimal("100"), Decimal("110"),
                         Decimal("90"), Decimal("105"), 123, "RAW", "KIS", NOW)
 BATCH = DailyBarBatch(BOUND.identity, (BAR,))
+# Synthetic scope inputs: guard tests must reach the original guard rather
+# than fail at Python argument binding after the F3B1 signature change.
+SCOPE = {
+    "approval_id": "synthetic-f3b1-unit-test",
+    "job_id": str(uuid4()),
+    "attempt_id": str(uuid4()),
+    "window": CalendarWindow(date(2026, 9, 1), date(2026, 11, 30)),
+}
 
 
 def test_no_write_by_default():
     with Session() as db:
         with pytest.raises(PriceBarStorageError, match="PRICE_BAR_WRITE_DISABLED"):
-            restricted.persist_restricted_reference_batch(db, BOUND, BATCH, now=NOW)
+            restricted.persist_restricted_reference_batch(db, BOUND, BATCH, now=NOW, **SCOPE)
 
 
 @pytest.mark.parametrize("bound", [
@@ -35,7 +44,7 @@ def test_no_write_by_default():
 def test_invalid_pilot_before_db_access(bound):
     with Session() as db:
         with pytest.raises(PriceBarStorageError, match="MD08_F2C2_PILOT_DENIED"):
-            restricted.persist_restricted_reference_batch(db, bound, BATCH, now=NOW, allow_write=True)
+            restricted.persist_restricted_reference_batch(db, bound, BATCH, now=NOW, allow_write=True, **SCOPE)
 
 
 def test_sqlite_is_not_restricted_postgres():
@@ -43,7 +52,7 @@ def test_sqlite_is_not_restricted_postgres():
     try:
         with Session(engine) as db:
             with pytest.raises(PriceBarStorageError, match="MD08_F2C2_POSTGRES_REQUIRED"):
-                restricted.persist_restricted_reference_batch(db, BOUND, BATCH, now=NOW, allow_write=True)
+                restricted.persist_restricted_reference_batch(db, BOUND, BATCH, now=NOW, allow_write=True, **SCOPE)
     finally:
         engine.dispose()
 
@@ -63,6 +72,16 @@ def test_live_and_non_ci_db_blocked_without_connect(url, ci, monkeypatch):
     try:
         with Session(engine) as db:
             with pytest.raises(PriceBarStorageError, match="MD08_F2C2_LIVE_DB_ROLE_BLOCKED"):
-                restricted.persist_restricted_reference_batch(db, BOUND, BATCH, now=NOW, allow_write=True)
+                restricted.persist_restricted_reference_batch(db, BOUND, BATCH, now=NOW, allow_write=True, **SCOPE)
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize("missing", tuple(SCOPE))
+def test_scope_arguments_are_mandatory_before_any_db_access(missing):
+    args = {key: value for key, value in SCOPE.items() if key != missing}
+    with Session() as db:
+        with pytest.raises(TypeError, match=missing):
+            restricted.persist_restricted_reference_batch(
+                db, BOUND, BATCH, now=NOW, allow_write=True, **args,
+            )

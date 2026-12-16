@@ -840,6 +840,9 @@ class Md08LongHistoryCollector:
                         raise CollectorError("MD08_C2_DATE_OUT_OF_WINDOW")
                     return persist_restricted_reference_batch(
                         session, bound, batch, now=now, allow_write=True,
+                        approval_id=self._restricted_scope["approval_id"],
+                        job_id=self._restricted_scope["job_id"],
+                        attempt_id=self._restricted_scope["attempt_id"], window=window,
                     )
                 revalidate_instrument_row(session, bound, for_update=True)
                 return insert_reference_daily_batch(

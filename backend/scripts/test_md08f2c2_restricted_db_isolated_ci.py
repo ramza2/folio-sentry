@@ -182,6 +182,15 @@ def run_role_checks(db, admin_engine, ids):
             "SELECT * FROM public.auth_owner",
             "SELECT * FROM public.auth_session",
             "SELECT * FROM public.price_bar",
+            "SELECT * FROM public.price_bar_conflict",
+            "SELECT * FROM public.price_bar_conflict_resolution",
+            "INSERT INTO public.price_bar_conflict DEFAULT VALUES",
+            "INSERT INTO public.price_bar_conflict_resolution DEFAULT VALUES",
+            "UPDATE public.price_bar_conflict SET old_close=0 WHERE false",
+            "DELETE FROM public.price_bar_conflict_resolution WHERE false",
+            "TRUNCATE public.price_bar",
+            "TRUNCATE public.price_bar_conflict",
+            "TRUNCATE public.price_bar_conflict_resolution",
             "SELECT id FROM public.instrument FOR UPDATE",
             "UPDATE public.instrument SET active=false WHERE false",
             "UPDATE public.price_bar SET volume=1 WHERE false",
@@ -198,12 +207,18 @@ def run_role_checks(db, admin_engine, ids):
         ):
             assert_denied(db, statement)
 
+        # The old unbound function signature must not exist, even as an overload.
+        assert_denied(db, """SELECT md08_restricted.write_bar(
+            NULL::text, NULL::uuid, NULL::date, NULL::numeric, NULL::numeric,
+            NULL::numeric, NULL::numeric, NULL::numeric, NULL::timestamptz)""", code="42883")
+
         bar = DailyBarCandidate(day, Decimal("100"), Decimal("110"), Decimal("90"),
                                 Decimal("105"), 123, "RAW", "KIS", now)
         batch = DailyBarBatch(kr.identity, (bar,))
         verdict = dict(approval_id=scope["approval"], job_id=str(scope["job"]),
                        attempt_id=str(scope["attempt"]), bound=kr, window=scope["window"])
         require_approved_window(db, **verdict)
+        scope_args = {k: v for k, v in verdict.items() if k != "bound"}
         for changes in (
             {"approval_id": "wrong"},
             {"job_id": str(uuid4())},
@@ -217,7 +232,7 @@ def run_role_checks(db, admin_engine, ids):
                 assert str(exc) == "MD08_F2D4_WINDOW_DENIED"
             else:
                 raise AssertionError("wrong scope accepted")
-        first = persist_restricted_reference_batch(db, kr, batch, now=now, allow_write=True)
+        first = persist_restricted_reference_batch(db, kr, batch, now=now, allow_write=True, **scope_args)
         assert (first.inserted, first.unchanged) == (1, 0)
         # The function lock survives function return and nested savepoint release.
         with admin_engine.connect() as other:
@@ -245,12 +260,25 @@ def run_role_checks(db, admin_engine, ids):
                 other.rollback()
 
         # Fixed SQL classification, no caller-selected source/basis/finality.
-        params = {"key": KR, "instrument": kr.instrument_id, "day": new_day,
+        params = {"approval": scope["approval"], "job": scope["job"],
+                  "attempt": scope["attempt"], "start": scope["window"].start,
+                  "end": scope["window"].end,
+                  "key": KR, "instrument": kr.instrument_id, "day": new_day,
                   "open": Decimal("100"), "high": Decimal("110"), "low": Decimal("90"),
                   "close": Decimal("105"), "volume": 123, "fetched": now}
         for overrides, code in (
-            ({"instrument": ids["880099"]}, "MD08_F2C2_PILOT_DENIED"),
-            ({"instrument": ids["AAPL"]}, "MD08_F2C2_PILOT_DENIED"),
+            ({"instrument": ids["880099"]}, "MD08_F2D4_WINDOW_DENIED"),
+            ({"instrument": ids["AAPL"]}, "MD08_F2D4_WINDOW_DENIED"),
+            ({"approval": "wrong"}, "MD08_F2D4_WINDOW_DENIED"),
+            ({"job": uuid4()}, "MD08_F2D4_WINDOW_DENIED"),
+            ({"attempt": uuid4()}, "MD08_F2D4_WINDOW_DENIED"),
+            ({"start": scope["window"].start + timedelta(days=1)}, "MD08_F2D4_WINDOW_DENIED"),
+            ({"end": scope["window"].end - timedelta(days=1)}, "MD08_F2D4_WINDOW_DENIED"),
+            ({"approval": None}, "MD08_F2D4_WINDOW_DENIED"),
+            ({"job": None}, "MD08_F2D4_WINDOW_DENIED"),
+            ({"attempt": None}, "MD08_F2D4_WINDOW_DENIED"),
+            ({"start": None}, "MD08_F2D4_WINDOW_DENIED"),
+            ({"end": None}, "MD08_F2D4_WINDOW_DENIED"),
             ({"key": "KR:880099"}, "MD08_F2C2_PILOT_DENIED"),
             ({"day": now.date() + timedelta(days=1)}, "MD08_F2C2_BAR_DENIED"),
             ({"volume": -1}, "MD08_F2C2_BAR_DENIED"),
@@ -270,12 +298,12 @@ def run_role_checks(db, admin_engine, ids):
     # Real committed replay preserves first fetched_at; mismatch rolls back
     # earlier insert in the same batch, even if caller commits outer transaction.
     with db.begin():
-        replay = persist_restricted_reference_batch(db, kr, batch, now=now, allow_write=True)
+        replay = persist_restricted_reference_batch(db, kr, batch, now=now, allow_write=True, **scope_args)
         assert (replay.inserted, replay.unchanged) == (0, 1)
         mixed = DailyBarBatch(kr.identity, (replace(bar, session_date=new_day),
                                           replace(bar, close=Decimal("106"))))
         try:
-            persist_restricted_reference_batch(db, kr, mixed, now=now, allow_write=True)
+            persist_restricted_reference_batch(db, kr, mixed, now=now, allow_write=True, **scope_args)
         except PriceBarStorageError as exc:
             assert str(exc) == "PRICE_BAR_CONFLICT_NEEDS_REVIEW"
         else:
@@ -291,6 +319,22 @@ def run_role_checks(db, admin_engine, ids):
                               False, None, now, Decimal("105"))
         assert other.execute(text("SELECT count(*) FROM public.tracked_instrument")).scalar_one() == 3
         assert other.execute(text("SELECT quantity FROM public.tracked_instrument LIMIT 1")).scalar_one() == 2
+    # Rotate the owner-issued attempt: stale direct calls must fail even with
+    # the same instrument and canonical date window; the new attempt can replay.
+    rotated = {**scope, "attempt": uuid4()}
+    install_fixture_scope(admin_engine, **rotated)
+    with db.begin():
+        assert_candidate_denied(db, params, "MD08_F2D4_WINDOW_DENIED")
+        replay_params = {**params, "attempt": rotated["attempt"], "day": day}
+        assert db.execute(_WRITE_BAR, replay_params).scalar_one() is False
+        empty = DailyBarBatch(kr.identity, ())
+        try:
+            persist_restricted_reference_batch(db, kr, empty, now=now,
+                                               allow_write=True, **scope_args)
+        except PriceBarStorageError as exc:
+            assert str(exc) == "MD08_F2D4_WINDOW_DENIED"
+        else:
+            raise AssertionError("stale empty batch accepted")
     # Missing and expired scopes fail even if the same write was previously valid.
     install_fixture_scope(admin_engine, **scope, expired=True)
     with db.begin():
@@ -299,6 +343,7 @@ def run_role_checks(db, admin_engine, ids):
         other.execute(text("DELETE FROM md08_restricted.approved_window"))
     with db.begin():
         assert_candidate_denied(db, params, "MD08_F2D4_WINDOW_DENIED")
+    print("FOLIOSENTRY_MD08F3B1_DIRECT_SCOPE_BINDING_PASS")
     print("FOLIOSENTRY_MD08F2D4_DB_WINDOW_SCOPE_PASS")
     print("FOLIOSENTRY_MD08F2C2_RESTRICTED_SQL_AND_REPLAY_PASS")
 
@@ -662,6 +707,8 @@ def main():
             admin.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
                 sql.Identifier(DB), sql.Identifier(WORKER_ROLE)))
             admin.execute("REVOKE ALL ON SCHEMA public FROM PUBLIC")
+            # Fixture only: PUBLIC grants also apply to the two new roles.
+            admin.execute("REVOKE EXECUTE ON ALL ROUTINES IN SCHEMA public FROM PUBLIC")
             for statement in CANDIDATE_SQL:
                 admin.execute(statement)
             facts = admin.execute("""
@@ -674,7 +721,40 @@ def main():
             assert admin.execute("""
                 SELECT count(*) FROM pg_auth_members
                  WHERE member IN (SELECT oid FROM pg_roles WHERE rolname IN (%s,%s))
-            """, (DEFINER_ROLE, WORKER_ROLE)).fetchone() == (0,)
+                    OR roleid IN (SELECT oid FROM pg_roles WHERE rolname IN (%s,%s))
+            """, (DEFINER_ROLE, WORKER_ROLE, DEFINER_ROLE, WORKER_ROLE)).fetchone() == (0,)
+            # Verify effective privileges rather than direct grants alone.
+            for role in (DEFINER_ROLE, WORKER_ROLE):
+                assert admin.execute("""
+                    SELECT has_schema_privilege(%s, 'md08_restricted', 'CREATE'),
+                           has_schema_privilege(%s, 'public', 'CREATE'),
+                           has_database_privilege(%s, current_database(), 'TEMP')
+                """, (role, role, role)).fetchone() == (False, False, False)
+                for table in ("price_bar_conflict", "price_bar_conflict_resolution",
+                              "auth_owner", "auth_session"):
+                    assert admin.execute("""
+                        SELECT has_table_privilege(%s, %s, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'),
+                               has_any_column_privilege(%s, %s, 'SELECT,INSERT,UPDATE,REFERENCES')
+                    """, (role, "public."+table, role, "public."+table)).fetchone() == (False, False)
+                assert admin.execute("""
+                    SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+                    WHERE n.nspname='public' AND has_function_privilege(%s, p.oid, 'EXECUTE')
+                """, (role,)).fetchone() == (0,)
+            assert admin.execute("""
+                SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+                WHERE n.nspname='md08_restricted' AND p.prosecdef
+                  AND pg_get_userbyid(p.proowner)=%s
+                  AND has_function_privilege(%s, p.oid, 'EXECUTE')
+                  AND NOT EXISTS (SELECT 1 FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+                                  WHERE a.grantee=0 AND a.privilege_type='EXECUTE')
+            """, (DEFINER_ROLE, WORKER_ROLE)).fetchone() == (2,)
+            assert admin.execute("""
+                SELECT has_table_privilege(%s, 'public.price_bar', 'SELECT'),
+                       has_table_privilege(%s, 'public.price_bar', 'INSERT'),
+                       has_table_privilege(%s, 'public.price_bar', 'UPDATE,DELETE,TRUNCATE'),
+                       has_any_column_privilege(%s, 'public.price_bar', 'SELECT,INSERT,UPDATE,REFERENCES')
+            """, (DEFINER_ROLE, DEFINER_ROLE, DEFINER_ROLE, WORKER_ROLE)).fetchone() == (True, True, False, False)
+            print("FOLIOSENTRY_MD08F3B1_EFFECTIVE_ACL_PASS")
         engine = engine_for(DB, ADMIN, PASSWORD, "127.0.0.1")
         ids = seed(engine)
         relay_acceptance(engine, ids, password)
