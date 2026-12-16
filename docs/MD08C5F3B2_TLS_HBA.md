@@ -1,0 +1,58 @@
+# MD08C5-F3B2 — end-to-end PostgreSQL TLS/HBA candidate
+
+Base: 3533a8319a02489d3a1a9c94aae37b6be72fd0f9 (PR #91).
+Status: candidate, live HOLD. No production DB/HBA/configuration change.
+
+## Selected design
+
+libpq on a Unix socket cannot negotiate PostgreSQL TLS. Instead use a
+single ephemeral worker-local IPv4 loopback listener, a fixed private Unix
+socket and the existing raw TCP DB relay. Both bridges transport opaque
+bytes; libpq negotiates PostgreSQL TLS with the actual database, not with
+the relay. The CI candidate uses fixed certificate DNS identity
+md08-db-ci.invalid and numeric hostaddr=127.0.0.1 (no DNS lookup),
+sslmode=verify-full, explicit private CA file, channel_binding=require,
+gssencmode=disable, sslnegotiation=postgres, one physical connection,
+no retry or generic URL/PG* override. PG session identity and pg_stat_ssl
+must confirm expected DB, user and TLS version before yielding.
+Existing F2D4 worker and all live activation gates stay unchanged.
+The new raw connection is not wired into the collector or launcher.
+
+## Disposable CI fixture
+
+A second PG17 Docker container on the hosted runner, unique name/label,
+random loopback port, only loopback IPv4/IPv6 listen, ephemeral CA/server key
+and synthetic SCRAM credentials. No edit to the existing CI service.
+The test HBA admits writer + exact DB + IPv4 /32 + hostssl SCRAM; denies
+other hosts/DBs/roles, plaintext, local writer, IPv6 and physical replication.
+Local postgres trust exists solely for fixture provisioning, not a proposed
+production admin rule. A synthetic decoy role and second DB really exist.
+Actual libpq worker bridge -> Unix relay -> PG17 positive connection and
+pg_stat_ssl check. Direct negative tests verify rejection class; relay
+alternate source, wrong trusted CA and password exercise worker failure.
+The test observes one connection call and one relay dial, second relay
+attempt rejection and cleanup. Actual production Docker endpoint pin is
+not tested: fixed relay gate and dial substituted only in fixture.
+Container and anonymous volume removed by unique ownership check; temporary
+certificates, secrets and sockets removed. No logs of raw credentials.
+Offline tests check gates, CA file identity and libpq overrides.
+
+Markers (only upon actual successful hosted CI):
+- FOLIOSENTRY_MD08F3B2_E2E_TLS_SCRAM_PASS
+- FOLIOSENTRY_MD08F3B2_HBA_DENIAL_PASS
+- FOLIOSENTRY_MD08F3B2_CERT_AND_NO_FALLBACK_PASS
+- FOLIOSENTRY_MD08F3B2_ISOLATED_TLS_HBA_PASS
+
+## Remaining gates / limitations
+
+Fixture host networking is not the real worker's exclusive network=none
+namespace. A local namespace peer could consume the single bridge attempt;
+real namespace, peer/mount identity, trusted CA installation/rotation,
+supervisor deadline, hard kill/crash and remaining session cleanup must
+be validated separately. A successful scope and TLS check is not authority
+to activate MD08 or install HBA. CI HBA is intentionally restrictive on a
+disposable instance; actual first-match rule ordering and current services,
+source IP, cert, role and effective ACL are F3B3 inventory inputs. F3C
+requires separately approved install/revoke/rollback plan. No new
+production credentials, no KIS calls, no migrations/deployment. Existing
+MD06 tests remain selected by CI impact gate. Hosted CI not run at authoring.
