@@ -499,8 +499,9 @@ def check_truth_table(cid, actual, expected, spec):
         "count(*) FILTER (WHERE ("+expected+") IS FALSE),"
         "count(*) FILTER (WHERE ("+expected+") IS NULL)) "
         "FROM (VALUES "+values+") AS sample("+",".join(names)+")"))
-    assert len(result)==5 and result[0]==len(rows) and result[1]==0
-    assert sum(result[2:])==len(rows) and all(n>0 for n in result[2:])
+    assert len(result)==5 and result[0]==len(rows),"F3C3_CHECK_SAMPLE_COUNT_MISMATCH"
+    assert result[1]==0,"F3C3_CHECK_TRUTH_MISMATCH"
+    assert sum(result[2:])==len(rows) and all(n>0 for n in result[2:]),"F3C3_CHECK_SAMPLE_COVERAGE"
     return result
 
 
@@ -536,6 +537,21 @@ def proven_check_manifest(cid, manifest, side):
     return normalized
 
 
+def negative_check_proof(cid):
+    # Actual PG negative control: substituting an allowed market must
+    # change the canonical plan and the three-valued truth result.
+    table,name,expected,spec=next(s for s in CHECK_SPECS if s[1]=="ck_instrument_market")
+    wrong="market IN ('KR','INVALID')"
+    assert planned_expression(cid,table,wrong)!=planned_expression(cid,table,expected)
+    try:
+        check_truth_table(cid,wrong,expected,spec)
+    except AssertionError as exc:
+        assert str(exc)=="F3C3_CHECK_TRUTH_MISMATCH"
+    else:
+        raise AssertionError("F3C3_CHANGED_CHECK_NOT_DETECTED")
+    print("F3C3_CHECK_NEGATIVE_CONTROL_PASS",flush=True)
+
+
 def logical_manifest(cid):
     return parse_manifest(q(cid,LOGICAL))
 
@@ -551,8 +567,10 @@ def compare_logical(source,target):
             print("F3C3_SCHEMA_DUPLICATE_KEY="+json.dumps(
                 {"side":side,"kind":kind,"object":key,"count":count},
                 ensure_ascii=True,sort_keys=True),flush=True)
+    assert not duplicate_keys(before) and not duplicate_keys(after),"F3C3_FULL_KEY_COLLISION"
     raw_differences = manifest_differences(before,after)
     print("F3C3_SCHEMA_RAW_DIFFERENCE_COUNT="+str(len(raw_differences)),flush=True)
+    negative_check_proof(source)
     # Only eight exact migration CHECKs receive a proven canonical digest.
     # Every other raw record and count stays unchanged.
     before = proven_check_manifest(source,before,"source")
