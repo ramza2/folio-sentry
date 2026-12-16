@@ -50,6 +50,8 @@ ROOT=f4a.ROOT
 
 
 class Fixture:
+    priority_probe = True
+
     def __init__(self, db, pin, gateway, ca, parent, table_ref, registry):
         self.db,self.pin,self.gateway=db,pin,gateway
         self.ca,self.parent,self.table_ref,self.registry=ca,parent,table_ref,registry
@@ -80,7 +82,8 @@ class Fixture:
         # Probe only newly relevant priority changes against the actual
         # linked snapshot, before any credential, token debit or relay.
         table=self.table_ref[0]
-        for unit in ("foliosentry-collect@KR.service","foliosentry-backup.service"):
+        for unit in (("foliosentry-collect@KR.service","foliosentry-backup.service")
+                     if self.priority_probe else ()):
             changed={key:dict(val) for key,val in table.items()}
             changed[unit].update(ActiveState="active",SubState="running")
             try:
