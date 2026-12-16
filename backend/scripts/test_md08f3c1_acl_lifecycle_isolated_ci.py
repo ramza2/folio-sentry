@@ -78,7 +78,7 @@ WITH facts AS (
     UNION ALL
     SELECT 'relation:'||c.relname||':'||c.relowner||':'||a.grantee||':'||a.grantor||':'||a.privilege_type||':'||a.is_grantable
     FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-    CROSS JOIN LATERAL aclexplode(coalesce(c.relacl,acldefault(CASE WHEN c.relkind='S' THEN 'S' ELSE 'r' END::"char",c.relowner))) a
+    CROSS JOIN LATERAL aclexplode(coalesce(c.relacl,acldefault(CASE WHEN c.relkind='S' THEN 's' ELSE 'r' END::"char",c.relowner))) a
     WHERE n.nspname='public' AND c.relkind IN ('r','S','v','m','p','f')
     UNION ALL
     SELECT 'column:'||c.relname||':'||col.attname||':'||a.grantee||':'||a.grantor||':'||a.privilege_type||':'||a.is_grantable
@@ -91,7 +91,7 @@ WITH facts AS (
     CROSS JOIN LATERAL aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
     WHERE n.nspname='public'
     UNION ALL
-    SELECT 'trigger:'||t.oid||':'||t.tgenabled||':'||md5(pg_get_triggerdef(t.oid))
+    SELECT 'trigger:'||t.oid||':'||t.tgenabled::text||':'||md5(pg_get_triggerdef(t.oid))
     FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace
     WHERE n.nspname='public' AND NOT t.tgisinternal
 )
@@ -238,6 +238,9 @@ def main():
         denied(cid,transaction(INSTALL),"F3C1_PUBLIC_ROUTINE_DRIFT")
         sql(cid,"DROP FUNCTION public.f3c1_unexpected();")
         assert value(cid,SNAPSHOT)==baseline
+        sql(cid,"UPDATE public.alembic_version SET version_num='wrong_fixture_revision';")
+        denied(cid,transaction(INSTALL),"F3C1_FIXTURE_IDENTITY_DENIED")
+        sql(cid,"UPDATE public.alembic_version SET version_num='20261210_conflict01';")
         # Fault after all grants and DDL, before COMMIT, rolls back roles too.
         denied(cid,transaction((*INSTALL,"SELECT 1/0")),"division by zero")
         assert value(cid,ABSENT)=="t" and value(cid,SNAPSHOT)==baseline and value(cid,DATA)==data
@@ -277,9 +280,24 @@ def main():
             denied(cid,transaction(REMOVE),"F3C1_REVOKE_PRECONDITION_DENIED")
         finally:
             sql(cid,"ALTER ROLE folio_md08_writer NOLOGIN;")
-        assert value(cid,"SELECT count(*) FROM pg_stat_activity WHERE usename='folio_md08_writer';")=="0"
+        until=time.monotonic()+2
+        while value(cid,"SELECT count(*) FROM pg_stat_activity WHERE usename='folio_md08_writer';")!="0":
+            assert time.monotonic()<until,"F3C1_WRITER_SESSION_REMAINS"
+            time.sleep(.1)
         print("FOLIOSENTRY_MD08C5F3C1_TEMP_AND_REVOKE_GUARDS_PASS",flush=True)
 
+        # Refuse to remove a nonempty owner-issued scope, even in this fixture.
+        sql(cid,"""
+            INSERT INTO md08_restricted.approved_window
+            (singleton,approval_id,job_id,attempt_id,instrument_key,instrument_id,
+             target_start,target_end,window_start,window_end,expires_at)
+            VALUES (true,'synthetic-scope',gen_random_uuid(),gen_random_uuid(),
+              'KR:005930','11111111-1111-4111-8111-111111111111',
+              '2025-11-20','2026-11-19','2026-11-19'::date-99,'2026-11-19',
+              clock_timestamp()+interval '1 minute');
+        """)
+        denied(cid,transaction(REMOVE),"F3C1_REVOKE_PRECONDITION_DENIED")
+        sql(cid,"DELETE FROM md08_restricted.approved_window;")
         # Removal is likewise atomic; inject failure after all inverse DDL.
         installed_snapshot=value(cid,SNAPSHOT)
         denied(cid,transaction((*REMOVE,"SELECT 1/0")),"division by zero")
