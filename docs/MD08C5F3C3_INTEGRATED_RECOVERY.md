@@ -154,3 +154,50 @@ F3C3는 합성 장애 주입 및 서버에서 제한된 session 종료를 검사
   임시 검사 디렉터리 정리. 실제 PostgreSQL 통합 CI는 미확인.
 - F3C3 데이터 비교, baseline ACL preflight, trigger 검사 및
   fixture cleanup은 그대로 유지한다. F3B2 R6 계약 및 운영 HOLD 불변.
+
+
+## R3 — CI #559 CHECK 표현식 차이 집중 보완
+
+- CI #559 (49735046155), auth-db-migration job 153212156578:
+  FAIL. F3B2 final postmaster/VERIFIED_TERMINAL_RESET 및 앞선 F3C3
+  세 마커 PASS. source/restore 양쪽 동일한 Trigger display key
+  충돌 1건(각 2개), constraint digest multiset 차이 16개(실제 8개
+  constraint의 source/restore 각 1개). 이력 보존.
+- 차이 객체: evidence_reference_revision의 event_type/source_kind/
+  revision_link, instrument의 market/asset_type, price_bar의 basis,
+  price_bar_conflict_resolution의 decision, tracked_instrument의 kind.
+  실제 migration DDL 대조 결과 모두 varchar IN (...) 포함.
+  재파싱 과정의 배열/cast 표현 차이가 유력한 가설이며,
+  원본/복원 의미 동일성은 신규 PG 검사 전까지 확정하지 않는다.
+- Trigger display key는 정확히 63자에서 잘렸으며 UNION의 name
+  타입 coercion과 정합. 각 object key branch에서 name을 text로
+  명시 변환, 원본/복원 full key 충돌이 없음을 강제한다.
+  기존 multiset 비교 및 multiplicity는 유지.
+- 8개 CHECK만 실제 migration의 독립 기대 표현식과 비교하는
+  별도 엄격 proof를 도입한다. raw manifest entry는 정확히 1개,
+  catalog digest 일치, CHECK type/validation/inheritance/deferral
+  flags 및 참조 column 집합 일치 필수. 원본/복원 각각 실제
+  PostgreSQL EXPLAIN VERBOSE JSON projection이 기대 표현식과
+  정확히 일치해야 한다. EXPLAIN은 ANALYZE가 아니며 동일
+  canonical session setting으로 수행한다.
+- PostgreSQL에서 실제 deparsed expression과 독립 DDL expression
+  을 동일 타입의 합성 VALUES에서 비교. 허용/비허용/빈 문자열/
+  대소문자/공백/NULL 및 revision link 경계 조합을 사용,
+  IS DISTINCT FROM으로 TRUE/FALSE/NULL 차이 0을 강제한다.
+  기대 truth coverage도 확인. 시장 허용값 변경 negative control
+  이 plan과 truth 비교에서 반드시 거부되는지 실검한다.
+- 증거가 모두 충족된 8개만 canonical proof digest로 대체;
+  raw difference count와 양쪽 개별 proof를 기록. 다른 모든
+  relation/column/default/index/constraint/routine/trigger digest
+  및 개수는 기존 raw strict comparison 유지. 광범위 cast 제거,
+  regex로 표현식 일부 삭제, CHECK 생략, 단순 allowlist PASS 금지.
+- F3C3_SCHEMA_DUPLICATE_KEY_COUNT 양쪽 0,
+  F3C3_CHECK_NEGATIVE_CONTROL_PASS,
+  F3C3_CHECK_MIGRATION_EQUIVALENCE_PASS=8,
+  F3C3_SCHEMA_OBJECTS_MATCH 및 기존 복원/통합 마커를 확인해야
+  완료 판정 가능. 실제 PG/Docker 실행은 신규 hosted CI에서 확인.
+  planner projection + 유한 truth case proof의 범위는 이 8개
+  고정 migration CHECK의 회귀 검사이며 범용 SQL 의미 동치
+  판정기로 사용하지 않는다.
+- 운영 데이터/DDL/HBA/TLS/backup/KIS/Cursor/배포/활성화 없음.
+  기존 실패 기록 및 R6 분류 불변, 운영 HOLD 유지.
