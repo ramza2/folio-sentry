@@ -36,6 +36,7 @@ from app.kis_readonly import KisCredentials
 
 ENV_PROTOCOL = "FOLIOSENTRY_MD08F4B1_ISOLATED_COLLECTOR_TEST"
 ENV_PROGRESS_FAULT = "FOLIOSENTRY_MD08F4B2_PROGRESS_REPLACE_FAULT"
+ENV_BOUNDARY_TEST = "FOLIOSENTRY_MD08F4B2_BOUNDARY_TEST"
 RELAY_DIR = Path("/run/md08-relays")
 KEY = "KR:005930"
 CLOSE_MARKER = "f4b1-close-started.json"
@@ -92,7 +93,7 @@ def run_worker(approval_id):
 
     require_ci_protocol(worker=True)
     fault = os.environ.get(ENV_PROGRESS_FAULT, "")
-    if fault not in ("", "yes"):
+    if fault not in ("", "yes") or (fault == "yes" and os.environ.get(ENV_BOUNDARY_TEST) != "yes"):
         raise RuntimeErrorCode("MD08_F4B2_FAULT_FLAG_INVALID")
     approval = build_pilot_approval(approval_id)
     permit = require_supervisor_permit(None, approval=approval)
