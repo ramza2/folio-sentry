@@ -11,6 +11,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
 import json
+from itertools import product
 import os
 from pathlib import Path
 import secrets
@@ -357,31 +358,31 @@ SET LOCAL timezone='UTC';
 SET LOCAL datestyle='ISO, YMD';
 SET LOCAL standard_conforming_strings=on;
 WITH facts(kind, object_key, definition) AS (
- SELECT 'relation', c.relname, jsonb_build_array(c.relkind::text,pg_get_userbyid(c.relowner))
+ SELECT 'relation', c.relname::text, jsonb_build_array(c.relkind::text,pg_get_userbyid(c.relowner))
  FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
  WHERE n.nspname='public' AND c.relkind IN ('r','S','v','m','p','f')
  UNION ALL
- SELECT 'column',c.relname||'.'||a.attname,
+ SELECT 'column',c.relname::text||'.'||a.attname::text,
         jsonb_build_array(format_type(a.atttypid,a.atttypmod),a.attnotnull,
                           pg_get_expr(d.adbin,d.adrelid,false))
  FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid JOIN pg_namespace n ON n.oid=c.relnamespace
  LEFT JOIN pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum
  WHERE n.nspname='public' AND a.attnum>0 AND NOT a.attisdropped AND c.relkind IN ('r','p','v','m','f')
  UNION ALL
- SELECT 'index',ic.relname,jsonb_build_array(pg_get_indexdef(i.indexrelid,0,false))
+ SELECT 'index',ic.relname::text,jsonb_build_array(pg_get_indexdef(i.indexrelid,0,false))
  FROM pg_index i JOIN pg_class c ON c.oid=i.indrelid JOIN pg_namespace n ON n.oid=c.relnamespace
  JOIN pg_class ic ON ic.oid=i.indexrelid
  WHERE n.nspname='public'
  UNION ALL
- SELECT 'constraint',c.relname||'.'||k.conname,jsonb_build_array(pg_get_constraintdef(k.oid,false))
+ SELECT 'constraint',c.relname::text||'.'||k.conname::text,jsonb_build_array(pg_get_constraintdef(k.oid,false))
  FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid JOIN pg_namespace n ON n.oid=c.relnamespace
  WHERE n.nspname='public'
  UNION ALL
- SELECT 'routine',p.proname||'('||pg_get_function_identity_arguments(p.oid)||')',
+ SELECT 'routine',p.proname::text||'('||pg_get_function_identity_arguments(p.oid)||')',
         jsonb_build_array(pg_get_functiondef(p.oid))
  FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public'
  UNION ALL
- SELECT 'trigger',c.relname||'.'||t.tgname,
+ SELECT 'trigger',c.relname::text||'.'||t.tgname::text,
         jsonb_build_array(t.tgenabled::text,pg_get_triggerdef(t.oid,false))
  FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace
  WHERE n.nspname='public' AND NOT t.tgisinternal
@@ -390,6 +391,149 @@ SELECT jsonb_build_array(kind,object_key,encode(sha256(convert_to(definition::te
 FROM facts ORDER BY kind,object_key,definition::text;
 ROLLBACK;
 """
+
+
+# Only the eight CHECKs identified by CI #559, copied from the actual
+# migration DDL. A difference outside this set is still a hard failure.
+# Compare raw catalog metadata and PostgreSQL-planned expressions to these
+# independent expectations; never strip casts, literals or boolean clauses.
+def member_spec(table, name, column, length, allowed):
+    expr = column + " IN (" + ",".join("'" + v + "'" for v in allowed) + ")"
+    samples = (None, *allowed, "", "INVALID", "invalid", allowed[0].lower(),
+               " "+allowed[0], allowed[0]+" ")
+    return table,name,expr,((column,f"varchar({length})",samples),)
+
+
+CHECK_SPECS = (
+    member_spec("evidence_reference_revision","ck_reference_event_type","event_type",16,
+                ("RECORDED","CORRECTED","RETRACTED")),
+    member_spec("evidence_reference_revision","ck_reference_source_kind","source_kind",32,
+                ("KIS_DOCUMENT","EXCHANGE_NOTICE")),
+    ("evidence_reference_revision","ck_reference_revision_link",
+     "(revision_no = 1 AND previous_event_sha256 IS NULL AND event_type = 'RECORDED') "
+     "OR (revision_no > 1 AND previous_event_sha256 IS NOT NULL "
+     "AND length(previous_event_sha256) = 64 AND event_type IN ('CORRECTED','RETRACTED'))",
+     (("revision_no","integer",(None,-1,0,1,2,2147483647)),
+      ("previous_event_sha256","varchar(64)",(None,"","a"*63,"a"*64)),
+      ("event_type","varchar(16)",(None,"RECORDED","CORRECTED","RETRACTED","","INVALID")))),
+    member_spec("instrument","ck_instrument_asset_type","asset_type",16,("STOCK","ETF")),
+    member_spec("instrument","ck_instrument_market","market",8,("KR","US")),
+    member_spec("price_bar","ck_price_bar_basis","price_basis",16,("RAW","ADJUSTED")),
+    member_spec("price_bar_conflict_resolution","ck_price_conflict_resolution_decision",
+                "decision",16,("KEEP_EXISTING","CORRECTED")),
+    member_spec("tracked_instrument","ck_tracked_kind","kind",16,("HOLDING","WATCH")),
+)
+
+CHECK_CONTEXT = """
+BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SET LOCAL search_path=pg_catalog,public;
+SET LOCAL timezone='UTC';
+SET LOCAL datestyle='ISO, YMD';
+SET LOCAL standard_conforming_strings=on;
+"""
+
+
+def check_query(cid, statement):
+    return q(cid,CHECK_CONTEXT+statement+";\nROLLBACK;\n")
+
+
+def check_catalog(cid, table, name, columns):
+    # table/name come only from CHECK_SPECS. Do not resolve by truncated key.
+    raw=check_query(cid,f"""
+      SELECT jsonb_build_object(
+        'expr',pg_get_expr(k.conbin,k.conrelid,false),
+        'digest',encode(sha256(convert_to(
+            jsonb_build_array(pg_get_constraintdef(k.oid,false))::text,'UTF8')),'hex'),
+        'flags',jsonb_build_array(k.contype::text,k.convalidated,k.connoinherit,
+             k.conislocal,k.coninhcount,k.condeferrable,k.condeferred),
+        'columns',(SELECT jsonb_agg(a.attname::text ORDER BY a.attname::text)
+                    FROM unnest(k.conkey) AS col(attnum)
+                    JOIN pg_attribute a ON a.attrelid=k.conrelid AND a.attnum=col.attnum))
+      FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid
+      JOIN pg_namespace n ON n.oid=c.relnamespace
+      WHERE n.nspname='public' AND c.relname='{table}' AND k.conname='{name}'
+    """.strip())
+    rows=raw.splitlines()
+    assert len(rows)==1,"F3C3_CHECK_CATALOG_COUNT_MISMATCH:"+name
+    fact=json.loads(rows[0])
+    assert fact["flags"]==["c",True,False,True,0,False,False], "F3C3_CHECK_FLAGS_MISMATCH:"+name
+    assert fact["columns"]==sorted(columns),"F3C3_CHECK_COLUMNS_MISMATCH:"+name
+    assert isinstance(fact["expr"],str) and fact["expr"],"F3C3_CHECK_EXPRESSION_MISSING:"+name
+    return fact
+
+
+def planned_expression(cid, table, expression):
+    # EXPLAIN only, not ANALYZE. PostgreSQL's own planner folds constant
+    # array/cast representations, retaining variable operators and values.
+    plan=json.loads(check_query(cid,
+        "EXPLAIN (VERBOSE, COSTS OFF, FORMAT JSON) SELECT ("+expression+
+        ") AS check_result FROM public."+table))
+    assert type(plan) is list and len(plan)==1
+    projection=plan[0]["Plan"]["Output"]
+    assert type(projection) is list and len(projection)==1 and type(projection[0]) is str
+    return projection[0]
+
+
+def sample_literal(value, datatype):
+    # Fixed fixture values and types only, not any operational/user input.
+    if value is None:
+        literal="NULL"
+    elif type(value) is int:
+        literal=str(value)
+    else:
+        assert type(value) is str
+        literal="'"+value.replace("'","''")+"'"
+    return literal+"::"+datatype
+
+
+def check_truth_table(cid, actual, expected, spec):
+    names=[col[0] for col in spec]
+    rows=list(product(*(col[2] for col in spec)))
+    values=",".join("("+",".join(sample_literal(v,col[1]) for v,col in zip(row,spec))+")"
+                    for row in rows)
+    # IS DISTINCT FROM preserves differences between TRUE, FALSE and NULL.
+    result=json.loads(check_query(cid,
+        "SELECT jsonb_build_array(count(*),"
+        "count(*) FILTER (WHERE ("+actual+") IS DISTINCT FROM ("+expected+")),"
+        "count(*) FILTER (WHERE ("+expected+") IS TRUE),"
+        "count(*) FILTER (WHERE ("+expected+") IS FALSE),"
+        "count(*) FILTER (WHERE ("+expected+") IS NULL)) "
+        "FROM (VALUES "+values+") AS sample("+",".join(names)+")"))
+    assert len(result)==5 and result[0]==len(rows) and result[1]==0
+    assert sum(result[2:])==len(rows) and all(n>0 for n in result[2:])
+    return result
+
+
+def proven_check_manifest(cid, manifest, side):
+    normalized=manifest.copy()
+    for table,name,expected,spec in CHECK_SPECS:
+        key=("constraint",table+"."+name)
+        # Require precisely one raw manifest entry, with the exact catalog
+        # digest. Never collapse multiplicity or permit a missing object.
+        matching=[(record,count) for record,count in manifest.items() if record[:2]==key]
+        assert len(matching)==1 and matching[0][1]==1,"F3C3_CHECK_MANIFEST_COUNT:"+name
+        record=matching[0][0]
+        fact=check_catalog(cid,table,name,[col[0] for col in spec])
+        assert fact["digest"]==record[2],"F3C3_CHECK_DIGEST_DRIFT:"+name
+        canonical=planned_expression(cid,table,expected)
+        actual=planned_expression(cid,table,fact["expr"])
+        if actual!=canonical:
+            print("F3C3_CHECK_PLAN_MISMATCH="+json.dumps({
+                "side":side,"object":key[1],
+                "actual_sha256":hashlib.sha256(actual.encode()).hexdigest(),
+                "expected_sha256":hashlib.sha256(canonical.encode()).hexdigest()
+            },sort_keys=True),flush=True)
+            raise AssertionError("F3C3_CHECK_PLAN_MISMATCH:"+name)
+        truth=check_truth_table(cid,fact["expr"],expected,spec)
+        proof=hashlib.sha256(json.dumps([canonical,fact["flags"],fact["columns"],truth],
+                                      ensure_ascii=True,separators=(",",":")).encode()).hexdigest()
+        del normalized[record]
+        normalized[(*key,proof)]+=1
+        print("F3C3_CHECK_MIGRATION_PROOF="+json.dumps({
+            "side":side,"object":key[1],"truth_cases":truth[0],
+            "canonical_sha256":proof},sort_keys=True),flush=True)
+    assert sum(normalized.values())==sum(manifest.values())
+    return normalized
 
 
 def logical_manifest(cid):
@@ -407,6 +551,12 @@ def compare_logical(source,target):
             print("F3C3_SCHEMA_DUPLICATE_KEY="+json.dumps(
                 {"side":side,"kind":kind,"object":key,"count":count},
                 ensure_ascii=True,sort_keys=True),flush=True)
+    raw_differences = manifest_differences(before,after)
+    print("F3C3_SCHEMA_RAW_DIFFERENCE_COUNT="+str(len(raw_differences)),flush=True)
+    # Only eight exact migration CHECKs receive a proven canonical digest.
+    # Every other raw record and count stays unchanged.
+    before = proven_check_manifest(source,before,"source")
+    after = proven_check_manifest(target,after,"restore")
     differences = manifest_differences(before,after)
     if differences:
         print("F3C3_SCHEMA_DIFFERENCE_COUNT="+str(len(differences)),flush=True)
@@ -416,6 +566,7 @@ def compare_logical(source,target):
                  "source_count":old,"restore_count":new},
                 ensure_ascii=True,sort_keys=True),flush=True)
         raise AssertionError("F3C3_RESTORED_LOGICAL_SCHEMA_MISMATCH")
+    print("F3C3_CHECK_MIGRATION_EQUIVALENCE_PASS=8",flush=True)
     print("F3C3_SCHEMA_OBJECTS_MATCH="+str(sum(before.values())),flush=True)
 
 
