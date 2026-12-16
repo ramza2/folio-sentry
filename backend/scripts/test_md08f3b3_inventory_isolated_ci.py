@@ -30,10 +30,14 @@ def call(args, *, input=None, timeout=20, check=True):
     return proc
 
 
-def sql(cid, text, *, user="folio", database="folio", check=True):
-    return call(["docker", "exec", "-i", cid, "psql", "-X", "-w", "-q",
-                 "--csv", "-P", "footer=off", "-v", "ON_ERROR_STOP=1",
-                 "-h", "/var/run/postgresql", "-U", user, "-d", database],
+def sql(cid, text, *, user="folio", database="folio", check=True, read_only=False):
+    args = ["docker", "exec", "-i", cid, "env", "-i",
+            "PATH=/usr/local/bin:/usr/bin:/bin"]
+    if read_only:
+        args.append("PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=5000 -c lock_timeout=1000")
+    return call(args + ["psql", "-X", "-w", "-q",
+                        "--csv", "-P", "footer=off", "-v", "ON_ERROR_STOP=1",
+                        "-h", "/var/run/postgresql", "-U", user, "-d", database],
                 input=text, timeout=60, check=check)
 
 
@@ -90,7 +94,7 @@ def main():
             CREATE FUNCTION public.f3b3_unrelated_routine()
                 RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;
         """)
-        report = sql(cid, text).stdout
+        report = sql(cid, text, read_only=True).stdout
         for expected in (
             MARKER, "identity,folio,folio,",
             "20261210_conflict01,LOCAL_UNIX,on",
@@ -107,14 +111,20 @@ def main():
             assert forbidden not in report, "F3B3_REPORT_DISCLOSED_RAW_CONTENT"
 
         for user, database in (("f3b3_unrelated_role", "folio"), ("folio", "postgres")):
-            rejected = sql(cid, text, user=user, database=database, check=False)
+            rejected = sql(cid, text, user=user, database=database, check=False, read_only=True)
             assert rejected.returncode != 0
             assert "MD08_F3B3_WRONG_DB_ROLE_ROUTE_OR_VERSION" in rejected.stderr
             assert MARKER not in rejected.stdout
 
+        blocked_write = sql(cid, "UPDATE public.auth_owner SET private_marker='changed';",
+                            check=False, read_only=True)
+        assert blocked_write.returncode != 0
+        assert "read-only transaction" in blocked_write.stderr
+        assert SENTINEL in sql(cid, "SELECT private_marker FROM public.auth_owner;").stdout
+
         # A wrong revision cannot generate an inventory-complete marker.
         sql(cid, "UPDATE public.alembic_version SET version_num='wrong_fixture_revision';")
-        rejected = sql(cid, text, check=False)
+        rejected = sql(cid, text, check=False, read_only=True)
         assert rejected.returncode != 0
         assert "MD08_F3B3_REVISION_DRIFT" in rejected.stderr
         assert MARKER not in rejected.stdout
