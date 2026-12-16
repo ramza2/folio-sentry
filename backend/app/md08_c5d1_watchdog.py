@@ -254,6 +254,7 @@ def execute_supervised_synthetic(
         require_ci_protocol()
         if (type(protocol_fixture) is not HostedProtocolFixture
                 or type(protocol_fixture.progress_fault) is not bool
+                or (protocol_fixture.progress_fault and os.environ.get("FOLIOSENTRY_MD08F4B2_BOUNDARY_TEST") != "yes")
                 or not synthetic_relays or runner is not _local_run
                 or mono_clock is not time.monotonic):
             raise OneshotError("MD08_F4B1_FIXTURE_FORBIDDEN")
@@ -304,7 +305,8 @@ def _execute_supervised_synthetic(
         from app.md08_c5f4b_protocol import HostedProtocolFixture, require_ci_protocol
         require_ci_protocol()
         if (type(protocol_fixture) is not HostedProtocolFixture
-                or type(protocol_fixture.progress_fault) is not bool or synthetic_relays is not True
+                or type(protocol_fixture.progress_fault) is not bool
+                or (protocol_fixture.progress_fault and os.environ.get("FOLIOSENTRY_MD08F4B2_BOUNDARY_TEST") != "yes") or synthetic_relays is not True
                 or runner is not _local_run or mono_clock is not time.monotonic):
             raise OneshotError("MD08_F4B1_FIXTURE_FORBIDDEN")
     _assert_safe_parent(parent)
@@ -495,8 +497,10 @@ def _execute_supervised_synthetic(
                         "-e", f"{ENV_PROTOCOL}=yes",
                     ]
                     if protocol_fixture.progress_fault is True:
-                        from app.md08_c5f4b_protocol import ENV_PROGRESS_FAULT
-                        argv[argv.index(image_id):argv.index(image_id)] = ["-e", f"{ENV_PROGRESS_FAULT}=yes"]
+                        from app.md08_c5f4b_protocol import ENV_PROGRESS_FAULT, ENV_BOUNDARY_TEST
+                        argv[argv.index(image_id):argv.index(image_id)] = [
+                            "-e", f"{ENV_BOUNDARY_TEST}=yes", "-e", f"{ENV_PROGRESS_FAULT}=yes",
+                        ]
             create_args = ["create", "--pull=never", "--init=false"] + [
                 x for x in argv[2:] if x != "--rm"
             ]
@@ -587,7 +591,7 @@ def _execute_supervised_synthetic(
                 # Fixed-code child evidence only; never dump raw container
                 # output, SQL, payload, trace, credentials or environment.
                 for line in (run.stdout or "").splitlines():
-                    if (re.fullmatch(r"MD08C3_(?:F4B1_[A-Z_]+=(?:YES|[0-9]+)|ERROR=MD08_[A-Z0-9_:]+)", line)
+                    if (re.fullmatch(r"MD08C3_(?:F4B[12]_[A-Z_]+=(?:YES|[0-9]+)|ERROR=MD08_[A-Z0-9_:]+)", line)
                             or line == "MD08C4B_STATUS=F4B1_SEEDED_JOB_BOUND"
                             or re.fullmatch(r"MD08C4B_ERROR=MD08_[A-Z0-9_:]+",line)
                             or re.fullmatch(r"MD08C4B_STATUS=ONESHOT_SUPERVISOR_DONE EXIT=-?[0-9]+ TIMEOUT=(?:yes|no) GROUP_EXITED=(?:yes|no) SNAPSHOT_BOUND=yes",line)):
