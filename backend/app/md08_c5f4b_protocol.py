@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -41,6 +42,7 @@ ENV_CRASH_TEST = "FOLIOSENTRY_MD08F4C1_ISOLATED_CRASH_TEST"
 ENV_CRASH_PHASE = "FOLIOSENTRY_MD08F4C1_CRASH_PHASE"
 CRASH_PHASES = ("before_commit", "after_commit")
 CRASH_MARKER = "f4c1-crash-boundary.json"
+CRASH_READY = "f4c1-crash-boundary-ready.json"
 RELAY_DIR = Path("/run/md08-relays")
 KEY = "KR:005930"
 CLOSE_MARKER = "f4b1-close-started.json"
@@ -87,6 +89,22 @@ def verify_seeded_job(approval, *, wall):
             or store.current_window(KEY) is None):
         raise RuntimeErrorCode("MD08_F4B1_SEEDED_JOB_INVALID")
     return store
+
+
+def publish_crash_boundary(directory: Path, payload: dict):
+    """CI-only two-record acknowledgement, independent of buffered stdout.
+
+    The existing _write_once fsyncs the file AND its directory. Do not
+    publish the readiness record unless that first write returned. A
+    second process must verify both records and the exact marker digest.
+    """
+    from app.md08_c5d1_watchdog import _write_once
+    marker = directory / CRASH_MARKER
+    _write_once(marker, payload)
+    digest = hashlib.sha256(marker.read_bytes()).hexdigest()
+    _write_once(directory / CRASH_READY, {
+        "phase": payload["phase"], "boundary_sha256": digest,
+    })
 
 
 def run_worker(approval_id):
@@ -144,7 +162,7 @@ def run_worker(approval_id):
                 # Persist the exact observation, then NEVER commit/advance
                 # beyond this boundary even if the test supervisor is lost.
                 require_time(deadline)
-                _write_once(CONTAINER_MD08_PROGRESS / CRASH_MARKER, {
+                publish_crash_boundary(CONTAINER_MD08_PROGRESS, {
                     "phase": phase, "job_id": job.job_id, "attempt_id": attempt,
                     "backend_pid": pid, "backend_identity": backend_identity,
                 })
