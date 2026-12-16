@@ -434,6 +434,19 @@ jobs:
           FOLIOSENTRY_MD08F4C1_ISOLATED_CRASH_TEST: "yes"
         run: python scripts/test_md08f4c1_supervisor_recovery_isolated_ci.py
 
+      - name: MD08C5-F4C2 partial issuance, unknown create ID and interrupted recovery
+        env:
+          FOLIOSENTRY_MD08F2C2_ISOLATED_DB_TEST: "yes"
+          FOLIOSENTRY_MD08F2D3_ISOLATED_PROTOCOL_TEST: "yes"
+          FOLIOSENTRY_MD08_C3_SYNTHETIC_INTEGRATION: "yes"
+          FOLIOSENTRY_MD08F3B2_ISOLATED_TLS_TEST: "yes"
+          FOLIOSENTRY_MD08F3C1_ISOLATED_LIFECYCLE_TEST: "yes"
+          FOLIOSENTRY_MD08F4A_ISOLATED_LIFECYCLE_TEST: "yes"
+          FOLIOSENTRY_MD08F4B1_ISOLATED_COLLECTOR_TEST: "yes"
+          FOLIOSENTRY_MD08F4C1_ISOLATED_CRASH_TEST: "yes"
+          FOLIOSENTRY_MD08F4C2_ISOLATED_RECOVERY_TEST: "yes"
+        run: python scripts/test_md08f4c2_partial_recovery_isolated_ci.py
+
       - name: MD06 R4C2 additive conflict audit schema and isolated resolution
         env:
           FOLIOSENTRY_MD06_R4C2_ISOLATED_DB_TEST: "yes"
