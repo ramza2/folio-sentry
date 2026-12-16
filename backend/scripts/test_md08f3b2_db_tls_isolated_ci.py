@@ -146,8 +146,16 @@ def worker_roundtrip(root, client, port, *, source="127.0.0.1", allowed=True):
     def serve():
         try:
             results.append(obj.serve_one())
+        except relay.RelayError as exc:
+            # All RelayError messages are fixed codes; include only the
+            # sanitized stream stage and errno, not raw network errors.
+            phase = getattr(exc, "phase", None)
+            number = getattr(exc, "socket_errno", None)
+            if phase not in ("shutdown", "shutdown_probe", "recv", "send", "select"):
+                phase = "unknown"
+            errors.append((str(exc), phase, number if type(number) is int else None))
         except Exception:
-            errors.append("relay-failed")
+            errors.append(("UNEXPECTED", "unknown", None))
 
     with patch.object(relay, "_require_live_gate", lambda: None), \
             patch.object(relay, "_dial_db", dial), \
@@ -185,8 +193,12 @@ def worker_roundtrip(root, client, port, *, source="127.0.0.1", allowed=True):
             assert not thread.is_alive()
             assert len(dials) == 1
             if allowed:
-                assert not errors and len(results) == 1
+                assert not errors and len(results) == 1, (
+                    "MD08_F3B2_FIXED_RELAY_TERMINATION", errors, len(results)
+                )
                 assert results[0].client_bytes > 0 and results[0].upstream_bytes > 0
+            # Failure paths must also end the worker session. The fixture
+            # performs the final server-side session census below.
             # The raw relay itself must not accept a second connection.
             try:
                 obj.serve_one()
@@ -289,6 +301,8 @@ def main():
             ca = client / tls.CA_NAME
             good = direct_params(port, ca, password)
             worker_roundtrip(root, client, port)
+            assert psql(cid, port, "SELECT count(*) FROM pg_stat_activity "
+                        "WHERE usename='folio_md08_writer';") == "0"
             print("FOLIOSENTRY_MD08F3B2_E2E_TLS_SCRAM_PASS", flush=True)
 
             # Existing DB and role, but not admitted by the HBA allow rule.
@@ -315,6 +329,8 @@ def main():
             ca.write_bytes(original_ca)
             secret.write_text(secrets.token_hex(32))
             worker_roundtrip(root, client, port, allowed=False)
+            assert psql(cid, port, "SELECT count(*) FROM pg_stat_activity "
+                        "WHERE usename='folio_md08_writer';") == "0"
             print("FOLIOSENTRY_MD08F3B2_CERT_AND_NO_FALLBACK_PASS", flush=True)
         finally:
             # Select only this unique fixture; never touch the CI service.
