@@ -124,3 +124,33 @@ F3C3는 합성 장애 주입 및 서버에서 제한된 session 종료를 검사
   데이터 비교 및 기존 ACL preflight/보호 trigger 검사 유지.
 - 기존 실패 CI와 실제 통합 성공 마커를 구분한다. R1 신규 CI가
   성공하기 전 F3C3 완료 또는 운영 적용 승인으로 해석하지 않는다.
+
+
+## R2 — CI #555 manifest key 충돌 및 다중집합 비교
+
+- CI #555 (49734288063), auth-db-migration job 153207622932:
+  F3B2 FINAL_POSTMASTER_READY=YES, VERIFIED_TERMINAL_RESET 유지.
+  F3C3의 앞선 세 통합 마커 PASS. pg_restore 및 revision 비교 후
+  source manifest 생성 중 F3C3_DUPLICATE_SCHEMA_OBJECT FAIL.
+  원본 실패 이력 보존. pip editable/Starlette 경고는 원인 아님.
+- R1의 (kind, object_key) 유일성 가정이 실제 조회 결과와 불일치.
+  충돌 객체의 구체적 종류/이름 및 최초 #551 스키마 차이 원인은
+  아직 확정하지 않는다.
+- R2는 SQL 범위 및 canonical 설정을 변경하지 않고
+  (kind, key, definition SHA256) 전체 레코드의 Counter를 사용한다.
+  같은 이름의 다른 정의, 동일 정의의 반복도 각각의 multiplicity로
+  보존한다. set/dict overwrite, DISTINCT, 필터 제외는 금지.
+  source/restore 양쪽의 전체 digest별 개수가 정확히 같아야 한다.
+  차이가 있으면 최대 30개 key/digest/양쪽 count를 출력하고 FAIL.
+  양쪽 duplicate key의 종류/이름/개수도 기록한다. 원본 객체 정의,
+  row value 및 credential은 출력하지 않는다.
+- 신규 helper 및 테스트의 Git blob SHA
+  e0d779f5e3ec77a62a75c6b19c4fb56637a37670 /
+  4ba980e8e976766696b86ac2cb33497272ada93e 일치 확인 후
+  isolated offline pytest 20/20 PASS (0.15s).
+  FOLIOSENTRY_MD08C5F3C3_R2_MANIFEST_OFFLINE_PASS.
+  순서 차이만 허용, 중복 누락/추가, 동일 key의 정의 변경,
+  다른 key, 잘못된/빈 manifest는 모두 거부 또는 불일치 검출.
+  임시 검사 디렉터리 정리. 실제 PostgreSQL 통합 CI는 미확인.
+- F3C3 데이터 비교, baseline ACL preflight, trigger 검사 및
+  fixture cleanup은 그대로 유지한다. F3B2 R6 계약 및 운영 HOLD 불변.
