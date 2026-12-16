@@ -463,13 +463,17 @@ def _execute_supervised_synthetic(
                 if any(c in str(relay_dir) for c in (",", "\n", "\r", "\x00", '"')) or "docker.sock" in str(relay_dir):
                     raise OneshotError("MD08_F2D2_MOUNT_INVALID")
                 image_index = argv.index(image_id)
-                argv[image_index:image_index] = [
-                    "--mount", f"type=bind,src={relay_dir},dst={MOUNT_TARGET},readonly=true,bind-propagation=rprivate",
-                    "-e", f"{ENV_HOST_DEADLINE_MONOTONIC}={deadline}",
-                ]
+                mount_args = ["--mount", f"type=bind,src={relay_dir},dst={MOUNT_TARGET},readonly=true,bind-propagation=rprivate"]
                 if protocol_fixture is None:
-                    argv[image_index:image_index] = ["-e", f"{ENV_SYNTHETIC_RELAY_PROBE}=yes"]
+                    # Preserve the original synthetic relay argv exactly.
+                    argv[image_index:image_index] = [
+                        *mount_args, "-e", f"{ENV_SYNTHETIC_RELAY_PROBE}=yes",
+                        "-e", f"{ENV_HOST_DEADLINE_MONOTONIC}={deadline}",
+                    ]
                 else:
+                    argv[image_index:image_index] = [
+                        *mount_args, "-e", f"{ENV_HOST_DEADLINE_MONOTONIC}={deadline}",
+                    ]
                     # No byte probe to a real protocol socket. Explicit CI
                     # flags only, same read-only relay mount, no extra paths.
                     from app.md08_c5f4b_protocol import ENV_PROTOCOL
