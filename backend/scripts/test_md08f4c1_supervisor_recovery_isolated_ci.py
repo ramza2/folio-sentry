@@ -408,6 +408,10 @@ def case_run(phase):
                 break
             cid,status=worker_identity(c,p,root,time.monotonic()+5)
             need(status=="running","F4C1_WORKER_NOT_RUNNING")
+            # Marker is printed only after file and directory fsync finish.
+            # Do not use partially published file existence as durability.
+            need(b1.docker("logs",cid,timeout=3).splitlines().count(
+                 "MD08C3_F4C1_CRASH_BOUNDARY=YES")==1,"F4C1_DURABLE_BOUNDARY_UNPROVEN")
             r,m=facts(c,root,pin)
             # Before SIGKILL, real DB proves the transaction is open with
             # price_bar write lock, or the committed row is already visible.
