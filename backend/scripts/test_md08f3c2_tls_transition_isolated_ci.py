@@ -168,12 +168,12 @@ def held_app(peer, address):
                             text=True, bufsize=1)
     def poll():
         assert proc.poll() is None
-        proc.stdin.write("SELECT pg_backend_pid()||'|'||value FROM public.compat_probe;\n")
+        proc.stdin.write("SELECT pg_backend_pid()||'|'||value||'|'||ssl FROM public.compat_probe, pg_stat_ssl WHERE pid=pg_backend_pid();\n")
         proc.stdin.flush()
         assert select.select([proc.stdout],[],[],5)[0], "F3C2_HELD_APP_TIMEOUT"
         line=proc.stdout.readline().strip()
-        pid, result=line.split("|")
-        assert pid.isdecimal() and result=="42"
+        pid, result, ssl=line.split("|")
+        assert pid.isdecimal() and result=="42" and ssl=="false"
         return pid
     try:
         first=poll()
@@ -274,6 +274,7 @@ def main():
             app_check(app,address,app_ip)
             backup_check(db)
             deny(app,"password authentication failed",address=address,password="wrong-fixture-password")
+            deny(app,"server does not support SSL",address=address,tls=True)
             deny(db,"is not permitted to log in",role=WRITER)
             print("FOLIOSENTRY_MD08C5F3C2_LEGACY_7_RULES_PASS",flush=True)
 
@@ -312,6 +313,7 @@ def main():
                     deny(writer,"pg_hba.conf rejects replication connection",**args,replication=True)
                     deny(db,"pg_hba.conf rejects replication connection",role=WRITER,replication=True)
                     deny(writer,"pg_hba.conf rejects connection",**{**args,"role":DEFINER})
+                    deny(db,"pg_hba.conf rejects connection",role=DEFINER)
                     print("FOLIOSENTRY_MD08C5F3C2_WRITER_TLS_AND_LEGACY_TRUST_DENIAL_PASS",flush=True)
                 finally:
                     query(db,"ALTER ROLE folio_md08_writer NOLOGIN PASSWORD NULL;")
@@ -338,6 +340,7 @@ def main():
                 backup_check(db)
                 assert still_same()
                 deny(app,"password authentication failed",address=address,password="wrong-fixture-password")
+                deny(app,"server does not support SSL",address=address,tls=True)
                 deny(db,"is not permitted to log in",role=WRITER)
                 assert rollback_guard(db)
                 assert all(endpoint(c,network,nid)==pins[c] for c in pins)
