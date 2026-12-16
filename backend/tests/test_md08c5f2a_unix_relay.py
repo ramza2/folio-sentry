@@ -382,3 +382,30 @@ def test_two_pumps_preserve_duplex_and_terminal_records():
             assert len(results) == 2
             assert all(r.client_bytes == len(request) and
                        r.upstream_bytes == len(response)+len(terminal) for r in results)
+
+
+def test_pump_reset_records_direction_and_stays_failed():
+    """Actual upstream TCP abort while the client side is still connected."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        with socket.create_connection(listener.getsockname(), timeout=2) as upstream:
+            peer, _ = listener.accept()
+            left, right = socket.socketpair()
+            with left, right:
+                peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                struct.pack("ii", 1, 0))
+                peer.close()
+                import select
+                assert select.select([upstream], [], [], 2)[0]
+                with pytest.raises(RelayError, match="MD08_F2A_STREAM_FAILED") as stopped:
+                    module._pump(left, upstream, deadline=time.monotonic()+2,
+                                 limits=RelayLimits(), remaining_bytes=1024)
+                err = stopped.value
+                assert err.phase == "recv"
+                assert err.socket_errno == errno.ECONNRESET
+                assert err.stream_side == "upstream"
+                assert err.stream_eof == (False, False)
+                assert err.stream_fin == (False, False)
+                assert err.stream_pending == (0, 0)
+                assert err.stream_bytes == (0, 0)
