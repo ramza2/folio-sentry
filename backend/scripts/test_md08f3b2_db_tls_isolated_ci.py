@@ -5,7 +5,9 @@ credentials. Never modifies the existing CI PostgreSQL service or production.
 """
 from __future__ import annotations
 
+import json
 import os
+import re
 from pathlib import Path
 import secrets
 import socket
@@ -130,6 +132,8 @@ def worker_roundtrip(root, client, port, *, source="127.0.0.1", allowed=True):
     obj = relay.PostgresFixedRelay(directory=directory, deadline=deadline, pin=pin,
                                   limits=RelayLimits(max_connections=1, idle_seconds=5))
     results, errors, dials = [], [], []
+    closing = threading.Event()
+    evidence = {"backend_pid": None, "sql_verified": False}
 
     def dial(_pin, limit):
         dials.append(1)
@@ -153,9 +157,18 @@ def worker_roundtrip(root, client, port, *, source="127.0.0.1", allowed=True):
             number = getattr(exc, "socket_errno", None)
             if phase not in ("shutdown", "shutdown_probe", "recv", "send", "select"):
                 phase = "unknown"
-            errors.append((str(exc), phase, number if type(number) is int else None))
+            errors.append({
+                "code": str(exc), "phase": phase,
+                "errno": number if type(number) is int else None,
+                "side": getattr(exc, "stream_side", "unknown"),
+                "eof": getattr(exc, "stream_eof", None),
+                "fin": getattr(exc, "stream_fin", None),
+                "pending": getattr(exc, "stream_pending", None),
+                "bytes": getattr(exc, "stream_bytes", None),
+                "after_close_started": closing.is_set(),
+            })
         except Exception:
-            errors.append(("UNEXPECTED", "unknown", None))
+            errors.append({"code": "UNEXPECTED", "after_close_started": closing.is_set()})
 
     with patch.object(relay, "_require_live_gate", lambda: None), \
             patch.object(relay, "_dial_db", dial), \
@@ -173,13 +186,19 @@ def worker_roundtrip(root, client, port, *, source="127.0.0.1", allowed=True):
                         assert allowed, "unexpected successful worker connection"
                         row = conn.execute("""
                             SELECT current_user, current_database(), ssl, version,
-                                   host(inet_client_addr())
+                                   host(inet_client_addr()), pg_backend_pid()
                             FROM pg_stat_ssl WHERE pid=pg_backend_pid()
                         """).fetchone()
                         assert row[:3] == (WORKER_ROLE, DB_NAME, True)
                         assert row[3] in ("TLSv1.2", "TLSv1.3")
                         assert row[4] == "127.0.0.1"
+                        assert type(row[5]) is int and row[5] > 0
                         conn.rollback()
+                        # An authenticated SQL exchange is distinct from
+                        # clean transport teardown. Do not mark the latter PASS.
+                        evidence["backend_pid"] = row[5]
+                        evidence["sql_verified"] = True
+                        closing.set()
                 except PriceBarStorageError as exc:
                     if allowed:
                         raise
@@ -193,10 +212,13 @@ def worker_roundtrip(root, client, port, *, source="127.0.0.1", allowed=True):
             assert not thread.is_alive()
             assert len(dials) == 1
             if allowed:
-                assert not errors and len(results) == 1, (
-                    "MD08_F3B2_FIXED_RELAY_TERMINATION", errors, len(results)
-                )
-                assert results[0].client_bytes > 0 and results[0].upstream_bytes > 0
+                if not errors and len(results) == 1:
+                    assert results[0].client_bytes > 0 and results[0].upstream_bytes > 0
+                else:
+                    # Defer this failure until after independent negative cases
+                    # and session census, not a conversion of FAIL to PASS.
+                    print("MD08_F3B2_FIXED_RELAY_TERMINATION="
+                          + json.dumps(errors, sort_keys=True), flush=True)
             # Failure paths must also end the worker session. The fixture
             # performs the final server-side session census below.
             # The raw relay itself must not accept a second connection.
@@ -208,6 +230,9 @@ def worker_roundtrip(root, client, port, *, source="127.0.0.1", allowed=True):
                 raise AssertionError("second relay connection permitted")
         assert not obj.path.exists()
     directory.rmdir()
+    evidence["relay_clean"] = not errors and len(results) == 1
+    evidence["relay_errors"] = errors
+    return evidence
 
 
 def assert_worker_sessions_gone(cid, port):
@@ -221,6 +246,22 @@ def assert_worker_sessions_gone(cid, port):
         if time.monotonic() >= until:
             raise AssertionError("MD08_F3B2_WRITER_SESSION_REMAINS")
         time.sleep(0.1)
+
+
+def report_worker_disconnect(cid, evidence):
+    # Only the disposable PG instance. Logs remain private: match the exact
+    # backend PID and a fixed disconnection event, print a boolean only.
+    pid = evidence["backend_pid"]
+    assert type(pid) is int and pid > 0
+    proc = subprocess.run(["docker", "logs", "--tail", "200", cid],
+                          capture_output=True, text=True, timeout=10)
+    assert proc.returncode == 0
+    lines = (proc.stdout + "\n" + proc.stderr).splitlines()
+    matched = any(re.search(r"\\b" + str(pid) + r" disconnection:", line)
+                  and "user=folio_md08_writer" in line
+                  and "database=folio_md08_c2_ci" in line for line in lines)
+    print("MD08_F3B2_SERVER_DISCONNECT_OBSERVED=" + str(matched), flush=True)
+    return matched
 
 
 def fixture_state(cid):
@@ -287,7 +328,8 @@ def main():
                        '-c ssl_cert_file=/tmp/md08-server/server.crt '
                        '-c ssl_key_file=/tmp/md08-server/server.key '
                        '-c hba_file=/tmp/md08-server/pg_hba.conf '
-                       '-c password_encryption=scram-sha-256'], env=env)
+                       '-c password_encryption=scram-sha-256 '
+                       '-c log_disconnections=on -c "log_line_prefix=%p "'], env=env)
             assert len(cid) == 64
             # Wait until the final TCP server is running, not initdb's local
             # temporary server. Probe the fixture's local psql afterwards.
@@ -313,9 +355,16 @@ def main():
                  "CREATE DATABASE f3b2_other;\n")
             ca = client / tls.CA_NAME
             good = direct_params(port, ca, password)
-            worker_roundtrip(root, client, port)
+            evidence = worker_roundtrip(root, client, port)
+            assert evidence["sql_verified"]
             assert_worker_sessions_gone(cid, port)
-            print("FOLIOSENTRY_MD08F3B2_E2E_TLS_SCRAM_PASS", flush=True)
+            report_worker_disconnect(cid, evidence)
+            print("MD08_F3B2_TLS_SQL_VERIFIED=YES", flush=True)
+            print("MD08_F3B2_WRITER_SESSIONS_REMAIN=0", flush=True)
+            if evidence["relay_clean"]:
+                print("FOLIOSENTRY_MD08F3B2_E2E_TLS_SCRAM_PASS", flush=True)
+            else:
+                print("MD08_F3B2_RELAY_TERMINATION=FAIL_DEFERRED", flush=True)
 
             # Existing DB and role, but not admitted by the HBA allow rule.
             denied({**good, "dbname": "f3b2_other"}, "pg_hba.conf rejects connection")
@@ -343,6 +392,9 @@ def main():
             worker_roundtrip(root, client, port, allowed=False)
             assert_worker_sessions_gone(cid, port)
             print("FOLIOSENTRY_MD08F3B2_CERT_AND_NO_FALLBACK_PASS", flush=True)
+            # Do not permit a successful overall CI for an abnormal positive
+            # transport close. The original strict gate is retained.
+            assert evidence["relay_clean"], "MD08_F3B2_RELAY_TERMINATION_HOLD"
         finally:
             # Select only this unique fixture; never touch the CI service.
             probe = subprocess.run(["docker", "inspect", "--format",
