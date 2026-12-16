@@ -178,7 +178,8 @@ def worker_roundtrip(root, client, port, *, source="127.0.0.1", allowed=True):
             thread = threading.Thread(target=serve, daemon=True)
             thread.start()
             original = psycopg.connect
-            with patch.object(tls.psycopg, "connect", wraps=original) as connect:
+            with tempfile.TemporaryFile(mode="w+b", dir=root) as trace, \
+                    patch.object(tls.psycopg, "connect", wraps=original) as connect:
                 try:
                     with tls.open_ci_tls_worker_connection(
                         directory=directory, secret_directory=client, deadline=deadline,
@@ -198,6 +199,9 @@ def worker_roundtrip(root, client, port, *, source="127.0.0.1", allowed=True):
                         # clean transport teardown. Do not mark the latter PASS.
                         evidence["backend_pid"] = row[5]
                         evidence["sql_verified"] = True
+                        # Start trace only after successful authentication,
+                        # SQL and rollback; no credential or query tracing.
+                        conn.pgconn.trace(trace.fileno())
                         closing.set()
                 except PriceBarStorageError as exc:
                     if allowed:
@@ -205,6 +209,15 @@ def worker_roundtrip(root, client, port, *, source="127.0.0.1", allowed=True):
                     assert str(exc) == "MD08_F3B2_TLS_CONNECT_FAILED"
                 finally:
                     thread.join(19)
+                if allowed:
+                    trace.seek(0)
+                    terminal_trace = trace.read(4097)
+                    assert len(terminal_trace) <= 4096
+                    evidence["terminate_traced"] = bool(
+                        re.search(rb"\bF\s+4\s+Terminate\b", terminal_trace)
+                    )
+                    print("MD08_F3B2_LIBPQ_TERMINATE_OBSERVED="
+                          + str(evidence["terminate_traced"]), flush=True)
                 assert connect.call_count == 1
                 args = connect.call_args.kwargs
                 assert args["sslmode"] == "verify-full" and args["channel_binding"] == "require"
@@ -257,7 +270,7 @@ def report_worker_disconnect(cid, evidence):
                           capture_output=True, text=True, timeout=10)
     assert proc.returncode == 0
     lines = (proc.stdout + "\n" + proc.stderr).splitlines()
-    matched = any(re.search(r"\\b" + str(pid) + r" disconnection:", line)
+    matched = any(re.search(r"^" + str(pid) + r"\s+LOG:\s+disconnection:", line)
                   and "user=folio_md08_writer" in line
                   and "database=folio_md08_c2_ci" in line for line in lines)
     print("MD08_F3B2_SERVER_DISCONNECT_OBSERVED=" + str(matched), flush=True)
