@@ -34,6 +34,8 @@ write=b1.watchdog._write_once
 MODES=("partial_credential","create_without_id")
 ISSUE="f4c2-issuance.json"
 STAGE="f4c2-stage.json"
+STAGE_READY="f4c2-stage-ready.json"
+ISSUED="f4c2-issued-scope.json"
 PLAN="f4c2-recovery-plan.json"
 REMOVE="f4c2-remove-intent.json"
 FILES="f4c2-files-intent.json"
@@ -55,6 +57,11 @@ def halt(deadline):
     while time.monotonic()<deadline:
         time.sleep(.1)
     raise Hold("F4C2_SUPERVISOR_NOT_KILLED")
+
+
+def publish_stage(root,payload):
+    write(root/STAGE,payload)
+    write(root/STAGE_READY,{"stage_sha256":sha(root/STAGE)})
 
 
 def scope_rows(db):
@@ -82,7 +89,7 @@ def zero_sessions(db):
          "F4C2_UNEXPECTED_SESSION")
 
 
-def check_scope(db,issuance,*,allow_absent=False):
+def check_scope(db,issuance,*,allow_absent=False,issued=None):
     rows=scope_rows(db)
     if allow_absent and rows==[]:
         return False
@@ -90,7 +97,8 @@ def check_scope(db,issuance,*,allow_absent=False):
     fact=rows[0]
     expected=issuance["scope"]
     need(set(fact)==set(expected)|{"expires_at"}
-         and all(fact[k]==v for k,v in expected.items()),"F4C2_SCOPE_MISMATCH")
+         and all(fact[k]==v for k,v in expected.items())
+         and (issued is None or fact==issued),"F4C2_SCOPE_MISMATCH")
     return True
 
 
@@ -133,11 +141,13 @@ class EarlyFixture(c1.CrashFixture):
             write(root/ISSUE,rec)
             result=actual(cid,statement,**options)
             need(role_state(cid)=="ISSUED" and check_scope(cid,rec),"F4C2_ISSUANCE_NOT_PROVEN")
+            write(root/ISSUED,scope_rows(cid)[0])
             if self.mode=="partial_credential":
                 # Real role/password and scope already committed, but no
                 # secret file, socket or Docker create yet.
                 need(not list(self.directory.iterdir()),"F4C2_SECRET_ALREADY_DELIVERED")
-                write(root/STAGE,{"mode":self.mode,"issuance_sha256":sha(root/ISSUE)})
+                publish_stage(root,{"mode":self.mode,"issuance_sha256":sha(root/ISSUE),
+                                    "issued_sha256":sha(root/ISSUED)})
                 halt(self.deadline)
             return result
         with patch.object(b1,"sql",issue):
@@ -168,8 +178,9 @@ def supervisor(path):
             root=target.parent
             need(not target.exists(),"F4C2_CID_ALREADY_RECORDED")
             # Deliberately do not save the returned CID anywhere.
-            write(root/STAGE,{"mode":mode,"issuance_sha256":sha(root/ISSUE),
-                              "resources_sha256":sha(root/"f4c1-resource-journal.json")})
+            publish_stage(root,{"mode":mode,"issuance_sha256":sha(root/ISSUE),
+                                "issued_sha256":sha(root/ISSUED),
+                                "resources_sha256":sha(root/"f4c1-resource-journal.json")})
             halt(f.deadline)
         return write(target,payload)
 
@@ -218,7 +229,9 @@ def journal(path,c,pin,mode):
     registry,pending,p,root=c1.journal_paths(path,c)
     issuance=read(root/ISSUE)
     stage=read(root/STAGE)
-    expected={"mode":mode,"issuance_sha256":sha(root/ISSUE)}
+    expected={"mode":mode,"issuance_sha256":sha(root/ISSUE),
+              "issued_sha256":sha(root/ISSUED)}
+    need(read(root/STAGE_READY)=={"stage_sha256":sha(root/STAGE)},"F4C2_STAGE_ACK_MISMATCH")
     files={}
     if mode=="create_without_id":
         resources=root/"f4c1-resource-journal.json"
@@ -307,7 +320,7 @@ def recover(path,*,interrupt=False):
             cid=ids[0] if ids else None
             if cid:
                 created_identity(c,p,root,cid,until)
-            need(role_state(c["db"])=="ISSUED" and check_scope(c["db"],issuance),
+            need(role_state(c["db"])=="ISSUED" and check_scope(c["db"],issuance,issued=read(root/ISSUED)),
                  "F4C2_INITIAL_ISSUANCE")
             resource_check(root,issuance,files)
             plan=dict(plan_base,container_id=cid)
@@ -322,7 +335,7 @@ def recover(path,*,interrupt=False):
         if ids:
             created_identity(c,p,root,cid,until)
         names=resource_check(root,issuance,files,authorized_missing=file_intent)
-        scope_present=check_scope(c["db"],issuance,allow_absent=scoped)
+        scope_present=check_scope(c["db"],issuance,allow_absent=scoped,issued=read(root/ISSUED))
         need(not scoped or not ids,"F4C2_STEP_ORDER")
         need(not file_intent or not scope_present,"F4C2_STEP_ORDER")
         status=role_state(c["db"])
@@ -359,7 +372,7 @@ def recover(path,*,interrupt=False):
         c1.verify_db(c,pin)
         zero_sessions(c["db"])
         intent(root,SCOPE,digest)
-        if check_scope(c["db"],issuance,allow_absent=True):
+        if check_scope(c["db"],issuance,allow_absent=True,issued=read(root/ISSUED)):
             s=issuance["scope"]
             need(c1.UUID.fullmatch(s["job_id"]) and c1.UUID.fullmatch(s["attempt_id"]),"F4C2_SCOPE_IDS")
             b1.sql(c["db"],f"""DELETE FROM md08_restricted.approved_window
@@ -463,11 +476,11 @@ def case_run(mode):
                     break
                 except (FileNotFoundError,json.JSONDecodeError):
                     time.sleep(.05)
-            wait_file(proc,root/STAGE,until)
+            wait_file(proc,root/STAGE_READY,until)
             _,pending,p,root,issuance,files=journal(path,c,pin,mode)
             # Independently observe actual committed partial issuance and
             # actual created-but-never-started container, if applicable.
-            need(role_state(db)=="ISSUED" and check_scope(db,issuance),"F4C2_ISSUANCE_NOT_OBSERVED")
+            need(role_state(db)=="ISSUED" and check_scope(db,issuance,issued=read(root/ISSUED)),"F4C2_ISSUANCE_NOT_OBSERVED")
             zero_sessions(db)
             ids=census(c,time.monotonic()+5)
             need(len(ids)==int(mode=="create_without_id"),"F4C2_INITIAL_CENSUS")
