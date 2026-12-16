@@ -165,12 +165,12 @@ def worker_roundtrip(root, client, port, *, source="127.0.0.1", allowed=True):
                         assert allowed, "unexpected successful worker connection"
                         row = conn.execute("""
                             SELECT current_user, current_database(), ssl, version,
-                                   inet_client_addr()::text
+                                   host(inet_client_addr())
                             FROM pg_stat_ssl WHERE pid=pg_backend_pid()
                         """).fetchone()
                         assert row[:3] == (WORKER_ROLE, DB_NAME, True)
                         assert row[3] in ("TLSv1.2", "TLSv1.3")
-                        assert row[4] == "127.0.0.1/32"
+                        assert row[4] == "127.0.0.1"
                         conn.rollback()
                 except PriceBarStorageError as exc:
                     if allowed:
@@ -289,7 +289,7 @@ def main():
             if probe.returncode == 0:
                 found, label = probe.stdout.strip().split()
                 assert label == name and (cid is None or found == cid)
-                run(["docker", "rm", "-f", found], timeout=20)
+                run(["docker", "rm", "-f", "-v", found], timeout=20)
             gone = subprocess.run(["docker", "inspect", name],
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
             assert gone.returncode != 0
