@@ -254,6 +254,10 @@ def execute_supervised_synthetic(
         require_ci_protocol()
         if (type(protocol_fixture) is not HostedProtocolFixture
                 or type(protocol_fixture.progress_fault) is not bool
+                or type(protocol_fixture.crash_phase) is not str
+                or protocol_fixture.crash_phase not in ("", "before_commit", "after_commit")
+                or (protocol_fixture.crash_phase and (protocol_fixture.progress_fault
+                    or os.environ.get("FOLIOSENTRY_MD08F4C1_ISOLATED_CRASH_TEST") != "yes"))
                 or (protocol_fixture.progress_fault and os.environ.get("FOLIOSENTRY_MD08F4B2_BOUNDARY_TEST") != "yes")
                 or not synthetic_relays or runner is not _local_run
                 or mono_clock is not time.monotonic):
@@ -306,6 +310,10 @@ def _execute_supervised_synthetic(
         require_ci_protocol()
         if (type(protocol_fixture) is not HostedProtocolFixture
                 or type(protocol_fixture.progress_fault) is not bool
+                or type(protocol_fixture.crash_phase) is not str
+                or protocol_fixture.crash_phase not in ("", "before_commit", "after_commit")
+                or (protocol_fixture.crash_phase and (protocol_fixture.progress_fault
+                    or os.environ.get("FOLIOSENTRY_MD08F4C1_ISOLATED_CRASH_TEST") != "yes"))
                 or (protocol_fixture.progress_fault and os.environ.get("FOLIOSENTRY_MD08F4B2_BOUNDARY_TEST") != "yes") or synthetic_relays is not True
                 or runner is not _local_run or mono_clock is not time.monotonic):
             raise OneshotError("MD08_F4B1_FIXTURE_FORBIDDEN")
@@ -500,6 +508,12 @@ def _execute_supervised_synthetic(
                         from app.md08_c5f4b_protocol import ENV_PROGRESS_FAULT, ENV_BOUNDARY_TEST
                         argv[argv.index(image_id):argv.index(image_id)] = [
                             "-e", f"{ENV_BOUNDARY_TEST}=yes", "-e", f"{ENV_PROGRESS_FAULT}=yes",
+                        ]
+                    if protocol_fixture.crash_phase:
+                        from app.md08_c5f4b_protocol import ENV_CRASH_TEST, ENV_CRASH_PHASE
+                        argv[argv.index(image_id):argv.index(image_id)] = [
+                            "-e", f"{ENV_CRASH_TEST}=yes",
+                            "-e", f"{ENV_CRASH_PHASE}={protocol_fixture.crash_phase}",
                         ]
             create_args = ["create", "--pull=never", "--init=false"] + [
                 x for x in argv[2:] if x != "--rm"
