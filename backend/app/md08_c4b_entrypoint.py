@@ -170,7 +170,16 @@ def main(argv: list[str] | None = None) -> int:
                                      or ops_live_https_authorized())):
         print("MD08C4B_ERROR=MD08_F2D2_SYNTHETIC_PROBE_FORBIDDEN")
         return 1
+    from app.md08_c5f4b_protocol import ENV_PROTOCOL, require_ci_protocol, verify_seeded_job
+    protocol = os.environ.get(ENV_PROTOCOL, "")
+    if protocol not in ("", "yes") or (protocol == "yes" and (
+            synth != "yes" or not args.allow_synthetic_harness or relay_probe
+            or os.getpid() != 1)):
+        print("MD08C4B_ERROR=MD08_F4B1_PROTOCOL_FORBIDDEN")
+        return 1
     try:
+        if protocol == "yes":
+            require_ci_protocol(worker=True)
         approval = build_pilot_approval(args.approval_id)
         if approval.scope != PILOT_SCOPE:
             raise RuntimeErrorCode("MD08_C3_APPROVAL_SCOPE_INVALID")
@@ -184,7 +193,7 @@ def main(argv: list[str] | None = None) -> int:
         run_budget = validate_run_budget(float(budget_raw))
         deadline = started + run_budget
         host_deadline_raw = os.environ.get(ENV_HOST_DEADLINE_MONOTONIC, "").strip()
-        if synth == "yes" and relay_probe != "yes":
+        if synth == "yes" and relay_probe != "yes" and protocol != "yes":
             if host_deadline_raw:
                 raise OneshotError("MD08_C5C2_SYNTHETIC_HOST_DEADLINE_FORBIDDEN")
         else:
@@ -233,7 +242,12 @@ def main(argv: list[str] | None = None) -> int:
                                    deadline=min(deadline, time.monotonic() + 5.0))
             print(PROBE_MARKER)
 
-        if synth == "yes":
+        if protocol == "yes":
+            # Host fixture issued the exact DB scope under durable pending.
+            # Never replace job/attempt in PID1.
+            verify_seeded_job(approval, wall=wall)
+            print("MD08C4B_STATUS=F4B1_SEEDED_JOB_BOUND")
+        elif synth == "yes":
             _prepare_synthetic_job(
                 approval=approval, wall=wall, run_budget=run_budget,
             )
@@ -274,8 +288,14 @@ def main(argv: list[str] | None = None) -> int:
         ]
         if instrument:
             child_args.extend(["--instrument", instrument])
+        if protocol == "yes":
+            if instrument != DEFAULT_SYNTHETIC_INSTRUMENT:
+                raise RuntimeErrorCode("MD08_F4B1_INSTRUMENT_DENIED")
+            child_argv = [sys.executable, "-m", "app.md08_c5f4b_protocol", approval.approval_id]
+        else:
+            child_argv = worker_argv_for_command(*child_args)
         result = run_isolated_worker(
-            worker_argv_for_command(*child_args),
+            child_argv,
             hard_timeout_seconds=timeout,
             env=env,
             pass_fds=(channel.read_fd,),
