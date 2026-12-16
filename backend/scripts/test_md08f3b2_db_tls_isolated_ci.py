@@ -97,7 +97,7 @@ def free_port():
 
 
 def psql(cid, port, command):
-    return run(["docker", "exec", "-i", cid, "psql", "-X", "-qAt",
+    return run(["docker", "exec", "-i", cid, "psql", "-X", "-w", "-qAt",
                 "-v", "ON_ERROR_STOP=1", "-h", "/var/run/postgresql",
                 "-p", str(port), "-U", "postgres", "-d", DB_NAME],
                input=command)
@@ -198,6 +198,37 @@ def worker_roundtrip(root, client, port, *, source="127.0.0.1", allowed=True):
     directory.rmdir()
 
 
+def fixture_state(cid):
+    # Fixed projection; never inspect environment, command or mounts.
+    return run(["docker", "inspect", "--format",
+                "{{.State.Status}} {{.State.ExitCode}}", cid], timeout=5)
+
+
+def report_startup_failure(cid):
+    # Keep raw logs private. Classify only known startup errors; never emit
+    # arbitrary SQL, passwords, certificate contents or container config.
+    state = fixture_state(cid)
+    status, code = state.split()
+    if status not in ("created", "running", "restarting", "exited", "dead", "paused", "removing"):
+        status = "unknown"
+    if not code.isdecimal():
+        code = "unknown"
+    print("MD08_F3B2_STARTUP_STATE=" + status + ":" + code, flush=True)
+    logs = subprocess.run(["docker", "logs", "--tail", "100", cid],
+                          capture_output=True, text=True, timeout=10)
+    data = (logs.stdout + logs.stderr).lower()
+    categories = {
+        "PASSWORD_MISSING": ("superuser password is not specified", "database is uninitialized and superuser password"),
+        "TLS_KEY": ("could not load private key", "private key file", "could not load server certificate"),
+        "HBA": ("could not load pg_hba.conf", "invalid authentication method", "invalid connection type"),
+        "BIND": ("address already in use", "could not bind", "could not create any tcp/ip sockets"),
+        "FILES": ("permission denied", "no such file or directory"),
+    }
+    matches = [key for key, phrases in categories.items()
+               if any(phrase in data for phrase in phrases)]
+    print("MD08_F3B2_STARTUP_CLASS=" + ("+".join(matches) or "UNCLASSIFIED"), flush=True)
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="md08-tls-") as tmp:
         root = Path(tmp)
@@ -214,8 +245,9 @@ def main():
         try:
             # A separate container, not the existing service. Host networking
             # is CI-only to observe exact loopback source and test IPv6 denial.
-            # Listen only on loopback. --rm removes its anonymous PGDATA volume.
-            cid = run(["docker", "run", "--detach", "--rm", "--pull", "never",
+            # Retain stopped fixture until diagnosis; finally removes only
+            # this labeled container and its anonymous PGDATA volume.
+            cid = run(["docker", "run", "--detach", "--pull", "never",
                        "--name", name, "--network", "host",
                        "--label", "foliosentry.fixture="+name,
                        "--mount", f"type=bind,src={server},dst=/fixture,readonly",
@@ -230,7 +262,7 @@ def main():
                        '-c ssl_cert_file=/tmp/md08-server/server.crt '
                        '-c ssl_key_file=/tmp/md08-server/server.key '
                        '-c hba_file=/tmp/md08-server/pg_hba.conf '
-                       '-c password_encryption=scram-sha-256'])
+                       '-c password_encryption=scram-sha-256'], env=env)
             assert len(cid) == 64
             # Wait until the final TCP server is running, not initdb's local
             # temporary server. Probe the fixture's local psql afterwards.
@@ -240,7 +272,10 @@ def main():
                     with socket.create_connection(("127.0.0.1", port), timeout=0.5):
                         break
                 except OSError:
-                    assert time.monotonic() < until, "fixture startup timeout"
+                    state = fixture_state(cid)
+                    if state.split()[0] in ("exited", "dead") or time.monotonic() >= until:
+                        report_startup_failure(cid)
+                        raise RuntimeError("MD08_F3B2_FIXTURE_STARTUP_FAILED") from None
                     time.sleep(0.2)
             facts = psql(cid, port, "SELECT current_database(), current_user, current_setting('ssl');")
             assert facts == DB_NAME+"|postgres|on"
@@ -264,7 +299,7 @@ def main():
             denied({**good, "hostaddr": "::1"}, "pg_hba.conf rejects connection")
             denied({**good, "replication": "true"}, "pg_hba.conf rejects connection")
             local = subprocess.run(
-                ["docker", "exec", cid, "psql", "-X", "-h", "/var/run/postgresql",
+                ["docker", "exec", cid, "psql", "-X", "-w", "-h", "/var/run/postgresql",
                  "-p", str(port), "-U", WORKER_ROLE, "-d", DB_NAME, "-c", "SELECT 1"],
                 capture_output=True, text=True, timeout=10)
             assert local.returncode != 0 and "pg_hba.conf rejects connection" in local.stderr
