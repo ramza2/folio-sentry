@@ -19,7 +19,7 @@ base=b7cc604858cf3bbff35167f1a553be01a1399e83
 [[ "$(git cat-file -t "$target" 2>/dev/null)" == commit ]] || fail TARGET_NOT_AVAILABLE
 git merge-base --is-ancestor "$base" "$target" || fail TARGET_NOT_DESCENDANT
 sql_path=scripts/md08f3b3-db-inventory.sql
-sql_blob=6bdd34a66eb386a1bf5c4e30cf19e2fd04cdecb4
+sql_blob=c06624443b64c90fedab213dfb53fbff6a1dc946
 [[ "$(git rev-parse "$target:$sql_path")" == "$sql_blob" ]] || fail SQL_BLOB_MISMATCH
 
 d() { timeout 15s env -u DOCKER_HOST -u DOCKER_CONTEXT /usr/bin/docker --host unix:///var/run/docker.sock "$@"; }
