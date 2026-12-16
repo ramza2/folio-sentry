@@ -64,3 +64,17 @@ def test_watchdog_rejects_protocol_without_real_synthetic_supervision(
             image_id="sha256:"+"a"*64,expected_revision="b"*40,run_id="c"*32,
             synthetic_relays=synthetic_relays,protocol_fixture=hooks,
             runner=untouched if custom_runner else watchdog._local_run)
+
+
+@pytest.mark.parametrize("fault",[True,1,"yes",None])
+def test_boundary_fault_requires_explicit_hosted_opt_in(ci_flags,monkeypatch,fault):
+    monkeypatch.delenv(protocol.ENV_BOUNDARY_TEST,raising=False)
+    def untouched(*args,**kwargs):
+        raise AssertionError("registry or fixture must not be reached")
+    monkeypatch.setattr(watchdog,"_registry_root",untouched)
+    hooks=protocol.HostedProtocolFixture(untouched,untouched,untouched,untouched,
+                                         progress_fault=fault)
+    with pytest.raises(OneshotError,match="MD08_F4B1_FIXTURE_FORBIDDEN"):
+        watchdog.execute_supervised_synthetic(parent=Path("/unused"),
+            image_id="sha256:"+"a"*64,expected_revision="b"*40,run_id="c"*32,
+            synthetic_relays=True,protocol_fixture=hooks)
