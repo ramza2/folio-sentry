@@ -8,6 +8,7 @@ AF_UNIX stream may be returned. Do not expose the factory to client data.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import errno
 import math
 import os
 from pathlib import Path
@@ -82,6 +83,36 @@ def _peer_uid(conn: socket.socket) -> int:
     return uid
 
 
+def _stream_error(phase: str, exc: OSError) -> RelayError:
+    # Preserve existing public error contract. Internal diagnostics carry
+    # only a fixed stage and numeric errno, never data or exception text.
+    error = RelayError("MD08_F2A_STREAM_FAILED")
+    error.phase = phase
+    error.socket_errno = exc.errno if type(exc.errno) is int else None
+    return error
+
+
+def _shutdown_write(conn: socket.socket, *, buffers_empty: bool) -> None:
+    """Propagate FIN, allowing only a provably completed TCP terminal EOF.
+
+    Linux can return ENOTCONN when both TCP directions have already ended.
+    This is not permission to ignore reset, EPIPE, pending bytes or a live
+    peer. The call site has already observed the opposite direction's EOF.
+    """
+    try:
+        conn.shutdown(socket.SHUT_WR)
+    except OSError as exc:
+        if (exc.errno == errno.ENOTCONN and conn.family == socket.AF_INET
+                and buffers_empty):
+            try:
+                if (conn.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0
+                        and conn.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""):
+                    return
+            except OSError as probe:
+                raise _stream_error("shutdown_probe", probe) from None
+        raise _stream_error("shutdown", exc) from None
+
+
 def _pump(client: socket.socket, upstream: socket.socket, *, deadline: float,
           limits: RelayLimits, remaining_bytes: int) -> RelayResult:
     """Two bounded buffers; propagate half-close only after queued bytes drain."""
@@ -94,11 +125,23 @@ def _pump(client: socket.socket, upstream: socket.socket, *, deadline: float,
     for conn in sockets:
         conn.setblocking(False)
 
+    def annotate(error: RelayError, side: int | None) -> RelayError:
+        # Diagnostic metadata only; no payload, addresses, TLS keys or SQL.
+        error.stream_side = ("client", "upstream")[side] if side is not None else "both"
+        error.stream_eof = tuple(eof)
+        error.stream_fin = tuple(shut)
+        error.stream_pending = tuple(len(buf) for buf in buffers)
+        error.stream_bytes = tuple(counts)
+        return error
+
     while True:
         _remaining(deadline)
         for i in range(2):
             if eof[i] and not buffers[i] and not shut[i]:
-                sockets[1-i].shutdown(socket.SHUT_WR)
+                try:
+                    _shutdown_write(sockets[1-i], buffers_empty=not any(buffers))
+                except RelayError as exc:
+                    raise annotate(exc, 1-i) from None
                 shut[i] = True
         if all(shut):
             return RelayResult(*counts)
@@ -107,9 +150,12 @@ def _pump(client: socket.socket, upstream: socket.socket, *, deadline: float,
             raise RelayError("MD08_F2A_IDLE_TIMEOUT")
         reads = [sockets[i] for i in range(2) if not eof[i] and not buffers[i]]
         writes = [sockets[1-i] for i in range(2) if buffers[i]]
-        readable, writable, _ = select.select(
-            reads, writes, [], min(_remaining(deadline), idle_left),
-        )
+        try:
+            readable, writable, _ = select.select(
+                reads, writes, [], min(_remaining(deadline), idle_left),
+            )
+        except OSError as exc:
+            raise annotate(_stream_error("select", exc), None) from None
         for i in range(2):
             _remaining(deadline)
             if sockets[i] in readable:
@@ -117,6 +163,8 @@ def _pump(client: socket.socket, upstream: socket.socket, *, deadline: float,
                     data = sockets[i].recv(min(CHUNK_BYTES, remaining_bytes - sum(counts) + 1))
                 except BlockingIOError:
                     continue
+                except OSError as exc:
+                    raise annotate(_stream_error("recv", exc), i) from None
                 if not data:
                     eof[i] = True
                 else:
@@ -130,6 +178,8 @@ def _pump(client: socket.socket, upstream: socket.socket, *, deadline: float,
                     sent = sockets[1-i].send(buffers[i])
                 except BlockingIOError:
                     continue
+                except OSError as exc:
+                    raise annotate(_stream_error("send", exc), 1-i) from None
                 if sent <= 0:
                     raise RelayError("MD08_F2A_STREAM_FAILED")
                 del buffers[i][:sent]
