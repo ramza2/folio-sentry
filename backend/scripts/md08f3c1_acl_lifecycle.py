@@ -39,6 +39,28 @@ BEGIN
        OR EXISTS (SELECT 1 FROM pg_default_acl) THEN
         RAISE EXCEPTION 'F3C1_BASELINE_DRIFT';
     END IF;
+    -- Match the material F3B3 ACL baseline; do not tighten broad PUBLIC
+    -- permissions merely to make the writer checks succeed.
+    IF (SELECT array_agg(a.privilege_type ORDER BY a.privilege_type)
+        FROM pg_database d
+        CROSS JOIN LATERAL aclexplode(coalesce(d.datacl,acldefault('d',d.datdba))) a
+        WHERE d.datname=current_database() AND a.grantee=0)
+        IS DISTINCT FROM ARRAY['CONNECT','TEMPORARY']::text[]
+       OR (SELECT array_agg(a.privilege_type ORDER BY a.privilege_type)
+        FROM pg_namespace n
+        CROSS JOIN LATERAL aclexplode(coalesce(n.nspacl,acldefault('n',n.nspowner))) a
+        WHERE n.nspname='public' AND a.grantee=0)
+        IS DISTINCT FROM ARRAY['USAGE']::text[]
+       OR EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+          CROSS JOIN LATERAL aclexplode(coalesce(c.relacl,acldefault(
+            CASE WHEN c.relkind='S' THEN 's' ELSE 'r' END::"char",c.relowner))) a
+          WHERE n.nspname='public' AND c.relkind IN ('r','p','v','m','f','S') AND a.grantee=0)
+       OR EXISTS (SELECT 1 FROM pg_attribute c JOIN pg_class t ON t.oid=c.attrelid
+          JOIN pg_namespace n ON n.oid=t.relnamespace
+          CROSS JOIN LATERAL aclexplode(c.attacl) a
+          WHERE n.nspname='public' AND c.attnum>0 AND NOT c.attisdropped AND a.grantee=0) THEN
+        RAISE EXCEPTION 'F3C1_PUBLIC_ACL_DRIFT';
+    END IF;
     -- Exactly the two known invoker trigger routines, with implicit or
     -- equivalent owner/PUBLIC ACL. No other grantee or grant option.
     IF (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
