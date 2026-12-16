@@ -26,6 +26,10 @@ from app.md08_c5f2a_unix_relay import RelayLimits
 from app.md08_c5f2c2_restricted_db import WORKER_ROLE
 from app.md08_c5f2d4_worker_db import DB_NAME
 from app.price_repository import PriceBarStorageError
+from md08f3b2_terminal_evidence import (
+    ACCEPTED_CI_TERMINATIONS, CLEAN_EOF, VERIFIED_TERMINAL_RESET,
+    classify_terminal,
+)
 
 # Run before any Docker command, file creation or database connection.
 tls.require_tls_fixture()
@@ -133,7 +137,8 @@ def worker_roundtrip(root, client, port, *, source="127.0.0.1", allowed=True):
                                   limits=RelayLimits(max_connections=1, idle_seconds=5))
     results, errors, dials = [], [], []
     closing = threading.Event()
-    evidence = {"backend_pid": None, "sql_verified": False}
+    evidence = {"backend_pid": None, "sql_verified": False,
+                "worker_close_completed": False}
 
     def dial(_pin, limit):
         dials.append(1)
@@ -203,6 +208,7 @@ def worker_roundtrip(root, client, port, *, source="127.0.0.1", allowed=True):
                         # SQL and rollback; no credential or query tracing.
                         conn.pgconn.trace(trace.fileno())
                         closing.set()
+                    evidence["worker_close_completed"] = True
                 except PriceBarStorageError as exc:
                     if allowed:
                         raise
@@ -214,7 +220,7 @@ def worker_roundtrip(root, client, port, *, source="127.0.0.1", allowed=True):
                     terminal_trace = trace.read(4097)
                     assert len(terminal_trace) <= 4096
                     evidence["terminate_traced"] = bool(
-                        re.search(rb"\bF\s+4\s+Terminate\b", terminal_trace)
+                        len(re.findall(rb"\bF\s+4\s+Terminate\b", terminal_trace)) == 1
                     )
                     print("MD08_F3B2_LIBPQ_TERMINATE_OBSERVED="
                           + str(evidence["terminate_traced"]), flush=True)
@@ -222,14 +228,23 @@ def worker_roundtrip(root, client, port, *, source="127.0.0.1", allowed=True):
                 args = connect.call_args.kwargs
                 assert args["sslmode"] == "verify-full" and args["channel_binding"] == "require"
                 assert args["hostaddr"] == "127.0.0.1" and args["host"] == tls.TLS_HOST
+                assert args["gssencmode"] == "disable" and args["sslnegotiation"] == "postgres"
+                assert args["dbname"] == DB_NAME and args["user"] == WORKER_ROLE
+                assert args["passfile"] == "/dev/null"
+                assert args["sslrootcert"] == str(client / tls.CA_NAME)
+                assert args["connect_timeout"] == 2
+                evidence["fixed_connection_policy"] = True
+                evidence["connect_calls"] = connect.call_count
             assert not thread.is_alive()
+            evidence["relay_thread_stopped"] = not thread.is_alive()
             assert len(dials) == 1
+            evidence["relay_dials"] = len(dials)
             if allowed:
                 if not errors and len(results) == 1:
                     assert results[0].client_bytes > 0 and results[0].upstream_bytes > 0
                 else:
-                    # Defer this failure until after independent negative cases
-                    # and session census, not a conversion of FAIL to PASS.
+                    # Preserve the raw failed stream. Classify only after all
+                    # independent controls and cleanup evidence are available.
                     print("MD08_F3B2_FIXED_RELAY_TERMINATION="
                           + json.dumps(errors, sort_keys=True), flush=True)
             # Failure paths must also end the worker session. The fixture
@@ -238,12 +253,18 @@ def worker_roundtrip(root, client, port, *, source="127.0.0.1", allowed=True):
             try:
                 obj.serve_one()
             except relay.RelayError as exc:
-                assert str(exc) in ("MD08_F2A_CONNECTION_LIMIT", "MD08_F2A_RELAY_UNAVAILABLE")
+                expected = ("MD08_F2A_RELAY_UNAVAILABLE" if errors
+                            else "MD08_F2A_CONNECTION_LIMIT")
+                assert str(exc) == expected
+                evidence["reconnect_denied"] = True
             else:
                 raise AssertionError("second relay connection permitted")
         assert not obj.path.exists()
     directory.rmdir()
+    evidence["socket_removed"] = not obj.path.exists() and not directory.exists()
+    evidence["within_deadline"] = time.monotonic() < deadline
     evidence["relay_clean"] = not errors and len(results) == 1
+    evidence["relay_result_count"] = len(results)
     evidence["relay_errors"] = errors
     return evidence
 
@@ -255,7 +276,7 @@ def assert_worker_sessions_gone(cid, port):
     while True:
         if psql(cid, port, "SELECT count(*) FROM pg_stat_activity "
                 "WHERE usename='folio_md08_writer';") == "0":
-            return
+            return 0
         if time.monotonic() >= until:
             raise AssertionError("MD08_F3B2_WRITER_SESSION_REMAINS")
         time.sleep(0.1)
@@ -422,22 +443,22 @@ def main():
             good = direct_params(port, ca, password)
             evidence = worker_roundtrip(root, client, port)
             assert evidence["sql_verified"]
-            assert_worker_sessions_gone(cid, port)
-            report_worker_disconnect(cid, evidence)
+            evidence["writer_sessions_remaining"] = assert_worker_sessions_gone(cid, port)
+            evidence["server_disconnect_observed"] = report_worker_disconnect(cid, evidence)
             print("MD08_F3B2_TLS_SQL_VERIFIED=YES", flush=True)
             print("MD08_F3B2_WRITER_SESSIONS_REMAIN=0", flush=True)
-            if evidence["relay_clean"]:
-                print("FOLIOSENTRY_MD08F3B2_E2E_TLS_SCRAM_PASS", flush=True)
-            else:
-                print("MD08_F3B2_RELAY_TERMINATION=FAIL_DEFERRED", flush=True)
+            print("MD08_F3B2_RAW_RELAY_RESULT="
+                  + ("CLEAN_EOF" if evidence["relay_clean"] else "STREAM_FAILED"), flush=True)
 
             # Compare the same libpq close directly against the disposable
             # PostgreSQL endpoint, with no bridge/relay. This is a distinct
             # fixture control, never an alternative connection for the worker.
-            print("MD08_F3B2_DIRECT_CLOSE_CONTROL=" + direct_close_comparison(good), flush=True)
+            evidence["direct_close_control"] = direct_close_comparison(good)
+            print("MD08_F3B2_DIRECT_CLOSE_CONTROL=" + evidence["direct_close_control"], flush=True)
             assert_worker_sessions_gone(cid, port)
+            evidence["direct_close_no_extra_fin"] = direct_close_comparison(good, half_close=False)
             print("MD08_F3B2_DIRECT_CLOSE_NO_EXTRA_FIN="
-                  + direct_close_comparison(good, half_close=False), flush=True)
+                  + evidence["direct_close_no_extra_fin"], flush=True)
             assert_worker_sessions_gone(cid, port)
 
             # Existing DB and role, but not admitted by the HBA allow rule.
@@ -467,9 +488,16 @@ def main():
             worker_roundtrip(root, client, port, allowed=False)
             assert_worker_sessions_gone(cid, port)
             print("FOLIOSENTRY_MD08F3B2_CERT_AND_NO_FALLBACK_PASS", flush=True)
-            # Do not permit a successful overall CI for an abnormal positive
-            # transport close. The original strict gate is retained.
-            assert evidence["relay_clean"], "MD08_F3B2_RELAY_TERMINATION_HOLD"
+            # User-approved R6 CI-only contract. Do not mutate the relay
+            # result or infer a clean TCP/TLS shutdown from SQL success.
+            terminal = classify_terminal(evidence)
+            print("MD08_F3B2_TERMINAL_CLASS=" + terminal, flush=True)
+            assert terminal in ACCEPTED_CI_TERMINATIONS, "MD08_F3B2_RELAY_TERMINATION_HOLD"
+            if terminal == CLEAN_EOF:
+                print("FOLIOSENTRY_MD08F3B2_E2E_TLS_SCRAM_PASS", flush=True)
+            elif terminal == VERIFIED_TERMINAL_RESET:
+                print("FOLIOSENTRY_MD08F3B2_VERIFIED_TERMINAL_RESET", flush=True)
+            print("MD08_F3B2_CI_ADMISSION_ONLY=YES", flush=True)
         finally:
             # Select only this unique fixture; never touch the CI service.
             probe = subprocess.run(["docker", "inspect", "--format",
@@ -482,6 +510,7 @@ def main():
             gone = subprocess.run(["docker", "inspect", name],
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
             assert gone.returncode != 0
+    print("FOLIOSENTRY_MD08F3B2_CI_TERMINAL_CONTRACT_PASS", flush=True)
     print("FOLIOSENTRY_MD08F3B2_ISOLATED_TLS_HBA_PASS", flush=True)
 
 
