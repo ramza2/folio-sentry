@@ -19,7 +19,8 @@ from typing import Callable
 
 from app.md08_c5f2d3_protocol import FIXTURE_KEY, FIXTURE_SECRET, IsolatedWindowTlsTransport, require_time
 from app.md08_c5f3b2_db_tls import open_ci_tls_worker_connection, require_tls_fixture, _ca_identity
-from app.md08_c5f2d4_worker_db import DB_NAME, WORKER_ROLE
+from app.md08_c5f2d4_worker_db import DB_NAME
+from app.md08_c5f2c2_restricted_db import WORKER_ROLE
 from app.md08_c4b_oneshot import ENV_LINKED_SNAPSHOT_DIGEST, ENV_RUN_BUDGET_SECONDS, load_and_bind_linked_snapshot_for_worker
 from app.md08_c5c2_host_admission import ENV_HOST_DEADLINE_MONOTONIC, CLEANUP_RESERVE_SECONDS
 from app.md08_collector_runtime import (
@@ -46,7 +47,10 @@ class HostedProtocolFixture:
 
 
 def require_ci_protocol(*, worker=False):
-    require_tls_fixture()
+    try:
+        require_tls_fixture()
+    except Exception:
+        raise RuntimeErrorCode("MD08_F4B1_TLS_FIXTURE_REQUIRED") from None
     if (os.environ.get(ENV_PROTOCOL) != "yes"
             or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
             or os.environ.get("FOLIOSENTRY_MD08_NEW_TOKEN_ISSUE_ALLOWED") not in (None, "no")
