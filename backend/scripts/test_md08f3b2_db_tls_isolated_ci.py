@@ -103,10 +103,27 @@ def free_port():
 
 
 def psql(cid, port, command):
-    return run(["docker", "exec", "-i", cid, "psql", "-X", "-w", "-qAt",
-                "-v", "ON_ERROR_STOP=1", "-h", "/var/run/postgresql",
-                "-p", str(port), "-U", "postgres", "-d", DB_NAME],
-               input=command)
+    result = subprocess.run(
+        ["docker", "exec", "-i", cid, "psql", "-X", "-w", "-qAt",
+         "-v", "ON_ERROR_STOP=1", "-h", "/var/run/postgresql",
+         "-p", str(port), "-U", "postgres", "-d", DB_NAME],
+        input=command, capture_output=True, text=True, timeout=30, check=False)
+    if result.returncode:
+        # A bounded fixed-code diagnosis, not raw stderr or SQL.
+        diagnostic = result.stderr.lower()
+        categories = (
+            ("NOT_READY", ("database system is starting up", "database system is shutting down",
+                           "not yet accepting connections")),
+            ("SOCKET", ("no such file or directory", "connection refused")),
+            ("AUTH", ("authentication failed", "pg_hba.conf rejects", "no pg_hba.conf entry")),
+            ("DB_ROLE", ("does not exist", "not permitted to log in")),
+            ("CONTAINER", ("is not running", "no such container", "oci runtime exec failed")),
+        )
+        kind = next((key for key, phrases in categories
+                     if any(phrase in diagnostic for phrase in phrases)), "UNCLASSIFIED")
+        print("MD08_F3B2_PSQL_FAILURE_CLASS=" + kind, flush=True)
+        raise RuntimeError("MD08_F3B2_FIXTURE_COMMAND_FAILED:docker")
+    return result.stdout.strip()
 
 
 def direct_params(port, ca, password):
