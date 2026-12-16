@@ -246,9 +246,12 @@ def verify_scope(c,r,m,root):
     db=c["db"]
     state=read(root/"progress"/STATE_FILE)
     progress=state["instruments"][KEY]
-    need(state["job"]["job_id"]==r["job_id"] and progress["current_attempt_id"]==r["attempt_id"]
+    need(state["job"]["job_id"]==r["job_id"] and state["job"]["approval_id"]==b1.APPROVAL_ID
+         and progress["job_id"]==r["job_id"] and progress["current_attempt_id"]==r["attempt_id"]
          and progress["http_intent_attempt_id"]==r["attempt_id"]
          and progress["http_intent_phase"]=="REQUEST_ATTEMPTED"
+         and progress["http_intent_window_index"]==0
+         and progress["unchanged_count"]==0
          and progress["next_window_index"]==progress["windows_done"]==progress["inserted_count"]==0
          and state["instruments"]["US:AAPL"]["windows_done"]==0,"F4C1_PROGRESS_MISMATCH")
     # Scope is read, not inferred from mere role presence.
@@ -324,6 +327,8 @@ def recover(path,*,unavailable=False,probe_only=False):
              "F4C1_WORKER_REMAINS")
         need(not dcall(["ps","-a","--no-trunc","--filter","label="+LABEL_RUN_ID+"="+c["run_id"],
                        "--format","{{.ID}}"],until).strip(),"F4C1_RUN_REMAINS")
+        need(not dcall(["ps","-a","--no-trunc","--filter","label="+LABEL_PROJECT+"=oneshot",
+                       "--format","{{.ID}}"],until).strip(),"F4C1_ONESHOT_RESIDUAL_HOLD")
         verify_db(c,pin)
         b1.f4a.fence(c["db"],(m["backend_pid"],m["backend_identity"]))
         need(b1.f4a.credential_clear(c["db"]),"F4C1_CREDENTIAL_REMAINS")
@@ -363,7 +368,7 @@ def recover(path,*,unavailable=False,probe_only=False):
 def blocked_retry(path):
     c,_=config(path)
     registry=path.parent/"registry"
-    parent=path.parent/"new-run"
+    parent=path.parent/("new-run-"+secrets.token_hex(4))
     parent.mkdir(mode=0o700)
     with patch.object(b1.watchdog,"_registry_root",lambda:registry), \
          patch.object(b1.watchdog,"_execute_supervised_synthetic",
@@ -444,8 +449,16 @@ def case_run(phase):
                      "F4C1_RECOVERY_PROCESS_RC")
                 need(expected_code in result.stdout.splitlines(),"F4C1_RECOVERY_MARKER_MISSING")
                 print(expected_code,flush=True)
+            invoke("retry","F4C1_FRESH_RUN_BLOCKED=YES")
             if phase=="before_commit":
                 invoke("unavailable","F4C1_HOLD=F4C1_DOCKER_ACCESS_HOLD")
+                need(b1.f4a.running(cid) and
+                     b1.q(db,"SELECT rolcanlogin FROM pg_roles WHERE rolname='folio_md08_writer';")=="t"
+                     and b1.q(db,"SELECT count(*) FROM md08_restricted.approved_window;")=="1",
+                     "F4C1_DAEMON_PROBE_MUTATED_RESOURCES")
+                need((sha(pending),sha(root/"progress"/STATE_FILE),sha(root/"kis-shared"/"kis-shared-state.json"))==old,
+                     "F4C1_DAEMON_PROBE_MUTATED_INTENT")
+                facts(c,root,pin)
                 # Real target name drift on this exact owned disposable
                 # container. Recovery sees actual inspect mismatch, not a fake.
                 b1.docker("rename",cid,p["name"]+"-drift")
