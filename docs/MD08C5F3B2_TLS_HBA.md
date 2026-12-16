@@ -56,3 +56,22 @@ source IP, cert, role and effective ACL are F3B3 inventory inputs. F3C
 requires separately approved install/revoke/rollback plan. No new
 production credentials, no KIS calls, no migrations/deployment. Existing
 MD06 tests remain selected by CI impact gate. Hosted CI not run at authoring.
+
+## R1/R2 CI correction history
+
+- CI #522: fixture startup timeout; R1 passes the generated admin password
+  environment to Docker, retains the stopped fixture until fixed-category
+  diagnostics are recorded, and removes only that container and its volume.
+- CI #523: PostgreSQL startup, worker TLS session establishment and SQL
+  identity query reached; normal bridge exit failed with
+  MD08_F3B2_BRIDGE_FAILED. Exact socket errno was not retained.
+- R2 candidate: preserve a duplicate of the existing TCP descriptor while
+  libpq closes, then bounded half-close and terminal drain until EOF
+  (64 KiB maximum, 2s per read and existing absolute deadline). This avoids
+  a premature TCP close with late TLS terminal bytes; it is not a second
+  connection or acceptance of application data. Non-EOF, over-limit and
+  other socket errors fail closed. Bridge errors report fixed codes or
+  numeric errno only. Real loopback socket regressions cover empty, late,
+  limit and excessive terminal bytes. Local isolated helper reproduction
+  passed; full PostgreSQL/relay CI still required. No existing failed CI
+  evidence is replaced, and no HBA/TLS security check is relaxed.
