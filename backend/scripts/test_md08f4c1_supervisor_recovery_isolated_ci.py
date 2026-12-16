@@ -20,7 +20,7 @@ import time
 from unittest.mock import patch
 
 from app.md08_c5f4b_protocol import (
-    require_ci_protocol, HostedProtocolFixture, CRASH_MARKER, CRASH_PHASES, KEY,
+    require_ci_protocol, HostedProtocolFixture, CRASH_MARKER, CRASH_READY, CRASH_PHASES, KEY,
     ENV_CRASH_TEST,
 )
 require_ci_protocol()
@@ -217,9 +217,20 @@ def worker_identity(c,p,root,until,*,unavailable=None):
     return cid,status
 
 
+def read_boundary(root,phase):
+    # Readiness is written only AFTER the boundary's file/directory fsync.
+    # PID1 buffers child stdout until termination; a live log is not an ACK.
+    ready=read(root/"progress"/CRASH_READY)
+    marker=root/"progress"/CRASH_MARKER
+    m=read(marker)
+    need(ready=={"phase":phase,"boundary_sha256":sha(marker)}
+         and m.get("phase")==phase,"F4C1_DURABLE_BOUNDARY_UNPROVEN")
+    return m
+
+
 def facts(c,root,pin):
     r=read(root/"f4c1-resource-journal.json")
-    m=read(root/"progress"/CRASH_MARKER)
+    m=read_boundary(root,c["phase"])
     need(set(r)=={"job_id","attempt_id","day","baseline_data","directory_identity","files","db_pin"}
          and r["db_pin"]==asdict(pin) and set(r["files"])==set(NAMES),
          "F4C1_RESOURCE_JOURNAL_MISMATCH")
@@ -401,17 +412,17 @@ def case_run(phase):
                 need(proc.poll() is None and time.monotonic()<deadline,"F4C1_BOUNDARY_TIMEOUT")
                 try:
                     _,pending,p,root=journal_paths(path,c)
-                    m=read(root/"progress"/CRASH_MARKER)
+                    m=read_boundary(root,phase)
                 except (FileNotFoundError,json.JSONDecodeError):
                     time.sleep(.1)
                     continue
                 break
             cid,status=worker_identity(c,p,root,time.monotonic()+5)
             need(status=="running","F4C1_WORKER_NOT_RUNNING")
-            # Marker is printed only after file and directory fsync finish.
-            # Do not use partially published file existence as durability.
-            need(b1.docker("logs",cid,timeout=3).splitlines().count(
-                 "MD08C3_F4C1_CRASH_BOUNDARY=YES")==1,"F4C1_DURABLE_BOUNDARY_UNPROVEN")
+            # Re-read the exact digest-bound acknowledgement. Never replace
+            # it with existence-only or PID1's delayed stdout.
+            need(read_boundary(root,phase)==m,"F4C1_DURABLE_BOUNDARY_UNPROVEN")
+            print("F4C1_DURABLE_BOUNDARY_ACK="+phase,flush=True)
             r,m=facts(c,root,pin)
             # Before SIGKILL, real DB proves the transaction is open with
             # price_bar write lock, or the committed row is already visible.
