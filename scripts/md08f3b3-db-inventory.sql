@@ -153,7 +153,9 @@ ORDER BY p.oid;
 SELECT 'hba_summary' AS section, count(*) AS entries,
        count(*) FILTER (WHERE error IS NOT NULL) AS parse_errors,
        count(DISTINCT file_name) AS source_files,
-       current_setting('hba_file')=current_setting('data_directory')||'/pg_hba.conf' AS default_data_path
+       current_setting('hba_file')=current_setting('data_directory')||'/pg_hba.conf' AS default_data_path,
+       CASE WHEN current_setting('hba_file')='/var/lib/postgresql/data/pg_hba.conf'
+            THEN '/var/lib/postgresql/data/pg_hba.conf' ELSE 'CUSTOM_REVIEW_LOCALLY' END AS hba_path
 FROM pg_hba_file_rules;
 
 SELECT 'hba_order' AS section, rule_number, line_number,
@@ -167,6 +169,7 @@ SELECT 'hba_order' AS section, rule_number, line_number,
        CASE WHEN user_name=ARRAY['all'] THEN 'ALL'
             WHEN user_name=ARRAY['folio'] THEN 'FOLIO_ONLY'
             WHEN user_name=ARRAY['folio_md08_writer'] THEN 'WRITER_ONLY'
+            WHEN user_name=ARRAY['folio_md08_definer'] THEN 'DEFINER_ONLY'
             WHEN user_name && ARRAY['all','folio','folio_md08_writer','folio_md08_definer']
                  THEN 'MIXED' ELSE 'OTHER_OR_COMPLEX' END AS user_scope,
        CASE WHEN address IS NULL THEN 'LOCAL_OR_UNKNOWN'
@@ -189,6 +192,11 @@ SELECT 'tls_config' AS section, current_setting('ssl') AS ssl,
        'NOT_VERIFIED' AS certificate_validity,
        'NOT_VERIFIED' AS loaded_hba_equivalence;
 
+SELECT 'config_pending_restart' AS section, name, pending_restart
+FROM pg_settings WHERE name IN ('hba_file','ssl','ssl_cert_file','ssl_ca_file',
+    'ssl_min_protocol_version','ssl_max_protocol_version','listen_addresses','port')
+ORDER BY name;
+
 -- Point-in-time, scoped session counts; no SQL text, client hostname or user data.
 SELECT 'session_routes' AS section,
        CASE WHEN a.usename='folio' THEN 'FOLIO'
@@ -196,10 +204,13 @@ SELECT 'session_routes' AS section,
             WHEN a.usename='folio_md08_definer' THEN 'DEFINER' ELSE 'OTHER' END AS role_class,
        CASE WHEN a.client_addr IS NULL THEN 'LOCAL_UNIX'
             WHEN family(a.client_addr)=4 THEN 'TCP4' ELSE 'TCP6' END AS route,
-       coalesce(s.ssl,false) AS ssl, count(*) AS sessions
+       coalesce(s.ssl,false) AS ssl,
+       CASE WHEN a.usename IN ('folio','folio_md08_writer','folio_md08_definer')
+            THEN host(a.client_addr) ELSE NULL END AS scoped_peer_ip,
+       count(*) AS sessions
 FROM pg_stat_activity a LEFT JOIN pg_stat_ssl s ON s.pid=a.pid
 WHERE a.datname='folio' AND a.backend_type='client backend' AND a.pid<>pg_backend_pid()
-GROUP BY 2,3,4 ORDER BY 2,3,4;
+GROUP BY 2,3,4,5 ORDER BY 2,3,4,5;
 
 ROLLBACK;
 SELECT 'FOLIOSENTRY_MD08C5F3B3_SQL_INVENTORY_COMPLETE' AS marker;
