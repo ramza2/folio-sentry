@@ -104,3 +104,42 @@ def test_crash_phase_requires_exact_separate_hosted_opt_in(
         watchdog.execute_supervised_synthetic(parent=Path("/unused"),
             image_id="sha256:"+"a"*64,expected_revision="b"*40,run_id="c"*32,
             synthetic_relays=True,protocol_fixture=hooks)
+
+
+def test_crash_boundary_ack_binds_persisted_marker(tmp_path):
+    import hashlib
+    import json
+    payload={"phase":"before_commit","job_id":"fixture"}
+    protocol.publish_crash_boundary(tmp_path,payload)
+    marker=tmp_path/protocol.CRASH_MARKER
+    ready=tmp_path/protocol.CRASH_READY
+    assert json.loads(marker.read_text())==payload
+    assert json.loads(ready.read_text())=={
+        "phase":"before_commit",
+        "boundary_sha256":hashlib.sha256(marker.read_bytes()).hexdigest(),
+    }
+    assert marker.stat().st_mode & 0o777 == 0o600
+    assert ready.stat().st_mode & 0o777 == 0o600
+    # Existing records cannot be overwritten by a second publication.
+    with pytest.raises(FileExistsError):
+        protocol.publish_crash_boundary(tmp_path,{"phase":"after_commit"})
+    assert json.loads(marker.read_text())==payload
+
+
+def test_crash_boundary_ack_not_published_when_marker_write_fails(tmp_path,monkeypatch):
+    original=watchdog._write_once
+    calls=[]
+    def incomplete_write(path,payload):
+        calls.append(path.name)
+        if path.name==protocol.CRASH_MARKER:
+            # Even if the marker is visible, a failed write/fsync return
+            # cannot authorize publication of the acknowledgement.
+            path.write_text("{}")
+            raise OSError("synthetic fsync failure")
+        return original(path,payload)
+    monkeypatch.setattr(watchdog,"_write_once",incomplete_write)
+    with pytest.raises(OSError,match="synthetic fsync failure"):
+        protocol.publish_crash_boundary(tmp_path,{"phase":"before_commit"})
+    assert calls==[protocol.CRASH_MARKER]
+    assert (tmp_path/protocol.CRASH_MARKER).exists()
+    assert not (tmp_path/protocol.CRASH_READY).exists()
