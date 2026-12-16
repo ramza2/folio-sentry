@@ -69,12 +69,17 @@ def docker(*args, **kwargs):
     return run(DOCKER+list(args),**kwargs).stdout.strip()
 
 
+def sql(cid, statement, *, timeout=30):
+    return docker("exec","-i",cid,"env","-i",
+        "PATH=/usr/local/bin:/usr/bin:/bin",
+        "PGOPTIONS=-c statement_timeout=5000 -c lock_timeout=1000",
+        "psql","-X","-w","-qAt","-v","ON_ERROR_STOP=1",
+        "-h","/var/run/postgresql","-U","folio","-d",DB_NAME,
+        input=statement,timeout=timeout)
+
+
 def q(cid, statement):
-    return acl.value(cid,statement,db=DB_NAME)
-
-
-def sql(cid, statement, **kwargs):
-    return acl.sql(cid,statement,db=DB_NAME,**kwargs)
+    return sql(cid,statement)
 
 
 def fixed_lifecycle(statements):
@@ -170,11 +175,12 @@ def assert_worker_policy(cid, image, label, mounts):
     assert iid==image and uid==f"{os.geteuid()}:{os.getegid()}" and cwd=="/app"
     assert h["NetworkMode"]=="none" and h["ReadonlyRootfs"] is True
     assert not h["Privileged"] and not h["PortBindings"] and not h["PublishAllPorts"]
-    assert h["CapDrop"]==["ALL"] and "no-new-privileges" in h["SecurityOpt"]
-    assert h["RestartPolicy"]["Name"]=="no" and h["PidMode"]==""
+    assert h["CapDrop"]==["ALL"] and h["SecurityOpt"]==["no-new-privileges:true"]
+    assert h["RestartPolicy"]["Name"]=="no" and h["PidMode"]=="" and h["IpcMode"]!="host"
     assert h["PidsLimit"]==64 and h["Memory"]==256*1024*1024
     assert h["NanoCpus"]==1000000000
-    assert h.get("Init") in (None,False) and not h.get("Devices") and not h.get("DeviceRequests")
+    assert h.get("Init") is False and not h.get("Devices") and not h.get("DeviceRequests")
+    assert not h.get("CapAdd") and not h.get("DeviceCgroupRules")
     actual=json.loads(actual)
     binds={m["Destination"]:(m["Source"],m["RW"],m["Propagation"]) for m in actual if m["Type"]=="bind"}
     assert binds=={dst:(str(src),False,"rprivate") for src,dst in mounts}
@@ -254,7 +260,7 @@ def scenario(db, image, pin, gateway, root, ca, name, mode, baseline_data):
                             (ROOT/"scripts/md08f4a_fault_worker.py","/fixture-worker.py")]
                     args=["create","--name",label,"--label","foliosentry.fixture="+label,
                           "--network","none","--read-only","--cap-drop","ALL",
-                          "--security-opt","no-new-privileges","--restart","no",
+                          "--security-opt","no-new-privileges:true","--restart","no","--init=false",
                           "--user",f"{os.geteuid()}:{os.getegid()}",
                           "--pids-limit","64","--memory","256m","--cpus","1",
                           "--tmpfs","/tmp:rw,nosuid,nodev,noexec,size=16m",
@@ -321,7 +327,8 @@ def scenario(db, image, pin, gateway, root, ca, name, mode, baseline_data):
                     assert not thread.is_alive(),"F4A_RELAY_THREAD_REMAINS"
                 # No success classification of crash/reset/EOF. Only assert
                 # one bounded attempt, exact resource/session cleanup.
-                assert len(results)+len(errors)==1
+                assert len(results)+len(errors)==1 and obj._attempts==1
+                assert not errors or errors[0] in ("MD08_F2A_STREAM_FAILED","MD08_F2A_DEADLINE","MD08_F2A_IDLE_TIMEOUT")
                 print("F4A_RAW_RELAY_RESULT="+mode+":"+("CLEAN_EOF" if results else errors[0]),flush=True)
             assert not (directory/relay.DB_SOCKET_NAME).exists()
             fence(db,backend)
