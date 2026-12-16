@@ -1,6 +1,9 @@
 """No actual DB or sockets in offline F3B2 guard tests."""
 from pathlib import Path
+import socket
+import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -74,3 +77,72 @@ def test_ca_rejects_unsafe_file(tmp_path, fault):
         path.write_bytes(b"x"*32769)
     with pytest.raises(PriceBarStorageError, match="MD08_F3B2_CA_INVALID"):
         tls._ca_identity(path)
+
+
+class ClosingConnection:
+    """Model PQfinish closing its own descriptor, not the duplicated one."""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.pgconn = SimpleNamespace(socket=sock.fileno())
+        self.closed = False
+
+    def close(self):
+        self.sock.close()
+        self.closed = True
+
+
+@pytest.mark.parametrize("terminal_bytes", [b"", b"late TLS terminal record", b"x"*65536])
+def test_verified_close_drains_terminal_stream(terminal_bytes):
+    # Actual TCP sockets: peer sends terminal bytes only after observing FIN.
+    # The application descriptor is closed first, but its duplicate must
+    # continue to receive until clean EOF, without reconnecting.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        with socket.create_connection(listener.getsockname(), timeout=2) as client:
+            server, _ = listener.accept()
+            errors = []
+
+            def remote():
+                try:
+                    with server:
+                        server.settimeout(2)
+                        assert server.recv(1) == b""
+                        server.sendall(terminal_bytes)
+                        server.shutdown(socket.SHUT_WR)
+                except BaseException as exc:
+                    errors.append(exc)
+
+            thread = threading.Thread(target=remote, daemon=True)
+            thread.start()
+            conn = ClosingConnection(client)
+            try:
+                tls._close_verified_connection(conn, time.monotonic()+4)
+            finally:
+                thread.join(4)
+            assert conn.closed and not thread.is_alive() and not errors
+
+
+def test_verified_close_excess_terminal_data_fails():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        with socket.create_connection(listener.getsockname(), timeout=2) as client:
+            server, _ = listener.accept()
+
+            def remote():
+                with server:
+                    server.settimeout(2)
+                    assert server.recv(1) == b""
+                    server.sendall(b"x"*65537)
+
+            thread = threading.Thread(target=remote, daemon=True)
+            thread.start()
+            conn = ClosingConnection(client)
+            try:
+                with pytest.raises(PriceBarStorageError, match="MD08_F3B2_CLOSE_DRAIN_LIMIT"):
+                    tls._close_verified_connection(conn, time.monotonic()+4)
+            finally:
+                thread.join(4)
+            assert conn.closed and not thread.is_alive()
