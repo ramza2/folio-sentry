@@ -39,6 +39,7 @@ def run(args, *, input=None, env=None, timeout=30, check=True):
         # Only known fixed diagnostic classes, never echo SQL or raw errors.
         known = ("F3C1_FIXTURE_IDENTITY_DENIED", "F3C1_BASELINE_DRIFT",
                  "F3C1_PUBLIC_ROUTINE_DRIFT", "F3C1_PROTECTED_TRIGGER_DRIFT",
+                 "F3C1_PUBLIC_ACL_DRIFT",
                  "F3C1_REVOKE_PRECONDITION_DENIED", "permission denied",
                  "division by zero", "syntax error", "does not exist")
         category = next((k for k in known if k in p.stderr), "UNCLASSIFIED")
@@ -152,7 +153,8 @@ def installed(cid):
     assert value(cid, """
         SELECT count(*)=2 FROM pg_roles WHERE rolname IN ('folio_md08_writer','folio_md08_definer')
         AND NOT rolcanlogin AND NOT rolsuper AND NOT rolinherit AND NOT rolcreatedb
-        AND NOT rolcreaterole AND NOT rolreplication AND NOT rolbypassrls;
+        AND NOT rolcreaterole AND NOT rolreplication AND NOT rolbypassrls
+        AND (rolname<>'folio_md08_writer' OR rolconnlimit=1);
     """) == "t"
     assert value(cid, """
         SELECT count(*)=0 FROM pg_auth_members WHERE member IN
@@ -237,6 +239,9 @@ def main():
         sql(cid,"CREATE FUNCTION public.f3c1_unexpected() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;")
         denied(cid,transaction(INSTALL),"F3C1_PUBLIC_ROUTINE_DRIFT")
         sql(cid,"DROP FUNCTION public.f3c1_unexpected();")
+        sql(cid,"GRANT SELECT ON public.auth_owner TO PUBLIC;")
+        denied(cid,transaction(INSTALL),"F3C1_PUBLIC_ACL_DRIFT")
+        sql(cid,"REVOKE SELECT ON public.auth_owner FROM PUBLIC;")
         assert value(cid,SNAPSHOT)==baseline
         sql(cid,"UPDATE public.alembic_version SET version_num='wrong_fixture_revision';")
         denied(cid,transaction(INSTALL),"F3C1_FIXTURE_IDENTITY_DENIED")
