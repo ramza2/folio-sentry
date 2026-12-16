@@ -389,6 +389,16 @@ jobs:
           python -m pip install -e ".[dev]"
           python scripts/test_md08f3c3_integrated_recovery_isolated_ci.py
 
+      - name: MD08C5-F4A actual Docker worker and pinned TLS relay fault lifecycle
+        env:
+          FOLIOSENTRY_MD08F2C2_ISOLATED_DB_TEST: "yes"
+          FOLIOSENTRY_MD08F2D3_ISOLATED_PROTOCOL_TEST: "yes"
+          FOLIOSENTRY_MD08_C3_SYNTHETIC_INTEGRATION: "yes"
+          FOLIOSENTRY_MD08F3B2_ISOLATED_TLS_TEST: "yes"
+          FOLIOSENTRY_MD08F3C1_ISOLATED_LIFECYCLE_TEST: "yes"
+          FOLIOSENTRY_MD08F4A_ISOLATED_LIFECYCLE_TEST: "yes"
+        run: python scripts/test_md08f4a_docker_fault_isolated_ci.py
+
       - name: MD06 R4C2 additive conflict audit schema and isolated resolution
         env:
           FOLIOSENTRY_MD06_R4C2_ISOLATED_DB_TEST: "yes"
