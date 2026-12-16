@@ -101,3 +101,34 @@ MD06 tests remain selected by CI impact gate. Hosted CI not run at authoring.
   Full hosted CI and the HBA rejection matrix remain mandatory.
 - Prior CI #522/#523/#526 failure evidence retained. No deployment,
   production DB/HBA change, KIS call or live activation.
+
+
+## R4 — isolate actual reset; retain fail-closed acceptance
+
+- CI #531 at e7b143110de26fe6dea754c5f1e2fec2d8afb0ad failed with
+  MD08_F2A_STREAM_FAILED, recv, errno 104 (ECONNRESET). The R3 ENOTCONN
+  hypothesis is not the reported error. No reset-to-EOF conversion.
+- PostgreSQL protocol specifies frontend Terminate followed by closing the
+  connection (https://www.postgresql.org/docs/17/protocol-flow.html).
+  A historical report of TLS close-related TCP RST exists
+  (https://www.postgresql.org/message-id/20190427105513.nqwaetx23t4j4kj6%40hjp.at).
+  Neither establishes the cause of the current PG17 fixture failure.
+- Capture only side, stage, errno, EOF/FIN flags, pending/count bytes and
+  whether verified SQL rollback completed before close was initiated.
+  Observe frontend Terminate via a temporary libpq trace enabled only after
+  successful auth/query/rollback; emit only the boolean, not trace contents.
+  Correlate the exact backend PID with the disposable server disconnection
+  log, and assert zero writer sessions. Server disconnection is not proof
+  of clean transport or transaction success.
+- Compare direct libpq TLS termination using the same disposable PG
+  instance and close helper. This is a separate read-only control, not a
+  worker retry, fallback, or production route. Continue HBA/certificate
+  checks after a positive connection's relay-only terminal failure if all
+  earlier identity and cleanup assertions passed. The final strict gate
+  still fails for any abnormal positive relay outcome. No overall PASS
+  marker is emitted on HOLD. Other assertion failures remain hard failures.
+- Added actual loopback RST regression for the new metadata and unchanged
+  failure verdict. Full repository/PG17 validation awaits hosted CI.
+- Production code activation, HBA, DB, KIS, credential and deployment
+  boundaries remain unchanged. R4 is a diagnostic revision, not a claim
+  of corrected terminal transport or permission to merge an unsuccessful CI.
