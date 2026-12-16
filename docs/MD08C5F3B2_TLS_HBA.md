@@ -158,3 +158,51 @@ MD06 tests remain selected by CI impact gate. Hosted CI not run at authoring.
   but requires explicit approval and separately tested supervisor evidence;
   neither blanket ECONNRESET suppression nor PASS reclassification is
   implemented here. Full CI remains unverified. No operating changes.
+
+
+## R6 — explicitly approved isolated-CI termination contract
+
+User approved separating authenticated SQL completion from transport
+termination only in the disposable CI fixture, after reviewing R5 evidence.
+CI #539 at 21f35badcc12ce9ff74e28dfffcbcc1875619d60 supplied:
+Terminate traced once, exact server disconnect, zero writer sessions, upstream
+recv ECONNRESET after close started, client EOF and FIN, both pending buffers
+zero, direct close with and without extra FIN both ECONNRESET, HBA denial
+PASS and cert/no-fallback PASS. The R5 strict EOF gate still failed.
+All earlier failure evidence stays historical; no CI rerun is reported as
+a retroactive success.
+
+The new pure classifier under backend/scripts is not an app module and is
+not used in production worker, relay, collector or launcher. Its states are:
+- CLEAN_EOF: exactly one clean relay result and zero relay errors plus
+  successful SQL, Terminate, exact backend disconnect and cleanup evidence.
+- VERIFIED_TERMINAL_RESET: exactly one raw MD08_F2A_STREAM_FAILED error
+  with recv/upstream/ECONNRESET after verified SQL rollback and close start;
+  client EOF and propagated FIN true, upstream EOF/FIN false; both buffers
+  empty, positive bounded byte counts, zero clean relay results. Both
+  independent direct controls must reproduce errno ECONNRESET. In addition,
+  the exact backend disconnect must be observed, zero writer sessions,
+  completed worker close, stopped relay thread, owned socket and directory
+  removed, within deadline, fixed TLS connection policy, one physical
+  connect call and dial, second relay attempt denied. Missing or malformed
+  evidence is not admissible.
+- STREAM_FAILED: wrong phase/direction/errno, early reset, pending data or
+  inconsistent raw failure.
+- CLEANUP_FAILED: explicit failed cleanup or remaining writer sessions.
+- UNVERIFIED_TERMINATION: missing or contradictory observations.
+
+The raw relay error remains a failure and poisons the relay. A verified
+terminal reset is NOT clean TCP EOF, proof of graceful TLS close_notify,
+or proof of a committed transaction. This fixture verifies read-only SQL,
+identity and rollback. It is not an operational execution receipt. The
+strict negative matrix, direct controls, CA/SCRAM/hostname and connection
+limits, and container/volume cleanup stay mandatory. Any other failure
+remains CI FAIL. The old E2E_TLS_SCRAM_PASS marker remains clean-EOF-only;
+a reset emits FOLIOSENTRY_MD08F3B2_VERIFIED_TERMINAL_RESET instead, plus
+CI_ADMISSION_ONLY=YES. The aggregate CI contract PASS marker and the
+existing isolated TLS/HBA PASS marker are emitted only after the admitted
+classification, all negative cases and fixture cleanup complete.
+Offline tests reject missing fields, malformed values, wrong directions,
+early resets, pending data, conflicting clean results, missing controls,
+cleanup failures and retries. No actual KIS, Cursor, production DB/HBA,
+deployment, activation or approval to merge follows from this contract.
