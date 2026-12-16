@@ -34,7 +34,7 @@ from app.md08_c5f2a_unix_relay import RelayLimits, RelayError
 from app.md08_c5f2d3_protocol import FIXTURE_KEY,FIXTURE_TOKEN
 from app.md08_c4b_harness import APPROVAL_ID, QUIET, temporary_env
 from app.md08_c4b_oneshot import (
-    LABEL_PROJECT,LABEL_RUN_ID,LABEL_POLICY,POLICY_VERSION,OneshotError,
+    LABEL_PROJECT,LABEL_RUN_ID,LABEL_POLICY,POLICY_VERSION,OneshotError,estimate_run_budget_seconds,
 )
 from app.md08_c5c2_host_admission import validate_host_admission
 from app.md08_collector_runtime import build_ops_bundle,build_pilot_approval,create_pilot_job
@@ -81,7 +81,7 @@ class Fixture:
             changed={key:dict(val) for key,val in table.items()}
             changed[unit].update(ActiveState="active",SubState="running")
             try:
-                validate_host_admission(mounts=mounts,run_budget_seconds=75,
+                validate_host_admission(mounts=mounts,run_budget_seconds=estimate_run_budget_seconds(30),
                     show=lambda key:changed[key],wall_clock=lambda:now,
                     outer_deadline_monotonic=deadline)
             except OneshotError as exc:
@@ -300,6 +300,7 @@ class Fixture:
             reconnect_denied=True,fixed_connection_policy=True,connect_calls=1,relay_dials=self.dials,
             relay_clean=not errors and len(self.results["db"])==1,
             relay_result_count=len(self.results["db"]),relay_errors=errors)
+        print("F4B1_RAW_DB_RELAY_RESULT="+("CLEAN_EOF" if evidence["relay_clean"] else "STREAM_FAILED"),flush=True)
         print("F4B1_RAW_DB_RELAY="+json.dumps(errors,sort_keys=True),flush=True)
         if errors:
             params=tls_fixture.direct_params(5432,self.ca,self.password)
@@ -312,7 +313,8 @@ class Fixture:
         terminal=classify_terminal(evidence)
         print("F4B1_CI_TERMINAL_CLASS="+terminal,flush=True)
         print("F4B1_CI_ADMISSION_ONLY=YES",flush=True)
-        assert terminal in ACCEPTED_CI_TERMINATIONS,"F4B1_TERMINATION_HOLD"
+        if terminal not in ACCEPTED_CI_TERMINATIONS:
+            raise OneshotError("MD08_F4B1_TERMINATION_HOLD")
         print("FOLIOSENTRY_MD08C5F4B1_TERMINAL_EVIDENCE_PASS",flush=True)
         return True
 
@@ -334,6 +336,17 @@ class Fixture:
             self.stack.close()
             if self.credential:
                 f4a.fence(self.db,self.backend)
+                # A new direct TLS authentication with the revoked
+                # synthetic secret must fail. This is not a worker retry.
+                import psycopg
+                params=tls_fixture.direct_params(5432,self.ca,self.password)
+                params["hostaddr"]=self.pin.ipv4
+                try:
+                    with psycopg.connect(**params):
+                        raise AssertionError("F4B1_REVOKED_SECRET_ACCEPTED")
+                except psycopg.OperationalError as exc:
+                    assert any(x in str(exc).lower() for x in (
+                        "password authentication failed","is not permitted to log in"))
                 self.credential=False
             if self.directory is not None:
                 for name in ("worker-secret","server-ca.crt","kis-ca.crt"):
@@ -370,6 +383,7 @@ def main():
                        "--label","com.docker.compose.network=private",network)
             gateway=docker("network","inspect","--format","{{(index .IPAM.Config 0).Gateway}}",nid)
             assert db_relay._private_ip(gateway)
+            assert docker("network","inspect","--format","{{.Internal}}|{{.EnableIPv6}}",nid)=="true|false"
             server,client,_=tls_fixture.certificates(parent)
             (server/"pg_hba.conf").write_text("local all folio trust\nlocal all all reject\n"
                 "local replication all reject\n"
@@ -401,6 +415,8 @@ def main():
             iid,net_id,endpoint,address,prefix=raw.split("|")
             assert net_id==nid and address!=gateway
             pin=db_relay.DbEndpointPin(db,iid,nid,endpoint,address,int(prefix))
+            assert q(db,"SELECT current_database()||'|'||current_user||'|'||current_setting('ssl');")==DB_NAME+"|folio|on"
+            assert q(db,"SELECT count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL;")=="0"
             f4a.migrate(db)
             baseline=q(db,acl.SNAPSHOT)
             sql(db,f4a.fixed_lifecycle(f4a.INSTALL))
@@ -429,6 +445,8 @@ def main():
             sql(db,f4a.fixed_lifecycle(f4a.REMOVE))
             assert q(db,acl.ABSENT)=="t" and q(db,acl.SNAPSHOT)==baseline
             assert q(db,"SELECT count(*) FROM public.price_bar;")=="2"
+            assert db_relay.MD08_F2C1_LIVE_DB_RELAY_ACTIVATED is False
+            assert kis_relay.MD08_F2B2_LIVE_RELAY_ACTIVATED is False
             print("FOLIOSENTRY_MD08C5F4B1_WATCHDOG_PENDING_CLEANUP_PASS",flush=True)
         finally:
             # Use successful full-ID listing and exact run ownership. No
