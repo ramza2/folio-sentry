@@ -148,7 +148,8 @@ def actual_backend(address, db_cid):
                FOLIOSENTRY_AUTH_COOKIE_SECURE="true",
                FOLIOSENTRY_MD06_CONFLICT_REVIEW_ENABLED="yes",
                FOLIOSENTRY_MD06_CONFLICT_RESOLUTION_ENABLED="no",
-               PGPASSFILE="/dev/null",PGGSSENCMODE="disable")
+               PGPASSFILE="/dev/null",PGGSSENCMODE="disable",
+               PGOPTIONS="-c statement_timeout=5000 -c lock_timeout=1000")
     with patch.dict(os.environ,env,clear=True):
         from fastapi.testclient import TestClient
         from sqlalchemy import text
@@ -230,7 +231,7 @@ def actual_backend(address, db_cid):
             get_settings.cache_clear()
 
 
-def writer_session(cid, peer, address, source):
+def writer_session(cid, peer, address, source, on_active):
     """Inject a lost worker with an uncommitted approved write, then fence it."""
     password=secrets.token_hex(32)
     now=datetime.now(timezone.utc)
@@ -292,6 +293,9 @@ def writer_session(cid, peer, address, source):
         sql(cid,"ALTER ROLE folio_md08_writer VALID UNTIL '2000-01-01T00:00:00Z';")
         net.deny(peer,"password authentication failed",**args)
         assert ask("SELECT 1;")=="1"
+        # Real owner API remains available while the expired writer still
+        # holds an uncommitted transaction; only writer will be fenced.
+        on_active()
         # Model a supervisor loss after a real write but before commit.
         try:
             raise InjectedFailure("F3C3_WORKER_LOST_BEFORE_COMMIT")
@@ -440,6 +444,8 @@ def main():
             address,source=pins[db][2],pins[peer][2]
             assert address!=source
             wait_ready(db)
+            # Re-pin before any host-side application connection.
+            assert all(net.endpoint(c,network,nid)==pins[c] for c in pins)
             migrate(db)
             sql(db,acl.SEED)
             baseline= q(db,acl.SNAPSHOT)
@@ -469,7 +475,9 @@ def main():
                 assert check()==original
                 assert check(fresh_ssl=True)==original
                 md06_replay()
-                writer_session(db,peer,address,source)
+                def check_active():
+                    assert check()==original
+                writer_session(db,peer,address,source,check_active)
                 assert check()==original and q(db,acl.DATA)==data
                 # One representative existing trigger denial, not the full
                 # previously passed C1 trigger matrix.
