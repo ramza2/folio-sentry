@@ -239,6 +239,7 @@ def execute_supervised_synthetic(
     hard_timeout_seconds: float = 30.0, now: datetime = QUIET,
     runner: Callable = _local_run, mono_clock: Callable[[], float] = time.monotonic,
     synthetic_relays: bool = False,
+    protocol_fixture=None,
 ) -> WatchdogEvidence:
     """Hold a per-user registry flock before scratch setup through cleanup.
 
@@ -248,6 +249,13 @@ def execute_supervised_synthetic(
     """
     if type(synthetic_relays) is not bool:
         raise OneshotError("MD08_F2D2_SYNTHETIC_FLAG_INVALID")
+    if protocol_fixture is not None:
+        from app.md08_c5f4b_protocol import HostedProtocolFixture, require_ci_protocol
+        require_ci_protocol()
+        if (type(protocol_fixture) is not HostedProtocolFixture
+                or not synthetic_relays or runner is not _local_run
+                or mono_clock is not time.monotonic):
+            raise OneshotError("MD08_F4B1_FIXTURE_FORBIDDEN")
     # Actual child clocks must share the real host monotonic domain.
     if synthetic_relays and mono_clock is not time.monotonic:
         raise OneshotError("MD08_F2D2_CLOCK_DOMAIN_INVALID")
@@ -268,6 +276,7 @@ def execute_supervised_synthetic(
             run_id=run_id, hard_timeout_seconds=hard_timeout_seconds, now=now,
             runner=runner, mono_clock=mono_clock, started=started,
             deadline=started + budget, pending=pending, synthetic_relays=synthetic_relays,
+            protocol_fixture=protocol_fixture,
         )
 
 
@@ -276,6 +285,7 @@ def _execute_supervised_synthetic(
     hard_timeout_seconds: float, now: datetime, runner: Callable,
     mono_clock: Callable[[], float], started: float, deadline: float, pending: Path,
     synthetic_relays: bool = False,
+    protocol_fixture=None,
 ) -> WatchdogEvidence:
     """Create a fresh scratch workspace and supervise one synthetic worker.
 
@@ -289,6 +299,12 @@ def _execute_supervised_synthetic(
     validate_image_digest(image_id)
     if not _REV.fullmatch(expected_revision) or not _RUN.fullmatch(run_id):
         raise OneshotError("MD08_C5D_RUN_IDENTITY_INVALID")
+    if protocol_fixture is not None:
+        from app.md08_c5f4b_protocol import HostedProtocolFixture, require_ci_protocol
+        require_ci_protocol()
+        if (type(protocol_fixture) is not HostedProtocolFixture or synthetic_relays is not True
+                or runner is not _local_run or mono_clock is not time.monotonic):
+            raise OneshotError("MD08_F4B1_FIXTURE_FORBIDDEN")
     _assert_safe_parent(parent)
     root, mounts, _ = prepare_scratch_workspace(parent, now=now)
     host_table = None
@@ -448,11 +464,33 @@ def _execute_supervised_synthetic(
                 if any(c in str(relay_dir) for c in (",", "\n", "\r", "\x00", '"')) or "docker.sock" in str(relay_dir):
                     raise OneshotError("MD08_F2D2_MOUNT_INVALID")
                 image_index = argv.index(image_id)
-                argv[image_index:image_index] = [
-                    "--mount", f"type=bind,src={relay_dir},dst={MOUNT_TARGET},readonly=true,bind-propagation=rprivate",
-                    "-e", f"{ENV_SYNTHETIC_RELAY_PROBE}=yes",
-                    "-e", f"{ENV_HOST_DEADLINE_MONOTONIC}={deadline}",
-                ]
+                mount_args = ["--mount", f"type=bind,src={relay_dir},dst={MOUNT_TARGET},readonly=true,bind-propagation=rprivate"]
+                if protocol_fixture is None:
+                    # Preserve the original synthetic relay argv exactly.
+                    argv[image_index:image_index] = [
+                        *mount_args, "-e", f"{ENV_SYNTHETIC_RELAY_PROBE}=yes",
+                        "-e", f"{ENV_HOST_DEADLINE_MONOTONIC}={deadline}",
+                    ]
+                else:
+                    argv[image_index:image_index] = [
+                        *mount_args, "-e", f"{ENV_HOST_DEADLINE_MONOTONIC}={deadline}",
+                    ]
+                    # No byte probe to a real protocol socket. Explicit CI
+                    # flags only, same read-only relay mount, no extra paths.
+                    from app.md08_c5f4b_protocol import ENV_PROTOCOL
+                    token_flag = "FOLIOSENTRY_MD08_NEW_TOKEN_ISSUE_ALLOWED=yes"
+                    if argv.count(token_flag) != 1:
+                        raise OneshotError("MD08_F4B1_TOKEN_FLAG_INVALID")
+                    argv[argv.index(token_flag)] = "FOLIOSENTRY_MD08_NEW_TOKEN_ISSUE_ALLOWED=no"
+                    image_index = argv.index(image_id)
+                    argv[image_index:image_index] = [
+                        "-e", "GITHUB_ACTIONS=true",
+                        "-e", "RUNNER_ENVIRONMENT=github-hosted",
+                        "-e", "FOLIOSENTRY_MD08F2C2_ISOLATED_DB_TEST=yes",
+                        "-e", "FOLIOSENTRY_MD08F2D3_ISOLATED_PROTOCOL_TEST=yes",
+                        "-e", "FOLIOSENTRY_MD08F3B2_ISOLATED_TLS_TEST=yes",
+                        "-e", f"{ENV_PROTOCOL}=yes",
+                    ]
             create_args = ["create", "--pull=never", "--init=false"] + [
                 x for x in argv[2:] if x != "--rm"
             ]
@@ -475,13 +513,23 @@ def _execute_supervised_synthetic(
             if relay_dir is not None:
                 require_time(launch_deadline)
                 relay_dir.mkdir(mode=0o700)
-                relays = RelayChildren(relay_dir, deadline=launch_deadline)
-                relays.start()
-                _write_once(root / "watchdog-relays.json", {
-                    "run_id": run_id,
-                    "children": {name: {"pid": proc.pid, "socket": list(relays.identities[name])}
-                                 for name, proc in relays.children.items()},
-                })
+                if protocol_fixture is None:
+                    relays = RelayChildren(relay_dir, deadline=launch_deadline)
+                    relays.start()
+                    _write_once(root / "watchdog-relays.json", {
+                        "run_id": run_id,
+                        "children": {name: {"pid": proc.pid, "socket": list(relays.identities[name])}
+                                     for name, proc in relays.children.items()},
+                    })
+                else:
+                    # Pending and local scratch lock already durable. The
+                    # fixture provisions one exact synthetic scope only now.
+                    relays = protocol_fixture
+                    evidence = relays.start(directory=relay_dir, mounts=mounts,
+                                             now=now, deadline=launch_deadline, digest=digest)
+                    _write_once(root / "watchdog-relays.json", {
+                        "run_id": run_id, "protocol_fixture": True, "sockets": evidence,
+                    })
                 relays.assert_ready()
                 if snapshot_digest(admit_host()) != digest:
                     raise OneshotError("MD08_C5C2_HOST_SNAPSHOT_CHANGED")
@@ -526,6 +574,15 @@ def _execute_supervised_synthetic(
                 relays.assert_ready()
             run = call(["start", "-a", cid], until=launch_deadline, cap=plan.run_budget_seconds)
             exit_code = run.returncode
+            if protocol_fixture is not None:
+                # Fixed-code child evidence only; never dump raw container
+                # output, SQL, payload, trace, credentials or environment.
+                for line in (run.stdout or "").splitlines():
+                    if (re.fullmatch(r"MD08C3_(?:F4B1_[A-Z_]+=(?:YES|[0-9]+)|ERROR=MD08_[A-Z0-9_:]+)", line)
+                            or line == "MD08C4B_STATUS=F4B1_SEEDED_JOB_BOUND"
+                            or re.fullmatch(r"MD08C4B_ERROR=MD08_[A-Z0-9_:]+",line)
+                            or re.fullmatch(r"MD08C4B_STATUS=ONESHOT_SUPERVISOR_DONE EXIT=-?[0-9]+ TIMEOUT=(?:yes|no) GROUP_EXITED=(?:yes|no) SNAPSHOT_BOUND=yes",line)):
+                        print(line,flush=True)
             outcome = any(line.startswith("MD08C3_STATUS=EMPTY_ADVANCED_UNVERIFIED ")
                           and line.endswith("SYNTHETIC=yes")
                           for line in (run.stdout or "").splitlines())
@@ -537,8 +594,14 @@ def _execute_supervised_synthetic(
                     or state.get("ExitCode") != exit_code):
                 raise OneshotError("MD08_C5D_CONTAINER_EXIT_UNVERIFIED")
             if relays is not None:
-                relays.assert_ready()
-                outcome = outcome and PROBE_MARKER in (run.stdout or "").splitlines()
+                if protocol_fixture is None:
+                    relays.assert_ready()
+                    outcome = outcome and PROBE_MARKER in (run.stdout or "").splitlines()
+                else:
+                    # Observe actual committed row/progress/terminal evidence
+                    # before classifying success; a child assertion alone
+                    # never suffices. A failed exit is not a normal commit.
+                    outcome = exit_code == 0 and relays.verify_outcome(run.stdout or "") is True
             reason = "PASS" if exit_code == 0 and outcome else "MD08_C5D_WORKER_FAILED"
         except (OneshotError, RelayError) as exc:
             reason = str(exc)
@@ -564,7 +627,7 @@ def _execute_supervised_synthetic(
                     reason = "MD08_C5D_CLEANUP_REVIEW_REQUIRED"
             if relays is not None:
                 relay_clean = relays.close(deadline=deadline)
-                if not relay_clean:
+                if relay_clean is not True:
                     cleanup = False
                     reason = "MD08_C5D_CLEANUP_REVIEW_REQUIRED"
                 # No create ID is NOT proof no container was created.
