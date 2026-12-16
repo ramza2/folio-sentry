@@ -78,3 +78,68 @@ def test_boundary_fault_requires_explicit_hosted_opt_in(ci_flags,monkeypatch,fau
         watchdog.execute_supervised_synthetic(parent=Path("/unused"),
             image_id="sha256:"+"a"*64,expected_revision="b"*40,run_id="c"*32,
             synthetic_relays=True,protocol_fixture=hooks)
+
+
+@pytest.mark.parametrize("phase,flag,progress_fault",[
+    ("before_commit",None,False),
+    ("after_commit","no",False),
+    ("unknown","yes",False),
+    (True,"yes",False),
+    ("after_commit","yes",True),
+])
+def test_crash_phase_requires_exact_separate_hosted_opt_in(
+    ci_flags,monkeypatch,phase,flag,progress_fault,
+):
+    monkeypatch.setenv(protocol.ENV_BOUNDARY_TEST,"yes")
+    if flag is None:
+        monkeypatch.delenv(protocol.ENV_CRASH_TEST,raising=False)
+    else:
+        monkeypatch.setenv(protocol.ENV_CRASH_TEST,flag)
+    def untouched(*args,**kwargs):
+        raise AssertionError("registry or fixture must not be reached")
+    monkeypatch.setattr(watchdog,"_registry_root",untouched)
+    hooks=protocol.HostedProtocolFixture(untouched,untouched,untouched,untouched,
+        progress_fault=progress_fault,crash_phase=phase)
+    with pytest.raises(OneshotError,match="MD08_F4B1_FIXTURE_FORBIDDEN"):
+        watchdog.execute_supervised_synthetic(parent=Path("/unused"),
+            image_id="sha256:"+"a"*64,expected_revision="b"*40,run_id="c"*32,
+            synthetic_relays=True,protocol_fixture=hooks)
+
+
+def test_crash_boundary_ack_binds_persisted_marker(tmp_path):
+    import hashlib
+    import json
+    payload={"phase":"before_commit","job_id":"fixture"}
+    protocol.publish_crash_boundary(tmp_path,payload)
+    marker=tmp_path/protocol.CRASH_MARKER
+    ready=tmp_path/protocol.CRASH_READY
+    assert json.loads(marker.read_text())==payload
+    assert json.loads(ready.read_text())=={
+        "phase":"before_commit",
+        "boundary_sha256":hashlib.sha256(marker.read_bytes()).hexdigest(),
+    }
+    assert marker.stat().st_mode & 0o777 == 0o600
+    assert ready.stat().st_mode & 0o777 == 0o600
+    # Existing records cannot be overwritten by a second publication.
+    with pytest.raises(FileExistsError):
+        protocol.publish_crash_boundary(tmp_path,{"phase":"after_commit"})
+    assert json.loads(marker.read_text())==payload
+
+
+def test_crash_boundary_ack_not_published_when_marker_write_fails(tmp_path,monkeypatch):
+    original=watchdog._write_once
+    calls=[]
+    def incomplete_write(path,payload):
+        calls.append(path.name)
+        if path.name==protocol.CRASH_MARKER:
+            # Even if the marker is visible, a failed write/fsync return
+            # cannot authorize publication of the acknowledgement.
+            path.write_text("{}")
+            raise OSError("synthetic fsync failure")
+        return original(path,payload)
+    monkeypatch.setattr(watchdog,"_write_once",incomplete_write)
+    with pytest.raises(OSError,match="synthetic fsync failure"):
+        protocol.publish_crash_boundary(tmp_path,{"phase":"before_commit"})
+    assert calls==[protocol.CRASH_MARKER]
+    assert (tmp_path/protocol.CRASH_MARKER).exists()
+    assert not (tmp_path/protocol.CRASH_READY).exists()

@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -37,6 +38,11 @@ from app.kis_readonly import KisCredentials
 ENV_PROTOCOL = "FOLIOSENTRY_MD08F4B1_ISOLATED_COLLECTOR_TEST"
 ENV_PROGRESS_FAULT = "FOLIOSENTRY_MD08F4B2_PROGRESS_REPLACE_FAULT"
 ENV_BOUNDARY_TEST = "FOLIOSENTRY_MD08F4B2_BOUNDARY_TEST"
+ENV_CRASH_TEST = "FOLIOSENTRY_MD08F4C1_ISOLATED_CRASH_TEST"
+ENV_CRASH_PHASE = "FOLIOSENTRY_MD08F4C1_CRASH_PHASE"
+CRASH_PHASES = ("before_commit", "after_commit")
+CRASH_MARKER = "f4c1-crash-boundary.json"
+CRASH_READY = "f4c1-crash-boundary-ready.json"
 RELAY_DIR = Path("/run/md08-relays")
 KEY = "KR:005930"
 CLOSE_MARKER = "f4b1-close-started.json"
@@ -50,6 +56,7 @@ class HostedProtocolFixture:
     verify_outcome: Callable
     close: Callable
     progress_fault: bool = False
+    crash_phase: str = ""
 
 
 def require_ci_protocol(*, worker=False):
@@ -84,6 +91,22 @@ def verify_seeded_job(approval, *, wall):
     return store
 
 
+def publish_crash_boundary(directory: Path, payload: dict):
+    """CI-only two-record acknowledgement, independent of buffered stdout.
+
+    The existing _write_once fsyncs the file AND its directory. Do not
+    publish the readiness record unless that first write returned. A
+    second process must verify both records and the exact marker digest.
+    """
+    from app.md08_c5d1_watchdog import _write_once
+    marker = directory / CRASH_MARKER
+    _write_once(marker, payload)
+    digest = hashlib.sha256(marker.read_bytes()).hexdigest()
+    _write_once(directory / CRASH_READY, {
+        "phase": payload["phase"], "boundary_sha256": digest,
+    })
+
+
 def run_worker(approval_id):
     from sqlalchemy import create_engine
     from sqlalchemy.engine import URL
@@ -95,6 +118,10 @@ def run_worker(approval_id):
     fault = os.environ.get(ENV_PROGRESS_FAULT, "")
     if fault not in ("", "yes") or (fault == "yes" and os.environ.get(ENV_BOUNDARY_TEST) != "yes"):
         raise RuntimeErrorCode("MD08_F4B2_FAULT_FLAG_INVALID")
+    crash_phase = os.environ.get(ENV_CRASH_PHASE, "")
+    if crash_phase and (crash_phase not in CRASH_PHASES or fault
+                        or os.environ.get(ENV_CRASH_TEST) != "yes"):
+        raise RuntimeErrorCode("MD08_F4C1_CRASH_FLAG_INVALID")
     approval = build_pilot_approval(approval_id)
     permit = require_supervisor_permit(None, approval=approval)
     if not permit.allow_synthetic:
@@ -121,8 +148,28 @@ def run_worker(approval_id):
         with open_ci_tls_worker_connection(directory=RELAY_DIR, secret_directory=RELAY_DIR,
                                            deadline=deadline) as raw:
             pid = raw.execute("SELECT pg_backend_pid()").fetchone()[0]
+            backend_identity = None
+            if crash_phase:
+                backend_identity = raw.execute(
+                    "SELECT pid||'|'||backend_start||'|'||host(client_addr) "
+                    "FROM pg_stat_activity WHERE pid=pg_backend_pid()"
+                ).fetchone()[0]
             raw.rollback()
             calls = 0
+
+            def crash_boundary(phase):
+                # Only the existing sealed isolated worker can reach here.
+                # Persist the exact observation, then NEVER commit/advance
+                # beyond this boundary even if the test supervisor is lost.
+                require_time(deadline)
+                publish_crash_boundary(CONTAINER_MD08_PROGRESS, {
+                    "phase": phase, "job_id": job.job_id, "attempt_id": attempt,
+                    "backend_pid": pid, "backend_identity": backend_identity,
+                })
+                print("MD08C3_F4C1_CRASH_BOUNDARY=YES", flush=True)
+                while time.monotonic() < deadline:
+                    time.sleep(.1)
+                raise CollectorError("MD08_F4C1_CRASH_FIXTURE_EXPIRED")
 
             def creator():
                 nonlocal calls
@@ -175,7 +222,25 @@ def run_worker(approval_id):
                             print("MD08C3_ERROR="+str(exc),flush=True)
                             raise CollectorError("MD08_F4B2_PRECOMMIT_SNAPSHOT_DENIED") from None
                         observed.append(1)
-                        write = original_persist(bound,batch,now=now)
+                        if crash_phase == "before_commit":
+                            # Real nested INSERT completed, outer transaction
+                            # still open. Never issue COMMIT at this boundary.
+                            from app import md08_c5f2c2_restricted_db as restricted
+                            actual = restricted.persist_restricted_reference_batch
+                            def hold_after_insert(*args, **kwargs):
+                                result = actual(*args, **kwargs)
+                                if result.inserted != 1 or result.unchanged != 0:
+                                    raise CollectorError("MD08_F4C1_INSERT_EVIDENCE_INVALID")
+                                crash_boundary("before_commit")
+                            with patch.object(restricted, "persist_restricted_reference_batch",
+                                              hold_after_insert):
+                                write = original_persist(bound,batch,now=now)
+                        else:
+                            write = original_persist(bound,batch,now=now)
+                        if crash_phase == "after_commit":
+                            if write.inserted != 1 or write.unchanged != 0:
+                                raise CollectorError("MD08_F4C1_INSERT_EVIDENCE_INVALID")
+                            crash_boundary("after_commit")
                         if fault == "yes":
                             # Actual commit returned; inject a narrowly scoped
                             # failure in the existing atomic progress replace.
