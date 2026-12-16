@@ -15,6 +15,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from unittest.mock import patch
 
@@ -80,7 +81,7 @@ def sha(path):
 def config(path):
     parent=path.parent
     b1.watchdog._assert_safe_parent(parent)
-    need(parent.parent==Path("/tmp") and parent.name.startswith("f4b1-")
+    need(parent.parent==Path(tempfile.gettempdir()).resolve() and parent.name.startswith("f4b1-")
          and path.name=="f4c1-config.json","F4C1_ROOT_DENIED")
     c=read(path)
     need(set(c)=={"db","pin","gateway","image","revision","run_id","name","network","phase"},
@@ -149,6 +150,7 @@ class CrashFixture(b1.Fixture):
 
 def supervisor(path):
     c,pin=config(path)
+    verify_db(c,pin)
     parent=path.parent
     registry=parent/"registry"
     table=[]
@@ -170,13 +172,15 @@ def supervisor(path):
     raise Hold("F4C1_SUPERVISOR_NOT_KILLED")
 
 
-def dcall(args,until,*,unavailable=False):
+def dcall(args,until,*,unavailable=None):
     remaining=until-time.monotonic()
     need(remaining>0,"F4C1_RECOVERY_DEADLINE")
-    if unavailable:
+    if unavailable is not None:
         # A real failed Docker connection to a private nonexistent socket.
         # Never stop or reconfigure the actual daemon.
-        p=subprocess.run(["docker","--host","unix:///tmp/folio-f4c1-nonexistent-daemon.sock",*args],
+        need(unavailable.parent.is_dir() and not unavailable.exists()
+             and not unavailable.is_symlink(),"F4C1_NEGATIVE_SOCKET_INVALID")
+        p=subprocess.run(["docker","--host","unix://"+str(unavailable),*args],
              capture_output=True,text=True,timeout=min(3,remaining),
              env={"PATH":"/usr/local/bin:/usr/bin:/bin","HOME":str(Path.home())})
     else:
@@ -185,7 +189,7 @@ def dcall(args,until,*,unavailable=False):
     return p.stdout or ""
 
 
-def worker_identity(c,p,root,until,*,unavailable=False):
+def worker_identity(c,p,root,until,*,unavailable=None):
     record=read(root/"watchdog-container-id.json")
     cid=record.get("container_id","")
     need(CID.fullmatch(cid) and record=={"run_id":c["run_id"],"container_id":cid,"image_id":c["image"]},
@@ -287,7 +291,7 @@ def data_state(c,r):
     return expected
 
 
-def recover(path,unavailable=False):
+def recover(path,*,unavailable=False,probe_only=False):
     c,pin=config(path)
     registry=path.parent/"registry"
     until=time.monotonic()+20
@@ -297,7 +301,10 @@ def recover(path,unavailable=False):
         registry,pending,p,root=journal_paths(path,c)
         need(not (root/"f4c1-recovery.json").exists(),"F4C1_RECOVERY_ALREADY_RECORDED")
         old_pending=sha(pending)
-        cid,status=worker_identity(c,p,root,until,unavailable=unavailable)
+        cid,status=worker_identity(c,p,root,until,
+                 unavailable=path.parent/"no-daemon.sock" if unavailable else None)
+        # A negative probe may never fall through to real mutation.
+        need(not probe_only,"F4C1_NEGATIVE_UNEXPECTED_ACCEPTANCE")
         verify_db(c,pin)
         r,m=facts(c,root,pin)
         verify_scope(c,r,m,root)
@@ -407,6 +414,21 @@ def case_run(phase):
                      "F4C1_UNCOMMITTED_WRITE_NOT_PROVEN")
             old=(sha(pending),sha(root/"progress"/STATE_FILE),sha(root/"kis-shared"/"kis-shared-state.json"))
             need(not (root/"watchdog-result.json").exists(),"F4C1_WATCHDOG_ALREADY_FINISHED")
+            # The attached local Docker CLI may survive its parent briefly.
+            # Capture only its exact process identity, not arbitrary PIDs.
+            children=Path(f"/proc/{proc.pid}/task/{proc.pid}/children").read_text().split()
+            attach=[]
+            for child in children:
+                child_dir=Path("/proc")/child
+                try:
+                    args=child_dir.joinpath("cmdline").read_bytes().split(b"\x00")
+                    if args[:6]==[b"docker",b"--host",b"unix:///var/run/docker.sock",
+                                  b"start",b"-a",cid.encode()]:
+                        fields=child_dir.joinpath("stat").read_text().rsplit(")",1)[1].split()
+                        attach.append((child,fields[19]))
+                except FileNotFoundError:
+                    pass
+            need(len(attach)==1,"F4C1_ATTACHED_CLIENT_IDENTITY")
             proc.kill()
             need(proc.wait(timeout=5)==-signal.SIGKILL,"F4C1_SUPERVISOR_SIGKILL_UNPROVEN")
             need(b1.f4a.running(cid),"F4C1_RESIDUAL_WORKER_NOT_OBSERVED")
@@ -415,6 +437,9 @@ def case_run(phase):
             # Negative recovery probes on the first scenario only.
             def invoke(mode,expected_code):
                 result=subprocess.run(cmd+[mode,str(path)],capture_output=True,text=True,timeout=25)
+                for line in result.stdout.splitlines():
+                    if re.fullmatch(r"F4C1_HOLD=F4C1_[A-Z_]+",line):
+                        print(line,flush=True)
                 need(result.returncode==(0 if mode=="recover" or mode=="retry" else 2),
                      "F4C1_RECOVERY_PROCESS_RC")
                 need(expected_code in result.stdout.splitlines(),"F4C1_RECOVERY_MARKER_MISSING")
@@ -448,6 +473,19 @@ def case_run(phase):
             need(not (root/"relay").exists() and b1.f4a.credential_clear(db)
                  and b1.q(db,"SELECT count(*) FROM md08_restricted.approved_window;")=="0",
                  "F4C1_RESIDUAL_RESOURCE")
+            # Actual removal must also release the original attached Docker
+            # client. A reaped or zombie process is not a live attachment.
+            until=time.monotonic()+3
+            for child,start in attach:
+                while True:
+                    try:
+                        fields=(Path("/proc")/child/"stat").read_text().rsplit(")",1)[1].split()
+                        if fields[19]!=start or fields[0] in ("Z","X"):
+                            break
+                    except FileNotFoundError:
+                        break
+                    need(time.monotonic()<until,"F4C1_ATTACHED_CLIENT_REMAINS")
+                    time.sleep(.1)
             invoke("retry","F4C1_FRESH_RUN_BLOCKED=YES")
             need((sha(pending),sha(root/"progress"/STATE_FILE),sha(root/"kis-shared"/"kis-shared-state.json"))==old,
                  "F4C1_RETRY_CHANGED_INTENT")
@@ -476,7 +514,7 @@ if __name__=="__main__":
             if mode=="supervisor":
                 supervisor(path)
             elif mode in ("recover","mismatch","unavailable"):
-                recover(path,unavailable=mode=="unavailable")
+                recover(path,unavailable=mode=="unavailable",probe_only=mode!="recover")
             elif mode=="retry":
                 blocked_retry(path)
             else:
