@@ -132,3 +132,29 @@ MD06 tests remain selected by CI impact gate. Hosted CI not run at authoring.
 - Production code activation, HBA, DB, KIS, credential and deployment
   boundaries remain unchanged. R4 is a diagnostic revision, not a claim
   of corrected terminal transport or permission to merge an unsuccessful CI.
+
+
+## R5 — replication matcher and direct-close isolation
+
+- CI #537 at 528d1430b5a807f356a5700c37a0b26037c14593: supplied
+  failing-step log confirms Terminate traced, exact backend disconnection,
+  verified TLS/SQL, zero writer sessions, upstream recv ECONNRESET(104)
+  after close began, client EOF/FIN true, pending buffers (0,0).
+  The independent direct TLS close control also returned OSERROR_104.
+  This establishes that the reset can occur without either relay, not
+  that all resets are harmless or that the TLS shutdown was graceful.
+- Actual replication admission was denied by HBA. Its specific message
+  is "pg_hba.conf rejects replication connection", not the ordinary
+  connection denial substring. Match that exact rejection class.
+  Ordinary HBA/cert/password and strict relay acceptance remain intact.
+- Add an independent read-only direct TLS control with a duplicated TCP
+  descriptor but no explicit post-PQfinish SHUT_WR. Observe bounded
+  EOF/reset/timeout, then assert zero writer sessions. This distinguishes
+  the existing R2 half-close helper from natural PostgreSQL peer closure.
+  It is not a worker fallback, retry or production connection.
+- The strict transport gate remains FAIL for the known upstream reset.
+  A possible future acceptance contract could distinguish application
+  completion and confirmed terminal peer reset from clean transport EOF,
+  but requires explicit approval and separately tested supervisor evidence;
+  neither blanket ECONNRESET suppression nor PASS reclassification is
+  implemented here. Full CI remains unverified. No operating changes.
