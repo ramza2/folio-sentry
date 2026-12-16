@@ -168,12 +168,12 @@ def held_app(peer, address):
                             text=True, bufsize=1)
     def poll():
         assert proc.poll() is None
-        proc.stdin.write("SELECT pg_backend_pid()||'|'||value||'|'||ssl FROM public.compat_probe, pg_stat_ssl WHERE pid=pg_backend_pid();\n")
+        proc.stdin.write("SELECT pg_backend_pid()||'|'||value||'|'||CASE WHEN ssl THEN 'TLS' ELSE 'PLAIN' END FROM public.compat_probe, pg_stat_ssl WHERE pid=pg_backend_pid();\n")
         proc.stdin.flush()
         assert select.select([proc.stdout],[],[],5)[0], "F3C2_HELD_APP_TIMEOUT"
         line=proc.stdout.readline().strip()
         pid, result, ssl=line.split("|")
-        assert pid.isdecimal() and result=="42" and ssl=="false"
+        assert pid.isdecimal() and result=="42" and ssl=="PLAIN"
         return pid
     try:
         first=poll()
@@ -257,8 +257,10 @@ def main():
                 assert time.monotonic()<until,"F3C2_STARTUP_TIMEOUT"
                 time.sleep(.2)
 
-            assert query(db,"SELECT current_database()||'|'||current_user||'|'||current_setting('server_version_num')::int/10000;")==DB+"|folio|17"
+            assert query(db,"SELECT current_database()||'|'||current_user||'|'||(current_setting('server_version_num')::int/10000)::text;")==DB+"|folio|17"
             assert query(db,"SHOW ssl;")=="off"
+            started=query(db,"SELECT pg_postmaster_start_time();")
+            assert started
             ssl_baseline=query(db,"SELECT setting||'|'||source FROM pg_settings WHERE name='ssl';")
             auto_baseline=query(db,"SELECT count(*) FROM pg_file_settings WHERE name='ssl' AND sourcefile LIKE '%/postgresql.auto.conf';")
             assert auto_baseline=="0"
@@ -344,6 +346,7 @@ def main():
                 deny(db,"is not permitted to log in",role=WRITER)
                 assert rollback_guard(db)
                 assert all(endpoint(c,network,nid)==pins[c] for c in pins)
+                assert query(db,"SELECT pg_postmaster_start_time();")==started
                 assert query(db,"SELECT count(*) FROM pg_settings WHERE name IN ('ssl','hba_file','ssl_cert_file','ssl_key_file') AND pending_restart;")=="0"
             print("FOLIOSENTRY_MD08C5F3C2_HBA_SSL_RESTORE_PASS",flush=True)
         finally:
