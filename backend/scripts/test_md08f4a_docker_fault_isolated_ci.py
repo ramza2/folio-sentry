@@ -165,6 +165,7 @@ def assert_worker_policy(cid, image, label, mounts):
     fields=docker("inspect","--format",
       '{{json .HostConfig}}|{{json .Mounts}}|{{.Image}}|{{.Config.User}}|{{.Config.WorkingDir}}',cid)
     config, actual, iid, uid, cwd=fields.split("|")
+    assert image.startswith("sha256:")
     h=json.loads(config)
     assert iid==image and uid==f"{os.geteuid()}:{os.getegid()}" and cwd=="/app"
     assert h["NetworkMode"]=="none" and h["ReadonlyRootfs"] is True
@@ -186,6 +187,7 @@ def scenario(db, image, pin, gateway, root, ca, name, mode, baseline_data):
     reg=root/"run.lock"
     pending=root/"pending.json"
     with reg.open("a+") as lock:
+        os.fchmod(lock.fileno(),0o600)
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         assert not pending.exists(),"F4A_UNRESOLVED_RUN"
         directory=root/("r-"+mode)
@@ -212,11 +214,15 @@ def scenario(db, image, pin, gateway, root, ca, name, mode, baseline_data):
         cleared=False
         # Intent is persisted before the first credential or launch action.
         with pending.open("x") as file:
+            os.fchmod(file.fileno(),0o600)
             json.dump({"label":label,"job":str(job),"attempt":str(attempt)},file)
             file.flush()
             os.fsync(file.fileno())
-        with os.fdopen(os.open(root,os.O_RDONLY|os.O_DIRECTORY),"rb") as parent:
-            os.fsync(parent.fileno())
+        parent=os.open(root,os.O_RDONLY|os.O_DIRECTORY)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
         try:
             assert credential_clear(db)
             assert q(db,"SELECT count(*) FROM md08_restricted.approved_window;")=="0"
@@ -298,6 +304,7 @@ def scenario(db, image, pin, gateway, root, ca, name, mode, baseline_data):
                     docker("kill","--signal","KILL",cid,timeout=3)
                     assert docker("wait",cid,timeout=5)=="137"
                     assert not running(cid)
+                    assert docker("inspect","--format","{{.State.OOMKilled}}",cid)=="false"
                     print("F4A_WORKER_EXIT="+mode+":137",flush=True)
                 finally:
                     # On failures too, kill/remove only our actual container.
@@ -434,12 +441,19 @@ def main():
             if found:
                 assert re.fullmatch("[0-9a-f]{64}",found) and (db is None or found==db)
                 remove_owned(found,name)
-            if nid:
+            # Recover the exact owned object even if create returned late.
+            net_found=docker("network","ls","-q","--no-trunc","--filter","name=^"+network+"$")
+            if net_found:
+                assert re.fullmatch("[0-9a-f]{64}",net_found) and (nid is None or net_found==nid)
+                nid=net_found
                 assert docker("network","inspect","--format",
                     '{{.Id}}|{{index .Labels "foliosentry.fixture"}}|{{len .Containers}}',nid)==nid+"|"+name+"|0"
                 docker("network","rm",nid,timeout=20)
                 assert not docker("network","ls","-q","--filter","id="+nid)
-            if image:
+            image_found=docker("image","ls","-q","--no-trunc",image_tag)
+            if image_found:
+                assert re.fullmatch("sha256:[0-9a-f]{64}",image_found) and (image is None or image_found==image)
+                image=image_found
                 assert docker("image","inspect","--format",
                     '{{.Id}}|{{index .Config.Labels "foliosentry.fixture"}}',image_tag)==image+"|"+name
                 docker("image","rm",image_tag,timeout=30)
