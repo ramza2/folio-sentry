@@ -299,6 +299,12 @@ def _execute_supervised_synthetic(
     validate_image_digest(image_id)
     if not _REV.fullmatch(expected_revision) or not _RUN.fullmatch(run_id):
         raise OneshotError("MD08_C5D_RUN_IDENTITY_INVALID")
+    if protocol_fixture is not None:
+        from app.md08_c5f4b_protocol import HostedProtocolFixture, require_ci_protocol
+        require_ci_protocol()
+        if (type(protocol_fixture) is not HostedProtocolFixture or synthetic_relays is not True
+                or runner is not _local_run or mono_clock is not time.monotonic):
+            raise OneshotError("MD08_F4B1_FIXTURE_FORBIDDEN")
     _assert_safe_parent(parent)
     root, mounts, _ = prepare_scratch_workspace(parent, now=now)
     host_table = None
@@ -316,11 +322,6 @@ def _execute_supervised_synthetic(
             kis_shared_dir=mounts.host_kis_shared, lock_root=mounts.host_kis_shared,
             show=lambda unit: host_table[unit], now=now,
         )
-    if protocol_fixture is not None:
-        from app.md08_c5f4b_protocol import HostedProtocolFixture, require_ci_protocol
-        require_ci_protocol()
-        if type(protocol_fixture) is not HostedProtocolFixture or not synthetic_relays:
-            raise OneshotError("MD08_F4B1_FIXTURE_FORBIDDEN")
     seed_progress_synthetic_sqlite(mounts.host_md08_progress)
     plan = build_oneshot_launch_plan(
         image_digest=image_id, approval_id=APPROVAL_ID, mounts=mounts,
