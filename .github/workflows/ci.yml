@@ -370,6 +370,11 @@ jobs:
           FOLIOSENTRY_MD08F3B3_ISOLATED_INVENTORY_TEST: "yes"
         run: python scripts/test_md08f3b3_inventory_isolated_ci.py
 
+      - name: MD08C5-F3C1 least-privilege ACL lifecycle and trigger regression (disposable PG17)
+        env:
+          FOLIOSENTRY_MD08F3C1_ISOLATED_LIFECYCLE_TEST: "yes"
+        run: python scripts/test_md08f3c1_acl_lifecycle_isolated_ci.py
+
       - name: MD06 R4C2 additive conflict audit schema and isolated resolution
         env:
           FOLIOSENTRY_MD06_R4C2_ISOLATED_DB_TEST: "yes"
