@@ -261,6 +261,30 @@ def assert_worker_sessions_gone(cid, port):
         time.sleep(0.1)
 
 
+def direct_close_comparison(params):
+    """Independent, read-only CI control, not a worker fallback or retry."""
+    conn = psycopg.connect(**params)
+    try:
+        row = conn.execute(
+            "SELECT current_user, current_database(), ssl "
+            "FROM pg_stat_ssl WHERE pid=pg_backend_pid()"
+        ).fetchone()
+        assert row == (WORKER_ROLE, DB_NAME, True)
+        conn.rollback()
+        try:
+            tls._close_verified_connection(conn, time.monotonic()+5)
+        except PriceBarStorageError as exc:
+            # Only a known sanitized terminal failure; all other errors fail.
+            code = str(exc)
+            if not re.fullmatch(r"MD08_F3B2_CLOSE_FAILED:OSERROR_[0-9]+", code):
+                raise
+            return code
+        return "CLEAN_EOF"
+    finally:
+        if not conn.closed:
+            conn.close()
+
+
 def report_worker_disconnect(cid, evidence):
     # Only the disposable PG instance. Logs remain private: match the exact
     # backend PID and a fixed disconnection event, print a boolean only.
@@ -378,6 +402,12 @@ def main():
                 print("FOLIOSENTRY_MD08F3B2_E2E_TLS_SCRAM_PASS", flush=True)
             else:
                 print("MD08_F3B2_RELAY_TERMINATION=FAIL_DEFERRED", flush=True)
+
+            # Compare the same libpq close directly against the disposable
+            # PostgreSQL endpoint, with no bridge/relay. This is a distinct
+            # fixture control, never an alternative connection for the worker.
+            print("MD08_F3B2_DIRECT_CLOSE_CONTROL=" + direct_close_comparison(good), flush=True)
+            assert_worker_sessions_gone(cid, port)
 
             # Existing DB and role, but not admitted by the HBA allow rule.
             denied({**good, "dbname": "f3b2_other"}, "pg_hba.conf rejects connection")
