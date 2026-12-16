@@ -3,7 +3,7 @@
 No file writes, DB connections, role activation, or production installation
 entrypoint. The caller must supply an observed IPv4 of an isolated test peer.
 """
-from ipaddress import IPv4Address
+from ipaddress import IPv4Address, IPv4Network
 
 DB = "folio_md08_f3c2_ci"
 WRITER = "folio_md08_writer"
@@ -28,10 +28,12 @@ def transition_hba(source: str) -> str:
     # additionally pins the exact internal Docker network and peer endpoint.
     if type(source) is not str:
         raise ValueError("F3C2_SOURCE_INVALID")
-    ip = IPv4Address(source)
-    if (str(ip) != source or ip.is_loopback or ip.is_unspecified
-            or ip.is_multicast or ip.is_link_local or ip.is_reserved
-            or not ip.is_private):
+    try:
+        ip = IPv4Address(source)
+    except ValueError:
+        raise ValueError("F3C2_SOURCE_INVALID") from None
+    if (str(ip) != source or not any(ip in IPv4Network(network) for network in
+            ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))):
         raise ValueError("F3C2_SOURCE_INVALID")
     roles = WRITER + "," + DEFINER
     prefix = (
