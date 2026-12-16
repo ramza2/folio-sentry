@@ -68,6 +68,9 @@ class Fixture:
         self.server=None
         self.backend=None
 
+    def on_request(self):
+        """Optional observation/fault hook in the disposable HTTPS fixture."""
+
     def start(self, *, directory, mounts, now, deadline, digest):
         self.directory,self.mounts,self.deadline=directory,mounts,deadline
         assert (self.registry/"pending.json").is_file()
@@ -180,6 +183,7 @@ class Fixture:
                     assert (owner.registry/"pending.json").is_file()
                     assert q(owner.db,"SELECT count(*) FROM public.price_bar;")=="1"
                     owner.requests.append("GET")
+                    owner.on_request()
                     raw=json.dumps(payload).encode()
                     self.send_response(200)
                     self.send_header("Content-Type","application/json")
@@ -358,7 +362,12 @@ class Fixture:
             return False
 
 
-def main():
+def main(*, fixture_type=Fixture, verify_run=None, progress_fault=False):
+    # Reuse exact setup/teardown for the F4B2 isolated boundary cases.
+    # Default F4B1 behavior and success markers remain unchanged.
+    require_ci_protocol()
+    assert type(progress_fault) is bool
+    assert verify_run is not None or (fixture_type is Fixture and not progress_fault)
     name="folio-md08-f4b1-"+secrets.token_hex(8)
     network=name+"-net"
     run_id=secrets.token_hex(16)
@@ -425,8 +434,9 @@ def main():
                 table=original_show(**kwargs)
                 table_ref.append(table)
                 return table
-            fixture=Fixture(db,pin,gateway,client/"server-ca.crt",parent,table_ref,registry)
-            hooks=HostedProtocolFixture(fixture.start,fixture.assert_ready,fixture.verify_outcome,fixture.close)
+            fixture=fixture_type(db,pin,gateway,client/"server-ca.crt",parent,table_ref,registry)
+            hooks=HostedProtocolFixture(fixture.start,fixture.assert_ready,fixture.verify_outcome,fixture.close,
+                                        progress_fault=progress_fault)
             with patch.object(watchdog,"_registry_root",lambda:registry), \
                  patch.object(watchdog,"_fake_show",capture), \
                  patch.object(db_relay,"_require_live_gate",require_ci_protocol), \
@@ -434,20 +444,26 @@ def main():
                 evidence=watchdog.execute_supervised_synthetic(parent=parent,image_id=image,
                     expected_revision=revision,run_id=run_id,hard_timeout_seconds=30,
                     synthetic_relays=True,protocol_fixture=hooks)
-            print("F4B1_WATCHDOG_REASON="+evidence.reason,flush=True)
-            assert evidence.reason=="PASS" and evidence.exit_code==0
-            assert evidence.cleanup_verified and evidence.synthetic_outcome_seen
-            assert not (registry/"pending.json").exists()
+            if verify_run is None:
+                print("F4B1_WATCHDOG_REASON="+evidence.reason,flush=True)
+                assert evidence.reason=="PASS" and evidence.exit_code==0
+                assert evidence.cleanup_verified and evidence.synthetic_outcome_seen
+                assert not (registry/"pending.json").exists()
+                expected_rows="2"
+            else:
+                expected_rows=verify_run(fixture,evidence,hooks,revision,image,run_id)
+                assert expected_rows in ("1","2")
             assert (parent/f"md08c5d1-{run_id}.intent.json").is_file()
             result=json.loads((Path(evidence.scratch)/"watchdog-result.json").read_text())
-            assert result["cleanup_verified"] and result["reason"]=="PASS"
+            assert result["cleanup_verified"] and result["reason"]==evidence.reason
             assert f4a.credential_clear(db) and q(db,"SELECT count(*) FROM md08_restricted.approved_window;")=="0"
             sql(db,f4a.fixed_lifecycle(f4a.REMOVE))
             assert q(db,acl.ABSENT)=="t" and q(db,acl.SNAPSHOT)==baseline
-            assert q(db,"SELECT count(*) FROM public.price_bar;")=="2"
+            assert q(db,"SELECT count(*) FROM public.price_bar;")==expected_rows
             assert db_relay.MD08_F2C1_LIVE_DB_RELAY_ACTIVATED is False
             assert kis_relay.MD08_F2B2_LIVE_RELAY_ACTIVATED is False
-            print("FOLIOSENTRY_MD08C5F4B1_WATCHDOG_PENDING_CLEANUP_PASS",flush=True)
+            if verify_run is None:
+                print("FOLIOSENTRY_MD08C5F4B1_WATCHDOG_PENDING_CLEANUP_PASS",flush=True)
         finally:
             # Use successful full-ID listing and exact run ownership. No
             # unrelated oneshot, production object or broad prune.
@@ -477,7 +493,8 @@ def main():
                     '{{.Id}}|{{index .Config.Labels "foliosentry.fixture"}}',tag)==found+"|"+name
                 docker("image","rm",tag,timeout=30)
             assert not docker("image","ls","-q",tag)
-    print("FOLIOSENTRY_MD08C5F4B1_ISOLATED_WATCHDOG_COLLECTOR_PASS",flush=True)
+    if verify_run is None:
+        print("FOLIOSENTRY_MD08C5F4B1_ISOLATED_WATCHDOG_COLLECTOR_PASS",flush=True)
 
 
 if __name__=="__main__":
