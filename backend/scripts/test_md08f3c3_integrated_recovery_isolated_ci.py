@@ -34,7 +34,7 @@ if not (
 ):
     raise SystemExit("F3C3_ISOLATED_CI_GUARD_REQUIRED")
 
-from md08f3c1_acl_lifecycle import DB, REVISION, WRITER, DEFINER, INSTALL, REMOVE, transaction
+from md08f3c1_acl_lifecycle import DB, REVISION, WRITER, DEFINER, IDENTITY, PREFLIGHT, INSTALL, REMOVE, transaction
 import test_md08f3c1_acl_lifecycle_isolated_ci as acl
 import test_md08f3c2_tls_transition_isolated_ci as net
 from md08f3c2_hba_transition import DB as HBA_DB, BASE_HBA, transition_hba
@@ -174,7 +174,16 @@ def actual_backend(address, db_cid):
                 assert login.status_code==200
                 csrf=login.json()["csrf_token"]
 
-                def check():
+                def check(*, fresh_ssl=None):
+                    if fresh_ssl is not None:
+                        # Exercise actual application connection creation after
+                        # each reload, not just an already pooled connection.
+                        engine.dispose()
+                        with engine.connect() as conn:
+                            fact=conn.execute(text(
+                                "SELECT current_database(), current_user, ssl "
+                                "FROM pg_stat_ssl WHERE pid=pg_backend_pid()")).one()
+                            assert tuple(fact)==(DB,"folio",fresh_ssl)
                     assert client.get("/api/health/ready").json()["status"]=="ready"
                     assert client.get("/api/v1/auth/me").json()["username"]=="ci-synthetic"
                     assert client.get("/api/v1/instruments/"+INSTRUMENT).status_code==200
@@ -241,8 +250,13 @@ def writer_session(cid, peer, address, source):
           '{target_start}','{day}','{start}','{day}',clock_timestamp()+interval '90 seconds');
         ALTER ROLE folio_md08_writer LOGIN PASSWORD '{password}' VALID UNTIL '{(now+timedelta(seconds=90)).isoformat()}';
     """)
+    assert q(cid,"""
+        SELECT rolcanlogin AND rolconnlimit=1 AND rolvaliduntil>clock_timestamp()
+           AND rolpassword LIKE 'SCRAM-SHA-256$%'
+        FROM pg_authid WHERE rolname='folio_md08_writer';
+    """)=="t"
     args=dict(role=WRITER,db=DB,address=address,tls=True,password=password)
-    # Old/incorrect secret denied before creating a physical session.
+    # Incorrect secret denied before creating a physical session.
     net.deny(peer,"password authentication failed",**{**args,"password":"wrong-fixture-secret"})
     proc=subprocess.Popen(net.psql_args(peer,**args),stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,bufsize=1)
@@ -271,6 +285,9 @@ def writer_session(cid, peer, address, source):
           'KR:005930','{INSTRUMENT}'::uuid,'{day}'::date,100,110,90,105,123,
           clock_timestamp());""")=="t"
         assert q(cid,"SELECT count(*) FROM public.price_bar;")=="1"
+        # A second physical connection with the same valid credential is
+        # refused while the first is holding the uncommitted write.
+        net.deny(peer,"too many connections for role",**args)
         # Expiry affects new authentication, NOT the already open transaction.
         sql(cid,"ALTER ROLE folio_md08_writer VALID UNTIL '2000-01-01T00:00:00Z';")
         net.deny(peer,"password authentication failed",**args)
@@ -290,6 +307,16 @@ def writer_session(cid, peer, address, source):
               AND datname='{DB}' AND backend_type='client backend'
               AND pid||'|'||backend_start||'|'||host(client_addr)='{identity}';""")
             assert result=="t","F3C3_EXACT_SESSION_FENCE_FAILED"
+        # Prove the original client cannot keep using its terminated session.
+        # psql may already have exited or detect termination on the next query.
+        if proc.poll() is None:
+            try:
+                proc.stdin.write("SELECT 1;\n")
+                proc.stdin.flush()
+            except (BrokenPipeError, OSError):
+                pass
+            proc.wait(timeout=5)
+        assert proc.returncode != 0, "F3C3_TERMINATED_CLIENT_NOT_FAILED"
         # NOLOGIN plus null secret and zero sessions, not TCP EOF success.
         deadline=time.monotonic()+5
         while not no_credential(cid):
@@ -324,8 +351,14 @@ WITH facts AS (
  WHERE n.nspname='public' AND c.relkind IN ('r','S','v','m','p','f')
  UNION ALL
  SELECT 'column:'||c.relname||':'||a.attname||':'||format_type(a.atttypid,a.atttypmod)||':'||a.attnotnull::text
+        ||':'||coalesce(pg_get_expr(d.adbin,d.adrelid),'')
  FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid JOIN pg_namespace n ON n.oid=c.relnamespace
+ LEFT JOIN pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum
  WHERE n.nspname='public' AND a.attnum>0 AND NOT a.attisdropped AND c.relkind IN ('r','p','v','m','f')
+ UNION ALL
+ SELECT 'index:'||pg_get_indexdef(i.indexrelid)
+ FROM pg_index i JOIN pg_class c ON c.oid=i.indrelid JOIN pg_namespace n ON n.oid=c.relnamespace
+ WHERE n.nspname='public'
  UNION ALL
  SELECT 'constraint:'||c.relname||':'||k.conname||':'||pg_get_constraintdef(k.oid)
  FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid JOIN pg_namespace n ON n.oid=c.relnamespace
@@ -360,6 +393,8 @@ def synthetic_restore(source, target):
     assert q(target,LOGICAL)==q(source,LOGICAL)
     assert q(target,acl.DATA)==q(source,acl.DATA)
     for cid in (source,target):
+        # Same guarded baseline as F3C1; no mutation in these DO blocks.
+        sql(cid,transaction((IDENTITY,PREFLIGHT)))
         assert q(cid,acl.ABSENT)=="t"
         assert q(cid,"SELECT count(*) FROM public.auth_session;")=="0"
         assert q(cid,"SELECT count(*) FROM public.price_bar_conflict_resolution;")=="1"
@@ -415,7 +450,7 @@ def main():
             assert baseline_hash==hashlib.sha256(BASE_HBA.encode()).hexdigest()
 
             with actual_backend(address,db) as (check,md06_replay):
-                original=check()
+                original=check(fresh_ssl=False)
                 data=q(db,acl.DATA)
                 # Cross-layer failure after ACL + TLS/HBA applied but before
                 # any credential. Run the same explicit inverse, then verify.
@@ -426,12 +461,13 @@ def main():
                 except InjectedFailure:
                     restore_transport_and_acl(db,baseline_hash,ssl_setting)
                 assert q(db,acl.SNAPSHOT)==baseline and q(db,acl.DATA)==data
-                assert check()==original
+                assert check(fresh_ssl=False)==original
                 print("FOLIOSENTRY_MD08C5F3C3_PRE_CREDENTIAL_FAULT_RECOVERY_PASS",flush=True)
 
                 sql(db,transaction(INSTALL))
                 activate_transport(db,source)
                 assert check()==original
+                assert check(fresh_ssl=True)==original
                 md06_replay()
                 writer_session(db,peer,address,source)
                 assert check()==original and q(db,acl.DATA)==data
@@ -439,7 +475,8 @@ def main():
                 # previously passed C1 trigger matrix.
                 acl.denied(db,"DELETE FROM public.price_bar_conflict_resolution;","PRICE_CONFLICT_APPEND_ONLY")
                 restore_transport_and_acl(db,baseline_hash,ssl_setting)
-                assert check()==original and q(db,acl.DATA)==data and q(db,acl.SNAPSHOT)==baseline
+                assert check()==original and check(fresh_ssl=False)==original
+                assert q(db,acl.DATA)==data and q(db,acl.SNAPSHOT)==baseline
                 assert q(db,"SELECT pg_postmaster_start_time();")==started
                 assert all(net.endpoint(c,network,nid)==pins[c] for c in pins)
                 print("FOLIOSENTRY_MD08C5F3C3_BACKEND_MD06_AND_INVERSE_PASS",flush=True)
