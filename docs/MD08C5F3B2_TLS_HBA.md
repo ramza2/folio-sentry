@@ -75,3 +75,29 @@ MD06 tests remain selected by CI impact gate. Hosted CI not run at authoring.
   limit and excessive terminal bytes. Local isolated helper reproduction
   passed; full PostgreSQL/relay CI still required. No existing failed CI
   evidence is replaced, and no HBA/TLS security check is relaxed.
+
+## R3 — chained relay terminal handling
+
+- CI #526: worker TLS connection and R2 worker bridge close returned;
+  FixedPostgresRelay completion assertion failed. The previous fixture
+  discarded its precise exception. Do not claim a confirmed root cause.
+- Actual Linux loopback reproduction: repeated SHUT_WR after a completed
+  bidirectional FIN exchange returns ENOTCONN (107), SO_ERROR=0 and EOF.
+  RST instead produces a pending socket error. This is an observed kernel
+  case, not proof that CI #526 encountered the same errno.
+- Shared bounded pump now recognizes only terminal IPv4 ENOTCONN with
+  both buffers empty, no pending SO_ERROR and nonblocking peek EOF, after
+  opposite-direction EOF. Any other error or pending data remains failure.
+  No relaxation of byte/idle/deadline/peer/connection limits. Stream faults
+  retain their original fixed public code plus sanitized stage/errno.
+- CI fixture records the actual FixedPostgresRelay error and checks zero
+  writer sessions after successful and denied rounds. A bounded read-only
+  census permits backend teardown scheduling; no writer reconnect or
+  forced termination.
+- Added actual TCP FIN and RST regression tests and chained TCP-Unix-TCP
+  duplex/late-terminal-byte test. Local extracted-function harness passed
+  13 cases (10 chained repetitions, 2 FIN guard cases, 1 RST case).
+  This is not a run of the complete repository suite or PostgreSQL TLS.
+  Full hosted CI and the HBA rejection matrix remain mandatory.
+- Prior CI #522/#523/#526 failure evidence retained. No deployment,
+  production DB/HBA change, KIS call or live activation.
