@@ -569,6 +569,15 @@ def _execute_supervised_synthetic(
                 relays.assert_ready()
             run = call(["start", "-a", cid], until=launch_deadline, cap=plan.run_budget_seconds)
             exit_code = run.returncode
+            if protocol_fixture is not None:
+                # Fixed-code child evidence only; never dump raw container
+                # output, SQL, payload, trace, credentials or environment.
+                for line in (run.stdout or "").splitlines():
+                    if (re.fullmatch(r"MD08C3_(?:F4B1_[A-Z_]+=(?:YES|[0-9]+)|ERROR=MD08_[A-Z0-9_:]+)", line)
+                            or line == "MD08C4B_STATUS=F4B1_SEEDED_JOB_BOUND"
+                            or re.fullmatch(r"MD08C4B_ERROR=MD08_[A-Z0-9_:]+",line)
+                            or re.fullmatch(r"MD08C4B_STATUS=ONESHOT_SUPERVISOR_DONE EXIT=-?[0-9]+ TIMEOUT=(?:yes|no) GROUP_EXITED=(?:yes|no) SNAPSHOT_BOUND=yes",line)):
+                        print(line,flush=True)
             outcome = any(line.startswith("MD08C3_STATUS=EMPTY_ADVANCED_UNVERIFIED ")
                           and line.endswith("SYNTHETIC=yes")
                           for line in (run.stdout or "").splitlines())
