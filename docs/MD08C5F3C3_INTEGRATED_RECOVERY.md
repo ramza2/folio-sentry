@@ -1,0 +1,101 @@
+# MD08C5-F3C3 — ACL/TLS/HBA 통합 복구 및 서비스 회귀 검증 후보
+
+## 기준
+
+- PR #95 squash main: `ec4f929aef0389375e9c08abeabcd02301f3641e`.
+- PR #95 CI #549 8/8 PASS, F3C2 실제 격리 PG17 전환 5개 marker PASS.
+  F3C1 권한 lifecycle, F3B3 운영 조사, F3B2 R6 검증 이력은 유지한다.
+- F3B3-OPS: 운영 PG17.12 / revision 20261210_conflict01,
+  SSL OFF, parsed HBA 7개, 기존 TCP Backend 및 local Unix backup,
+  후보 roles/schema 미설치. 운영의 HBA 원본 byte, loaded equivalence,
+  인증서 유효성, 실제 미래 Relay source는 미검증이다.
+- R6 raw STREAM_FAILED 및 VERIFIED_TERMINAL_RESET/CI_ADMISSION_ONLY
+  분류를 변경하지 않는다. 이번 검사는 SQL session fencing과
+  uncommitted transaction rollback이지 정상 TCP EOF 판정이 아니다.
+
+## 범위 및 격리 경계
+
+GitHub-hosted CI 전용 새 harness. F3C1의 고정 SQL 및 F3C2의 HBA
+생성기/격리 helper를 import하되 기존 main test는 호출하지 않는다.
+기존 CI의 필수 회귀 step과 gate는 보존한다. 운영 설치 스크립트,
+애플리케이션/마이그레이션 변경, 실 KIS, Cursor, 운영 DB/HBA/TLS
+변경, 운영 백업, 배포 및 MD08 활성화 금지.
+
+고유 label의 Docker internal network, DB 및 Writer peer 각 1개,
+별도 network=none 복원 DB 1개, no published port, tmpfs PGDATA.
+호스트의 기존 CI 설치된 Python에서 실제 FastAPI TestClient 및
+SQLAlchemy engine을 사용한다. 오직 확인한 disposable DB endpoint로
+접속하며 기존 CI service DB는 변경하지 않는다. 실제 Backend
+container/HTTP network server의 운영 배포 검증은 아니다.
+실제 Alembic offline SQL을 revision 20261210_conflict01까지 적용,
+F3C1 합성 seed만 사용. 1일 CA/cert 및 synthetic credentials.
+기존 후보를 재사용하기 위해 C1 fixture DB 이름
+folio_md08_f3c1_ci를 새 cluster에서 사용한다. C2의 hostssl 규칙 중
+고정 fixture DB token 한 곳만 C1 이름으로 대체한다.
+
+## 통합 시나리오
+
+1. Baseline: 기존 schema/effective ACL 및 합성 data fingerprint,
+   HBA hash/SSL setting/postmaster start/endpoint 확인. 실제 owner
+   hash를 생성하여 secure cookie 로그인, ready, 비인증 차단,
+   종목 조회, MD06 conflict summary/listing, resolution OFF 확인.
+2. 사전 credential 장애 주입: F3C1 INSTALL transaction, C2 HBA 및
+   SSL ON reload, 실제 Writer local 접속 거부 확인 후 고의 exception.
+   아직 credential 없음/NOLOGIN/세션 0/승인 scope 0 확인하고 HBA
+   및 SSL 원복, F3C1 REMOVE transaction 실행. 원래 ACL/data/API
+   결과 일치 및 신규 plaintext Backend 연결을 확인.
+3. 통합 재설치: 실제 owner API session 유지, SQLAlchemy pool을
+   재생성한 신규 연결에서 TLS 협상 확인. 이는 기존 app libpq
+   기본 prefer 호환성이지 기존 Backend verify-full 보증이 아니다.
+   MD06 실제 load_targets/store_batch strict 경로를 합성 기존 일봉
+   replay로 실행. 동일 가격은 unchanged, 상이한 가격은 거부.
+   MD06 ledger/정정의 별도 activation gate는 우회하지 않는다.
+4. Credential lifecycle: 정확한 승인 window, 무작위 합성 SCRAM
+   secret 및 90초 VALID UNTIL, CONNECTION LIMIT 1, TLS verify-full
+   및 channel binding으로 Writer 접속. 잘못된 비밀번호 거부,
+   두 번째 물리 연결 거부. 승인된 새로운 합성 일봉을 제한 함수로
+   INSERT하고 transaction은 열린 채 유지. 다른 세션에서는
+   미커밋 row가 보이지 않는지 확인.
+5. Expiry/장애 주입: fixture VALID UNTIL을 과거로 변경, 신규
+   로그인 거부 및 기존 session이 계속 살아 있음 입증. owner
+   API도 이 상태에서 정상 동작해야 한다. commit 전 supervisor loss
+   exception을 주입하고 Writer NOLOGIN PASSWORD NULL, 제거 guard
+   거부 확인. 정확한 PID + backend_start + role + database +
+   source + backend_type으로 제한한 단일 pg_terminate_backend.
+   기존 client SQL 실패, 세션 0, revoked secret 거부, 미커밋
+   일봉 rollback 및 synthetic scope 제거 확인. 실제 crash,
+   host power loss, hard deadline supervisor는 F4 대상.
+6. 원복: credential 없음/세션 0/scope 0 확인 후 legacy HBA bytes,
+   SSL OFF 및 setting source/auto.conf override 복구, ACL REMOVE.
+   baseline effective ACL/data, 기존 trigger denial, 동일 owner
+   API snapshot, 신규 plaintext connection, DB 기동/endpoint 불변.
+   기존 auth session은 logout으로 회수한다.
+7. 합성 backup/restore: 운영과 동일한 pg_dump custom/no-owner/
+   no-acl 및 local Unix folio 접속 옵션, 4MiB 이하의 메모리
+   archive를 별도 network=none 빈 PG17로 pg_restore single
+   transaction/exit-on-error. SHA256 일치, revision, OID와 무관한
+   schema fingerprint (columns/defaults/indexes/constraints/routines/
+   triggers), F3C1 baseline preflight, seed data digest, auth session 0,
+   audit resolution row 및 immutable trigger 재검증.
+   실제 운영 archive/credential/시세 및 파일 백업은 사용하지 않는다.
+8. 성공/실패 시 정확한 fixture ID/label로만 container/network/
+   volume 및 임시 cert를 정리. 실패 시 disposable 환경 제거이며,
+   운영 자동 rollback은 수행하지 않는다.
+
+## 성공 마커
+
+- FOLIOSENTRY_MD08C5F3C3_PRE_CREDENTIAL_FAULT_RECOVERY_PASS
+- FOLIOSENTRY_MD08C5F3C3_CREDENTIAL_FENCE_UNCOMMITTED_ROLLBACK_PASS
+- FOLIOSENTRY_MD08C5F3C3_BACKEND_MD06_AND_INVERSE_PASS
+- FOLIOSENTRY_MD08C5F3C3_SYNTHETIC_BACKUP_RESTORE_PASS
+- FOLIOSENTRY_MD08C5F3C3_ISOLATED_INTEGRATED_RECOVERY_PASS
+
+## 한계
+
+신규 통합 CI는 아직 실행 결과 미확인. 실제 운영 credential 발급/
+보관/폐기, TLS CA/cert lifecycle, 운영 HBA exact preflight,
+기존 full MD06 ledger admission/write, 운영 backup restore 및
+실제 Worker+Relay supervisor/deadline/crash는 이번 범위 밖이다.
+F3C3는 합성 장애 주입 및 서버에서 제한된 session 종료를 검사하며
+실제 운영에서의 강제 종료 승인이나 애플리케이션 commit 증거가
+아니다. 기존 운영 활성화 HOLD 유지.
