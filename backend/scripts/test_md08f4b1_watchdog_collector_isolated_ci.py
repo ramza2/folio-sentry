@@ -365,7 +365,7 @@ class Fixture:
             return False
 
 
-def main(*, fixture_type=Fixture, verify_run=None, progress_fault=False):
+def main(*, fixture_type=Fixture, verify_run=None, progress_fault=False, crash_case=None):
     # Reuse exact setup/teardown for the F4B2 isolated boundary cases.
     # Default F4B1 behavior and success markers remain unchanged.
     require_ci_protocol()
@@ -432,40 +432,47 @@ def main(*, fixture_type=Fixture, verify_run=None, progress_fault=False):
             f4a.migrate(db)
             baseline=q(db,acl.SNAPSHOT)
             sql(db,f4a.fixed_lifecycle(f4a.INSTALL))
-            original_show=watchdog._fake_show
-            def capture(**kwargs):
-                table=original_show(**kwargs)
-                table_ref.append(table)
-                return table
-            fixture=fixture_type(db,pin,gateway,client/"server-ca.crt",parent,table_ref,registry)
-            hooks=HostedProtocolFixture(fixture.start,fixture.assert_ready,fixture.verify_outcome,fixture.close,
-                                        progress_fault=progress_fault)
-            with patch.object(watchdog,"_registry_root",lambda:registry), \
-                 patch.object(watchdog,"_fake_show",capture), \
-                 patch.object(db_relay,"_require_live_gate",require_ci_protocol), \
-                 patch.object(db_relay,"DB_PROJECT",name),patch.object(db_relay,"DB_NETWORK",network):
-                evidence=watchdog.execute_supervised_synthetic(parent=parent,image_id=image,
-                    expected_revision=revision,run_id=run_id,hard_timeout_seconds=30,
-                    synthetic_relays=True,protocol_fixture=hooks)
-            if verify_run is None:
-                print("F4B1_WATCHDOG_REASON="+evidence.reason,flush=True)
-                assert evidence.reason=="PASS" and evidence.exit_code==0
-                assert evidence.cleanup_verified and evidence.synthetic_outcome_seen
-                assert not (registry/"pending.json").exists()
-                expected_rows="2"
-            else:
-                expected_rows=verify_run(fixture,evidence,hooks,revision,image,run_id)
+            if crash_case is not None:
+                assert os.environ.get("FOLIOSENTRY_MD08F4C1_ISOLATED_CRASH_TEST")=="yes"
+                assert fixture_type is Fixture and verify_run is None and not progress_fault
+                expected_rows=crash_case(db,pin,gateway,client/"server-ca.crt",parent,registry,
+                                         revision,image,run_id,name,network)
                 assert expected_rows in ("1","2")
-            assert (parent/f"md08c5d1-{run_id}.intent.json").is_file()
-            result=json.loads((Path(evidence.scratch)/"watchdog-result.json").read_text())
-            assert result["cleanup_verified"] and result["reason"]==evidence.reason
+            else:
+                original_show=watchdog._fake_show
+                def capture(**kwargs):
+                    table=original_show(**kwargs)
+                    table_ref.append(table)
+                    return table
+                fixture=fixture_type(db,pin,gateway,client/"server-ca.crt",parent,table_ref,registry)
+                hooks=HostedProtocolFixture(fixture.start,fixture.assert_ready,fixture.verify_outcome,fixture.close,
+                                            progress_fault=progress_fault)
+                with patch.object(watchdog,"_registry_root",lambda:registry), \
+                     patch.object(watchdog,"_fake_show",capture), \
+                     patch.object(db_relay,"_require_live_gate",require_ci_protocol), \
+                     patch.object(db_relay,"DB_PROJECT",name),patch.object(db_relay,"DB_NETWORK",network):
+                    evidence=watchdog.execute_supervised_synthetic(parent=parent,image_id=image,
+                        expected_revision=revision,run_id=run_id,hard_timeout_seconds=30,
+                        synthetic_relays=True,protocol_fixture=hooks)
+                if verify_run is None:
+                    print("F4B1_WATCHDOG_REASON="+evidence.reason,flush=True)
+                    assert evidence.reason=="PASS" and evidence.exit_code==0
+                    assert evidence.cleanup_verified and evidence.synthetic_outcome_seen
+                    assert not (registry/"pending.json").exists()
+                    expected_rows="2"
+                else:
+                    expected_rows=verify_run(fixture,evidence,hooks,revision,image,run_id)
+                    assert expected_rows in ("1","2")
+                assert (parent/f"md08c5d1-{run_id}.intent.json").is_file()
+                result=json.loads((Path(evidence.scratch)/"watchdog-result.json").read_text())
+                assert result["cleanup_verified"] and result["reason"]==evidence.reason
             assert f4a.credential_clear(db) and q(db,"SELECT count(*) FROM md08_restricted.approved_window;")=="0"
             sql(db,f4a.fixed_lifecycle(f4a.REMOVE))
             assert q(db,acl.ABSENT)=="t" and q(db,acl.SNAPSHOT)==baseline
             assert q(db,"SELECT count(*) FROM public.price_bar;")==expected_rows
             assert db_relay.MD08_F2C1_LIVE_DB_RELAY_ACTIVATED is False
             assert kis_relay.MD08_F2B2_LIVE_RELAY_ACTIVATED is False
-            if verify_run is None:
+            if verify_run is None and crash_case is None:
                 print("FOLIOSENTRY_MD08C5F4B1_WATCHDOG_PENDING_CLEANUP_PASS",flush=True)
         finally:
             # Use successful full-ID listing and exact run ownership. No
@@ -496,7 +503,7 @@ def main(*, fixture_type=Fixture, verify_run=None, progress_fault=False):
                     '{{.Id}}|{{index .Config.Labels "foliosentry.fixture"}}',tag)==found+"|"+name
                 docker("image","rm",tag,timeout=30)
             assert not docker("image","ls","-q",tag)
-    if verify_run is None:
+    if verify_run is None and crash_case is None:
         print("FOLIOSENTRY_MD08C5F4B1_ISOLATED_WATCHDOG_COLLECTOR_PASS",flush=True)
 
 
