@@ -103,10 +103,27 @@ def free_port():
 
 
 def psql(cid, port, command):
-    return run(["docker", "exec", "-i", cid, "psql", "-X", "-w", "-qAt",
-                "-v", "ON_ERROR_STOP=1", "-h", "/var/run/postgresql",
-                "-p", str(port), "-U", "postgres", "-d", DB_NAME],
-               input=command)
+    result = subprocess.run(
+        ["docker", "exec", "-i", cid, "psql", "-X", "-w", "-qAt",
+         "-v", "ON_ERROR_STOP=1", "-h", "/var/run/postgresql",
+         "-p", str(port), "-U", "postgres", "-d", DB_NAME],
+        input=command, capture_output=True, text=True, timeout=30, check=False)
+    if result.returncode:
+        # A bounded fixed-code diagnosis, not raw stderr or SQL.
+        diagnostic = result.stderr.lower()
+        categories = (
+            ("NOT_READY", ("database system is starting up", "database system is shutting down",
+                           "not yet accepting connections")),
+            ("SOCKET", ("no such file or directory", "connection refused")),
+            ("AUTH", ("authentication failed", "pg_hba.conf rejects", "no pg_hba.conf entry")),
+            ("DB_ROLE", ("does not exist", "not permitted to log in")),
+            ("CONTAINER", ("is not running", "no such container", "oci runtime exec failed")),
+        )
+        kind = next((key for key, phrases in categories
+                     if any(phrase in diagnostic for phrase in phrases)), "UNCLASSIFIED")
+        print("MD08_F3B2_PSQL_FAILURE_CLASS=" + kind, flush=True)
+        raise RuntimeError("MD08_F3B2_FIXTURE_COMMAND_FAILED:docker")
+    return result.stdout.strip()
 
 
 def direct_params(port, ca, password):
@@ -417,20 +434,36 @@ def main():
                        '-c password_encryption=scram-sha-256 '
                        '-c log_disconnections=on -c "log_line_prefix=%p "'], env=env)
             assert len(cid) == 64
-            # Wait until the final TCP server is running, not initdb's local
-            # temporary server. Probe the fixture's local psql afterwards.
+            # A TCP accept alone does not prove initdb has completed or
+            # that the final postmaster accepts SQL. Wait for PID 1 to be
+            # postgres AND the fixed local Unix endpoint to be ready.
+            # Readiness polling only; never retry authenticated test SQL.
             until = time.monotonic()+45
             while True:
-                try:
-                    with socket.create_connection(("127.0.0.1", port), timeout=0.5):
-                        break
-                except OSError:
-                    state = fixture_state(cid)
-                    if state.split()[0] in ("exited", "dead") or time.monotonic() >= until:
-                        report_startup_failure(cid)
-                        raise RuntimeError("MD08_F3B2_FIXTURE_STARTUP_FAILED") from None
-                    time.sleep(0.2)
-            facts = psql(cid, port, "SELECT current_database(), current_user, current_setting('ssl');")
+                state = fixture_state(cid)
+                if state.split()[0] in ("exited", "dead") or time.monotonic() >= until:
+                    report_startup_failure(cid)
+                    raise RuntimeError("MD08_F3B2_FIXTURE_STARTUP_FAILED")
+                ready = subprocess.run(
+                    ["docker", "exec", cid, "sh", "-ec",
+                     'test "$(cat /proc/1/comm)" = postgres && '
+                     'pg_isready -q -h /var/run/postgresql -p "$PGPORT" -U postgres -d '+DB_NAME],
+                    capture_output=True, text=True, timeout=5, check=False)
+                if ready.returncode == 0:
+                    try:
+                        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                            break
+                    except OSError:
+                        pass
+                time.sleep(0.2)
+            print("MD08_F3B2_FINAL_POSTMASTER_READY=YES", flush=True)
+            # One identity query, no retry or fallback. Report only fixed
+            # error classes if readiness was misleading.
+            try:
+                facts = psql(cid, port, "SELECT current_database(), current_user, current_setting('ssl');")
+            except RuntimeError:
+                report_startup_failure(cid)
+                raise
             assert facts == DB_NAME+"|postgres|on"
             assert psql(cid, port, "SELECT count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL;") == "0"
             assert psql(cid, port, "SELECT current_setting('server_version_num')::int / 10000;") == "17"
