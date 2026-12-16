@@ -68,6 +68,7 @@ CANDIDATE_SQL = (
     "GRANT SELECT, UPDATE (singleton) ON md08_restricted.approved_window TO folio_md08_definer",
     """
 CREATE FUNCTION md08_restricted.write_bar(
+    p_approval text, p_job uuid, p_attempt uuid, p_start date, p_end date,
     p_key text, p_instrument uuid, p_day date, p_open numeric, p_high numeric,
     p_low numeric, p_close numeric, p_volume numeric, p_fetched timestamptz
 ) RETURNS boolean
@@ -85,11 +86,16 @@ BEGIN
     END IF;
 
     -- The writer cannot read, create, extend or replace this owner-issued
-    -- scope. Lock it before the instrument; a scope replacement waits for
-    -- the enclosing write transaction. No caller-controlled date expansion.
+    -- scope. Bind the exact approval/job/attempt/window on every direct call.
+    -- Lock it before the instrument; a scope replacement waits for the
+    -- enclosing transaction. Matching identifiers are not session authentication.
     SELECT w.singleton INTO scope_id
       FROM md08_restricted.approved_window AS w
      WHERE w.singleton IS TRUE AND w.expires_at > clock_timestamp()
+       AND w.approval_id = p_approval AND w.job_id = p_job
+       AND w.attempt_id = p_attempt
+       AND w.window_start = p_start AND w.window_end = p_end
+       AND w.instrument_key = p_key AND w.instrument_id = p_instrument
      FOR SHARE OF w;
     IF scope_id IS DISTINCT FROM true THEN
         RAISE EXCEPTION 'MD08_F2D4_WINDOW_DENIED';
@@ -139,6 +145,9 @@ BEGIN
         SELECT 1 FROM md08_restricted.approved_window AS w
          WHERE w.singleton IS TRUE AND w.instrument_key = p_key
            AND w.instrument_id = p_instrument
+           AND w.approval_id = p_approval AND w.job_id = p_job
+           AND w.attempt_id = p_attempt
+           AND w.window_start = p_start AND w.window_end = p_end
            AND p_day BETWEEN w.window_start AND w.window_end
            AND w.expires_at > clock_timestamp()
     ) THEN
@@ -174,9 +183,9 @@ END;
 $body$
 """,
     """REVOKE ALL ON FUNCTION md08_restricted.write_bar(
-        text, uuid, date, numeric, numeric, numeric, numeric, numeric, timestamptz) FROM PUBLIC""",
+        text, uuid, uuid, date, date, text, uuid, date, numeric, numeric, numeric, numeric, numeric, timestamptz) FROM PUBLIC""",
     """ALTER FUNCTION md08_restricted.write_bar(
-        text, uuid, date, numeric, numeric, numeric, numeric, numeric, timestamptz)
+        text, uuid, uuid, date, date, text, uuid, date, numeric, numeric, numeric, numeric, numeric, timestamptz)
         OWNER TO folio_md08_definer""",
     """CREATE FUNCTION md08_restricted.scope_matches(
         p_approval text, p_job uuid, p_attempt uuid, p_key text,
@@ -202,12 +211,14 @@ $body$
         TO folio_md08_writer""",
     "REVOKE CREATE ON SCHEMA md08_restricted FROM folio_md08_definer",
     """GRANT EXECUTE ON FUNCTION md08_restricted.write_bar(
-        text, uuid, date, numeric, numeric, numeric, numeric, numeric, timestamptz)
+        text, uuid, uuid, date, date, text, uuid, date, numeric, numeric, numeric, numeric, numeric, timestamptz)
         TO folio_md08_writer""",
 )
 
 _WRITE_BAR = text("""
 SELECT md08_restricted.write_bar(
+    CAST(:approval AS text), CAST(:job AS uuid), CAST(:attempt AS uuid),
+    CAST(:start AS date), CAST(:end AS date),
     CAST(:key AS text), CAST(:instrument AS uuid), CAST(:day AS date),
     CAST(:open AS numeric), CAST(:high AS numeric), CAST(:low AS numeric),
     CAST(:close AS numeric), CAST(:volume AS numeric), CAST(:fetched AS timestamptz)
@@ -255,6 +266,7 @@ def require_approved_window(session: Session, *, approval_id: str, job_id: str,
 
 def persist_restricted_reference_batch(
     session: Session, bound: BoundPilotInstrument, batch: DailyBarBatch, *, now: datetime,
+    approval_id: str, job_id: str, attempt_id: str, window,
     allow_write: bool = False,
 ) -> PriceBarWriteResult:
     """Candidate contract, caller owns transaction, no live runtime wiring.
@@ -274,13 +286,16 @@ def persist_restricted_reference_batch(
         raise PriceBarStorageError("MD08_F2C2_PILOT_DENIED")
     bars = validate_reference_batch(batch, now=now)
     require_ci_restricted_session(session)
-    if not bars:
-        return PriceBarWriteResult(0, 0)
     inserted = unchanged = 0
     try:
         with session.begin_nested():
+            # Empty batches also require an exact, unexpired approved scope.
+            require_approved_window(session, approval_id=approval_id, job_id=job_id,
+                                    attempt_id=attempt_id, bound=bound, window=window)
             for bar in bars:
                 result = session.execute(_WRITE_BAR, {
+                    "approval": approval_id, "job": job_id, "attempt": attempt_id,
+                    "start": window.start, "end": window.end,
                     "key": bound.key, "instrument": bound.instrument_id, "day": bar.session_date,
                     "open": bar.open, "high": bar.high, "low": bar.low, "close": bar.close,
                     "volume": bar.volume, "fetched": bar.fetched_at,
