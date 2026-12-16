@@ -93,3 +93,35 @@ before_commit scenario의 실제 Supervisor SIGKILL 이후에만 수행.
 정상 종료 evidence로 재분류하지 않는다. 운영 DB/HBA/TLS 변경,
 신규 운영 backup, 실제 KIS, Cursor, 배포 및 MD08 활성화 없음.
 MiniPC 실제 환경 검증 및 별도 운영 승인 전 Pilot OFF 유지.
+
+
+## R1 — CI #570 장애 경계 확인 방식 보완
+
+- CI #570 (49750544734), auth-db-migration job 153260694887
+  step 24 FAIL: F4C1_DURABLE_BOUNDARY_UNPROVEN (line 413).
+  다른 6개 검사 job 성공, auth-db-migration 및 CI gate 실패.
+  기존 실패 증적 보존. 의도한 supervisor SIGKILL 및 독립
+  recovery 검증에는 도달하지 못했다(실패 cleanup과 구별).
+- 원인: 기존 run_isolated_worker는 stdout을 수집하고,
+  PID1 entrypoint는 worker 종료 후 result.stdout을 출력한다.
+  실행 중 docker logs에 child의 post-fsync marker가 즉시
+  나타날 것을 가정한 신규 F4C1 검증기의 오류다.
+  기존 PID1 출력 계약을 수정하거나 timeout을 완화하지 않는다.
+- 기존 crash boundary record의 _write_once가 file fsync 및
+  directory fsync를 마친 뒤에만 별도 private
+  f4c1-crash-boundary-ready.json을 write-once 방식으로 생성.
+  phase 및 실제 boundary file의 SHA256을 포함한다. 첫 write
+  실패 시 ACK 생성 금지. 단순 file existence를 증거로 사용하지
+  않는다. ACK가 아직 없거나 불완전하면 기존 bounded wait 내
+  조회만 반복하며 worker 재실행/재접속은 하지 않는다.
+- 관측 프로세스와 독립 recovery 모두 exact ACK + boundary
+  phase/digest/identity를 대조한다. 실제 transaction lock,
+  DB row visibility, running container, pending, exact CID,
+  role/scope/session/credential 및 cleanup 검사는 그대로 유지.
+  ACK는 기존 file/directory fsync 완료 증거이며 전원 손실
+  내구성을 별도로 증명하는 검사는 아니다.
+- 신규 단위 테스트 2개: marker digest 및 0600/write-once,
+  marker write/fsync 실패 시 ACK 미생성. 작성 시점 실행 미확인.
+- 신규 CI에서 F4C1_DURABLE_BOUNDARY_ACK=before_commit /
+  after_commit 및 기존 실제 SIGKILL/recovery marker가 모두
+  확인되어야 PASS. 기존 R6 분류, 운영 HOLD 및 Pilot OFF 유지.
