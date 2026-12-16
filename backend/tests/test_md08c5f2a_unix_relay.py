@@ -1,10 +1,12 @@
 """F2-A exercises real local Unix sockets only; no Docker or TCP dialing."""
 from __future__ import annotations
 
+import errno
 import os
 from pathlib import Path
 import socket
 import stat
+import struct
 import tempfile
 import threading
 import time
@@ -279,3 +281,104 @@ def test_concurrent_serve_and_close_rejected(private_dir):
     finally:
         upstream.close()
         peer.close()
+
+
+@pytest.mark.parametrize("empty", [True, False])
+def test_already_closed_tcp_fin_requires_no_pending_bytes(empty):
+    # Real Linux TCP terminal state: a duplicate SHUT_WR after both FINs
+    # can report ENOTCONN. Only clean EOF with no pending relay data qualifies.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        with socket.create_connection(listener.getsockname(), timeout=2) as target:
+            peer, _ = listener.accept()
+            with peer:
+                peer.settimeout(2)
+                target.shutdown(socket.SHUT_WR)
+                assert peer.recv(1) == b""
+                peer.sendall(b"last-record")
+                peer.shutdown(socket.SHUT_WR)
+                assert target.recv(11, socket.MSG_WAITALL) == b"last-record"
+                assert target.recv(1) == b""
+            # Kernel must reproduce ENOTCONN; do not fake this on the CI host.
+            with pytest.raises(OSError) as err:
+                target.shutdown(socket.SHUT_WR)
+            assert err.value.errno == errno.ENOTCONN
+            if empty:
+                module._shutdown_write(target, buffers_empty=True)
+            else:
+                with pytest.raises(RelayError, match="MD08_F2A_STREAM_FAILED") as refused:
+                    module._shutdown_write(target, buffers_empty=False)
+                assert refused.value.phase == "shutdown"
+                assert refused.value.socket_errno == errno.ENOTCONN
+
+
+def test_tcp_reset_is_not_clean_eof():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        with socket.create_connection(listener.getsockname(), timeout=2) as target:
+            peer, _ = listener.accept()
+            peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            peer.close()
+            # Wait for RST without consuming the pending socket error.
+            import select
+            assert select.select([target], [], [], 2)[0]
+            with pytest.raises(RelayError, match="MD08_F2A_STREAM_FAILED"):
+                module._shutdown_write(target, buffers_empty=True)
+
+
+def test_two_pumps_preserve_duplex_and_terminal_records():
+    # Actual TCP -> Unix -> TCP, the shape of F3B2. The middle link is a
+    # socketpair: no external destination or PostgreSQL/KIS credentials.
+    limits = RelayLimits(max_connections=1, idle_seconds=2)
+    deadline = time.monotonic()+8
+    request, response, terminal = b"request", b"response", b"late-terminal-record"
+    results, errors = [], []
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as entry, \
+            socket.socket(socket.AF_INET, socket.SOCK_STREAM) as exit_listener:
+        for listener in (entry, exit_listener):
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+        with socket.create_connection(entry.getsockname(), timeout=2) as worker, \
+                socket.create_connection(exit_listener.getsockname(), timeout=2) as upstream:
+            client, _ = entry.accept()
+            remote, _ = exit_listener.accept()
+            left, right = socket.socketpair()
+            def pump(a, b):
+                try:
+                    with a, b:
+                        results.append(module._pump(a, b, deadline=deadline, limits=limits,
+                                                    remaining_bytes=limits.max_bytes))
+                except Exception as exc:
+                    errors.append(exc)
+            def remote_exchange():
+                try:
+                    with remote:
+                        remote.settimeout(2)
+                        assert remote.recv(len(request), socket.MSG_WAITALL) == request
+                        remote.sendall(response)
+                        assert remote.recv(1) == b""
+                        remote.sendall(terminal)
+                        remote.shutdown(socket.SHUT_WR)
+                except Exception as exc:
+                    errors.append(exc)
+            threads = [threading.Thread(target=pump, args=(client, left), daemon=True),
+                       threading.Thread(target=pump, args=(right, upstream), daemon=True),
+                       threading.Thread(target=remote_exchange, daemon=True)]
+            for thread in threads:
+                thread.start()
+            try:
+                worker.sendall(request)
+                assert worker.recv(len(response), socket.MSG_WAITALL) == response
+                worker.shutdown(socket.SHUT_WR)
+                assert worker.recv(len(terminal), socket.MSG_WAITALL) == terminal
+                assert worker.recv(1) == b""
+            finally:
+                for thread in threads:
+                    thread.join(8)
+            assert not any(thread.is_alive() for thread in threads)
+            assert not errors, errors
+            assert len(results) == 2
+            assert all(r.client_bytes == len(request) and
+                       r.upstream_bytes == len(response)+len(terminal) for r in results)
