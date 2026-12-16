@@ -1,0 +1,66 @@
+"""F4B1 hosted guard and existing watchdog default-off boundary."""
+from pathlib import Path
+
+import pytest
+
+from app import md08_c5f4b_protocol as protocol
+from app import md08_c5d1_watchdog as watchdog
+from app.md08_collector_runtime import RuntimeErrorCode
+from app.md08_c4b_oneshot import OneshotError
+
+
+@pytest.fixture
+def ci_flags(monkeypatch):
+    for name in ("FOLIOSENTRY_MD08F2C2_ISOLATED_DB_TEST",
+                 "FOLIOSENTRY_MD08F2D3_ISOLATED_PROTOCOL_TEST",
+                 "FOLIOSENTRY_MD08_C3_SYNTHETIC_INTEGRATION",
+                 "FOLIOSENTRY_MD08F3B2_ISOLATED_TLS_TEST",protocol.ENV_PROTOCOL):
+        monkeypatch.setenv(name,"yes")
+    monkeypatch.setenv("GITHUB_ACTIONS","true")
+    monkeypatch.setenv("RUNNER_ENVIRONMENT","github-hosted")
+    monkeypatch.setenv("FOLIOSENTRY_MD08_OPS_LIVE_HTTPS_APPROVED","no")
+    monkeypatch.setenv("FOLIOSENTRY_MD08_NEW_TOKEN_ISSUE_ALLOWED","no")
+    monkeypatch.setattr(protocol.os,"geteuid",lambda:1000)
+
+
+@pytest.mark.parametrize("name,value",[
+    (protocol.ENV_PROTOCOL,"no"),
+    ("GITHUB_ACTIONS","false"),
+    ("RUNNER_ENVIRONMENT","self-hosted"),
+    ("FOLIOSENTRY_MD08_OPS_LIVE_HTTPS_APPROVED","yes"),
+    ("FOLIOSENTRY_MD08_NEW_TOKEN_ISSUE_ALLOWED","yes"),
+    ("FOLIOSENTRY_MD08F3B2_ISOLATED_TLS_TEST","no"),
+    ("FOLIOSENTRY_MD08_C3_SYNTHETIC_INTEGRATION","no"),
+    ("PGHOST","127.0.0.1"),
+])
+def test_host_protocol_requires_all_isolated_guards(ci_flags,monkeypatch,name,value):
+    monkeypatch.setenv(name,value)
+    with pytest.raises(RuntimeErrorCode):
+        protocol.require_ci_protocol()
+
+
+def test_worker_network_namespace_required(ci_flags,monkeypatch):
+    monkeypatch.setattr(protocol.socket,"if_nameindex",lambda:[(1,"lo"),(2,"eth0")])
+    with pytest.raises(RuntimeErrorCode,match="MD08_F4B1_WORKER_ISOLATION_REQUIRED"):
+        protocol.require_ci_protocol(worker=True)
+
+
+def test_worker_root_denied(ci_flags,monkeypatch):
+    monkeypatch.setattr(protocol.os,"geteuid",lambda:0)
+    with pytest.raises(RuntimeErrorCode,match="MD08_F4B1_CI_ONLY"):
+        protocol.require_ci_protocol(worker=True)
+
+
+@pytest.mark.parametrize("synthetic_relays,custom_runner",[(False,False),(True,True)])
+def test_watchdog_rejects_protocol_without_real_synthetic_supervision(
+    ci_flags,monkeypatch,synthetic_relays,custom_runner,
+):
+    def untouched(*args,**kwargs):
+        raise AssertionError("fixture callback or registry must not be reached")
+    monkeypatch.setattr(watchdog,"_registry_root",untouched)
+    hooks=protocol.HostedProtocolFixture(untouched,untouched,untouched,untouched)
+    with pytest.raises(OneshotError,match="MD08_F4B1_FIXTURE_FORBIDDEN"):
+        watchdog.execute_supervised_synthetic(parent=Path("/unused"),
+            image_id="sha256:"+"a"*64,expected_revision="b"*40,run_id="c"*32,
+            synthetic_relays=synthetic_relays,protocol_fixture=hooks,
+            runner=untouched if custom_runner else watchdog._local_run)
