@@ -6,6 +6,7 @@ Default is read-only preflight; execution needs a separate exact confirmation.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import fcntl
 import getpass
 import hashlib
@@ -106,6 +107,175 @@ class Hold(RuntimeError):
     pass
 
 
+# Only fixed command names and coarse error categories leave memory.
+# Never retain raw argv, stdout, stderr, SQL, env, or traceback text.
+def command_operation(args):
+    args = list(args)
+    if args[:3] == ["/usr/bin/docker", "--host", "unix:///var/run/docker.sock"]:
+        tail = args[3:]
+        if not tail:
+            return "DOCKER_UNKNOWN"
+        verb = tail[0]
+        if verb == "create" and tail[1:] == ["--help"]:
+            return "DOCKER_CREATE_HELP"
+        if verb == "exec" and len(tail) >= 5 and tail[1:3] == ["--user", "postgres"]:
+            return {"psql": "DOCKER_EXEC_PSQL", "pg_isready": "DOCKER_EXEC_PG_ISREADY",
+                    "cat": "DOCKER_EXEC_PID1"}.get(tail[4], "DOCKER_EXEC_OTHER")
+        if verb in ("image", "container", "network") and tail[1:2] == ["inspect"]:
+            return "DOCKER_" + verb.upper() + "_INSPECT"
+        if verb in ("create", "start", "wait", "logs", "rm", "ps", "info", "version"):
+            return "DOCKER_" + verb.upper()
+        return "DOCKER_UNKNOWN"
+    return {"/usr/bin/git": "GIT_QUERY", "/usr/bin/systemctl": "SYSTEMD_QUERY",
+            "/usr/bin/date": "DATE_QUERY"}.get(args[0] if args else "", "UNKNOWN_COMMAND")
+
+
+def error_category(stderr):
+    # Classification is heuristic, not the original stderr. Never interpolate
+    # a match, a raw line, a host path, or a SQLSTATE supplied by stderr.
+    if not isinstance(stderr, str) or not stderr:
+        return "NO_STDERR"
+    text = stderr[:16384].lower()
+    for phrase, category in (
+        ("unknown flag", "UNSUPPORTED_FLAG"), ("flag provided but not defined", "UNSUPPORTED_FLAG"),
+        ("no such image", "IMAGE_MISSING"), ("no such container", "CONTAINER_MISSING"),
+        ("password authentication failed", "PG_AUTH_REJECTED"),
+        ("could not connect to server", "PG_CONNECTION"), ("connection refused", "CONNECTION_REFUSED"),
+        ("no space left", "NO_SPACE"), ("out of memory", "OUT_OF_MEMORY"),
+        ("read-only file system", "READONLY_FILESYSTEM"),
+        ("permission denied", "PERMISSION_DENIED"), ("operation not permitted", "OPERATION_NOT_PERMITTED"),
+        ("executable file not found", "EXECUTABLE_MISSING"), ("no such file or directory", "FILE_MISSING"),
+        ("failed to create shim", "SHIM_CREATE_FAILED"), ("oci runtime", "OCI_RUNTIME_ERROR"),
+        ("invalid mount config", "MOUNT_CONFIG_INVALID"), ("failed to mount", "MOUNT_FAILED"),
+        ("exec format error", "EXEC_FORMAT_ERROR"), ("invalid argument", "INVALID_ARGUMENT"),
+        ("conflict", "CONFLICT"), ("error:", "ERROR_REPORTED"),
+    ):
+        if phrase in text:
+            return category
+    return "UNCLASSIFIED_STDERR"
+
+
+class CommandFailure(Hold):
+    def __init__(self, code, operation, returncode, category):
+        self.code, self.operation, self.category = code, operation, category
+        self.returncode = returncode if type(returncode) is int and -255 <= returncode <= 255 else None
+        # Keep original top-level codes (timer wrappers depend on them).
+        super().__init__(code)
+
+    def evidence(self):
+        return {"code": self.code, "operation": self.operation,
+                "returncode": self.returncode, "error_category": self.category}
+
+# Contract codes, not arbitrary exception messages.
+JOURNAL_HOLD_CODES = frozenset((
+    "CANDIDATE_HEAD_OR_DIRTY",
+    "CANDIDATE_ROOT_DRIFT",
+    "CANDIDATE_SHA_REQUIRED",
+    "CANDIDATE_WORKTREE_REQUIRED",
+    "CLEANUP_UNKNOWN_OBJECT",
+    "COMMAND_FAILED",
+    "COMMAND_UNAVAILABLE_OR_TIMEOUT",
+    "CREATE_RESULT_UNKNOWN",
+    "DIAGNOSTIC_JOURNAL_INCOMPLETE",
+    "DIAGNOSTIC_JOURNAL_ROOT_INVALID",
+    "DIAGNOSTIC_JOURNAL_STAGE_INVALID",
+    "DIAGNOSTIC_JOURNAL_LIMIT",
+    "DIAGNOSTIC_JOURNAL_NAME_INVALID",
+    "OPERATING_UNIT_IDENTITY_MISMATCH",
+    "OPERATING_TIMER_UNKNOWN",
+    "OPERATING_TIMER_TARGET_MISMATCH",
+    "OPERATING_SERVICE_BUSY_OR_UNKNOWN",
+    "DIAGNOSTIC_JOURNAL_WRITE_FAILED",
+    "DOCKER_API_INCOMPATIBLE",
+    "DOCKER_COMPATIBILITY_ONLY_BASELINE_DRIFT",
+    "DOCKER_CREATE_FLAGS_UNSUPPORTED",
+    "DOCKER_LOG_DRIVER_UNSUPPORTED",
+    "DOCKER_NONE_NETWORK_UNSUPPORTED",
+    "DOCKER_RESOURCE_CAPABILITIES_UNSUPPORTED",
+    "DOCKER_VERSION_UNKNOWN",
+    "DUPLICATE_FIXTURE_ROLE",
+    "F4C2_HISTORICAL_PIN_DRIFT",
+    "F5B_BUSY",
+    "F5B_INCOMPLETE",
+    "F5B_INTERRUPTED",
+    "FIXTURE_BASELINE",
+    "FIXTURE_DB_EXITED",
+    "FIXTURE_DB_IDENTITY",
+    "FIXTURE_DB_NOT_READY",
+    "FIXTURE_DB_NOT_RUNNING",
+    "FIXTURE_DEADLINE",
+    "FIXTURE_FENCE",
+    "FIXTURE_GLOBAL_RESIDUAL",
+    "FIXTURE_IDENTITY_OR_POLICY",
+    "FIXTURE_IMAGE_ID_REQUIRED",
+    "FIXTURE_INTENT_DRIFT",
+    "FIXTURE_INTENT_PRESENT",
+    "FIXTURE_ISSUANCE",
+    "FIXTURE_MAY_HAVE_STARTED",
+    "FIXTURE_OWNER_MISMATCH",
+    "FIXTURE_PENDING_RELEASED",
+    "FIXTURE_PG17_REQUIRED",
+    "FIXTURE_RECOVERY_DRIFT",
+    "FIXTURE_REMOVE",
+    "FIXTURE_REMOVE_UNKNOWN",
+    "FIXTURE_RESIDUAL",
+    "FIXTURE_RUN_ID_INVALID",
+    "FIXTURE_SCOPE",
+    "FIXTURE_STARTED",
+    "FIXTURE_START_UNKNOWN",
+    "FIXTURE_STEP_ORDER",
+    "FIXTURE_UNEXPECTED_MOUNT",
+    "FIXTURE_UNEXPECTED_NETWORK",
+    "FIXTURE_WORKER_POLICY",
+    "FIXTURE_WRITER_SESSION",
+    "INCOMPATIBLE_ENVIRONMENT",
+    "INSUFFICIENT_DISK",
+    "INSUFFICIENT_MEMORY",
+    "INVALID_CONTAINER_CENSUS",
+    "INVALID_CONTAINER_ID",
+    "LOCAL_DOCKER_SOCKET_REQUIRED",
+    "LOCAL_IMAGE_MISSING",
+    "MINIPC_IDENTITY_REQUIRED",
+    "NEVER_STARTED_POLICY",
+    "OPERATING_BACKEND_IMAGE_DRIFT",
+    "OPERATING_BASELINE_DRIFT",
+    "OPERATING_FLAG_DRIFT",
+    "OPERATING_GIT_DRIFT",
+    "OPERATING_IMAGE_INVALID",
+    "OPERATING_JOBS_QUERY_FAILED",
+    "OPERATING_JOBS_UNKNOWN",
+    "OPERATING_JOB_PENDING",
+    "OPERATING_NEXT_TIMER_UNKNOWN",
+    "OPERATING_OBSERVATION_TIMEOUT",
+    "OPERATING_PROGRESS_MOUNT_DRIFT",
+    "OPERATING_SERVICE_DOWN",
+    "OPERATING_SERVICE_NOT_UNIQUE",
+    "OPERATING_SERVICE_UNHEALTHY",
+    "OPERATING_TIMER_IMMINENT",
+    "OPERATING_UNIT_PROPERTIES_UNKNOWN",
+    "OPERATING_UNIT_QUERY_FAILED",
+    "PRIOR_FAILURE_EVIDENCE_REQUIRES_REVIEW",
+    "PRIOR_FIXTURE_REMAINS",
+    "START_STATE_INVALID",
+    "STATE_DIR_NOT_PRIVATE",
+    "STATE_PARENT_INVALID",
+    "SYNTHETIC_HTTP_EXIT",
+    "SYNTHETIC_HTTP_RESULT",
+    "UNEXPECTED_IMAGE_VOLUME",
+    "UNKNOWN_FIXTURE_ROLE",
+))
+
+
+def command_detail(exc):
+    if isinstance(exc, CommandFailure):
+        return exc.evidence()
+    if isinstance(exc, Hold):
+        # Only statically recognized guard codes are allowed in the journal.
+        code = str(exc).split(" ", 1)[0]
+        return {"code": code if code in JOURNAL_HOLD_CODES else "CONTRACT_HOLD"}
+    return {"code": "UNEXPECTED_OR_INTERRUPTED"}
+
+
 def need(ok, code):
     if not ok:
         raise Hold(code)
@@ -122,10 +292,18 @@ def run(args, *, timeout=12, check=True):
     try:
         p = subprocess.run(args, env=env, capture_output=True, text=True,
                            timeout=timeout, check=False)
-    except (OSError, subprocess.TimeoutExpired):
-        raise Hold("COMMAND_UNAVAILABLE_OR_TIMEOUT") from None
-    if check:
-        need(p.returncode == 0, "COMMAND_FAILED")
+    except subprocess.TimeoutExpired:
+        raise CommandFailure("COMMAND_UNAVAILABLE_OR_TIMEOUT", command_operation(args),
+                             None, "TIMEOUT") from None
+    except OSError:
+        raise CommandFailure("COMMAND_UNAVAILABLE_OR_TIMEOUT", command_operation(args),
+                             None, "OS_ERROR") from None
+    except UnicodeError:
+        raise CommandFailure("COMMAND_UNAVAILABLE_OR_TIMEOUT", command_operation(args),
+                             None, "OUTPUT_DECODE_ERROR") from None
+    if check and p.returncode != 0:
+        raise CommandFailure("COMMAND_FAILED", command_operation(args),
+                             p.returncode, error_category(p.stderr))
     return p
 
 
@@ -341,6 +519,78 @@ def image_volumes(image):
     return json.loads(docker("image", "inspect", "--format", "{{json .Config.Volumes}}", image)) or {}
 
 
+# Conservative capability probe: no create/start/exec, not an actual run proof.
+CREATE_FLAGS = frozenset((
+    "--pull", "--name", "--label", "--network", "--ipc", "--restart",
+    "--no-healthcheck", "--security-opt", "--cpus", "--pids-limit", "--memory",
+    "--memory-swap", "--log-driver", "--log-opt", "--tmpfs", "--env",
+    "--read-only", "--cap-drop", "--user", "--entrypoint",
+))
+MIN_DOCKER_API = (1, 41)
+
+
+def docker_api_version(value):
+    if re.fullmatch(r"[1-9][0-9]{0,2}\.[0-9]{1,3}", value):
+        return tuple(map(int, value.split(".")))
+    raise Hold("DOCKER_VERSION_UNKNOWN")
+
+
+def docker_compatibility():
+    facts = docker("version", "--format",
+                   "{{.Client.APIVersion}}|{{.Server.APIVersion}}|{{.Server.MinAPIVersion}}", timeout=5)
+    parts = facts.split("|")
+    need(len(parts) == 3, "DOCKER_VERSION_UNKNOWN")
+    client, server, minimum = (docker_api_version(x) for x in parts)
+    need(min(client, server) >= MIN_DOCKER_API and
+         minimum <= min(client, server), "DOCKER_API_INCOMPATIBLE")
+    help_text = docker("create", "--help", timeout=5)
+    flags = set(re.findall(r"(?m)^[ \t]*(?:-[A-Za-z0-9],[ \t]*)?(--[a-z][a-z0-9-]*)(?=[ \t]|$)",
+                           help_text))
+    missing = sorted(CREATE_FLAGS - flags)
+    # Only fixed required flag names, never CLI help text.
+    need(not missing, "DOCKER_CREATE_FLAGS_UNSUPPORTED missing=" + ",".join(missing))
+    fields = docker("info", "--format",
+                    "{{.OSType}}|{{.MemoryLimit}}|{{.SwapLimit}}|{{.CPUCfsPeriod}}|{{.CPUCfsQuota}}|{{.PidsLimit}}",
+                    timeout=5)
+    required = ("memory", "swap", "cpu_period", "cpu_quota", "pids")
+    platform, sep, rest = fields.partition("|")
+    need(sep and platform == "linux", "DOCKER_API_INCOMPATIBLE")
+    observed = rest.split("|")
+    unavailable = [name for index, name in enumerate(required)
+                   if index >= len(observed) or observed[index] != "true"]
+    need(len(observed) == len(required) and not unavailable,
+         "DOCKER_RESOURCE_CAPABILITIES_UNSUPPORTED missing=" + ",".join(unavailable))
+    try:
+        log_drivers = json.loads(docker("info", "--format", "{{json .Plugins.Log}}", timeout=5))
+    except json.JSONDecodeError:
+        raise Hold("DOCKER_LOG_DRIVER_UNSUPPORTED") from None
+    need(isinstance(log_drivers, list) and all(isinstance(x, str) for x in log_drivers)
+         and "local" in log_drivers, "DOCKER_LOG_DRIVER_UNSUPPORTED")
+    need(docker("network", "inspect", "--format", "{{.Name}}|{{.Driver}}|{{.Scope}}", "none", timeout=5)
+         == "none|null|local", "DOCKER_NONE_NETWORK_UNSUPPORTED")
+    print("F5B_DOCKER_COMPATIBILITY_CHECKS=PASS", flush=True)
+
+
+def check_fixture_images(before):
+    need(set(image_volumes(before["db"][1])) <= {PGDATA} and
+         not image_volumes(before["backend"][1]), "UNEXPECTED_IMAGE_VOLUME")
+
+
+def compatibility_only(repo, expected):
+    # Historical evidence may remain. This mode never enumerates, modifies,
+    # releases or bypasses it for execution; no state directory is created.
+    check_host()
+    check_candidate(repo, expected)
+    before = operating_snapshot()
+    need(not container_ids("label=" + RUN_LABEL), "PRIOR_FIXTURE_REMAINS")
+    try:
+        check_fixture_images(before)
+        docker_compatibility()
+    finally:
+        need(operating_snapshot() == before and not container_ids("label=" + RUN_LABEL),
+             "DOCKER_COMPATIBILITY_ONLY_BASELINE_DRIFT")
+
+
 def preflight(repo, expected):
     check_host()
     check_candidate(repo, expected)
@@ -351,9 +601,9 @@ def preflight(repo, expected):
         need(stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid() and
              stat.S_IMODE(st.st_mode) == 0o700, "STATE_DIR_NOT_PRIVATE")
         need(not any(STATE.iterdir()), "PRIOR_FAILURE_EVIDENCE_REQUIRES_REVIEW")
-    need(set(image_volumes(before["db"][1])) <= {PGDATA} and
-         not image_volumes(before["backend"][1]), "UNEXPECTED_IMAGE_VOLUME")
+    check_fixture_images(before)
     resources()
+    docker_compatibility()
     quiet()
     return before
 
@@ -362,20 +612,96 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def write_once(root, name, value):
+def write_once(root, name, value, *, expected_root=None):
+    need(name == Path(name).name and name not in ("", ".", ".."),
+         "DIAGNOSTIC_JOURNAL_NAME_INVALID")
     path = root / name
     data = (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
     dfd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
+        st = os.fstat(dfd)
+        need(st.st_uid == os.geteuid() and stat.S_IMODE(st.st_mode) == 0o700
+             and (expected_root is None or (st.st_dev, st.st_ino, st.st_uid) == expected_root),
+             "DIAGNOSTIC_JOURNAL_ROOT_INVALID")
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     0o600, dir_fd=dfd)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
         os.fsync(dfd)
     finally:
         os.close(dfd)
     return path
+
+
+DIAGNOSTIC_STAGES = frozenset((
+    "PG_CREATE", "PG_START", "PG_READY_PROBE", "PG_SOCKET_IDENTITY", "PG_VERSION",
+    "PG_BASELINE_SCHEMA", "PG_BASELINE_READBACK", "SYNTHETIC_PENDING_RECORD",
+    "SCOPE_ISSUANCE", "SCOPE_READBACK", "NEVER_STARTED_CREATE", "RECOVERY_PLAN",
+    "ROLE_FENCE", "NEVER_STARTED_REMOVE", "SCOPE_DELETE_READBACK", "ABANDONMENT_RECORD",
+    "HTTP_CREATE", "HTTP_START", "HTTP_WAIT", "HTTP_VERIFY",
+    "CLEANUP_FIXTURES", "FINAL_GUARDS",
+))
+MAX_DIAGNOSTIC_RECORDS = 128
+
+
+class DiagnosticJournal:
+    """One new private fixture root, write-once stages; no retained-run edits."""
+
+    def __init__(self, root, run_id):
+        self.root, self.run_id = root, run_id
+        st = root.lstat()
+        need(stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid() and
+             stat.S_IMODE(st.st_mode) == 0o700 and root.resolve() == root,
+             "DIAGNOSTIC_JOURNAL_ROOT_INVALID")
+        self.identity = (st.st_dev, st.st_ino, st.st_uid)
+        self.sequence = 0
+        self.broken = False
+
+    def check_root(self):
+        st = self.root.lstat()
+        need(stat.S_ISDIR(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o700 and
+             (st.st_dev, st.st_ino, st.st_uid) == self.identity and
+             self.root.resolve() == self.root, "DIAGNOSTIC_JOURNAL_ROOT_INVALID")
+
+    def record(self, stage, status, detail=None):
+        need(stage in DIAGNOSTIC_STAGES and status in ("BEGIN", "PASS", "HOLD"),
+             "DIAGNOSTIC_JOURNAL_STAGE_INVALID")
+        self.check_root()
+        self.sequence += 1
+        need(self.sequence <= MAX_DIAGNOSTIC_RECORDS, "DIAGNOSTIC_JOURNAL_LIMIT")
+        value = {"schema": "F5B2_R2_STAGE_V1", "run_id": self.run_id,
+                 "sequence": self.sequence, "stage": stage, "status": status}
+        if detail is not None:
+            value["error"] = detail
+        write_once(self.root, f"diagnostic-{self.sequence:04d}.json", value,
+                   expected_root=self.identity)
+
+    def _record(self, stage, status, detail=None, *, best_effort=False):
+        try:
+            self.record(stage, status, detail)
+        except Exception:
+            self.broken = True
+            print("F5B_DIAGNOSTIC_JOURNAL_WRITE_FAILED stage=" + stage, flush=True)
+            if not best_effort:
+                raise Hold("DIAGNOSTIC_JOURNAL_WRITE_FAILED") from None
+
+    @contextmanager
+    def phase(self, stage, *, cleanup=False):
+        # A failed intent write prevents ordinary fixture mutation. Cleanup
+        # must still attempt exact-ID recovery even if diagnostic I/O failed.
+        self._record(stage, "BEGIN", best_effort=cleanup)
+        try:
+            yield
+        except BaseException as exc:
+            detail = command_detail(exc)
+            self._record(stage, "HOLD", detail, best_effort=True)
+            print("F5B_STAGE_HOLD=" + stage + " " +
+                  json.dumps(detail, sort_keys=True, separators=(",", ":")), flush=True)
+            raise
+        else:
+            self._record(stage, "PASS", best_effort=cleanup)
 
 
 class Fixtures:
@@ -383,6 +709,7 @@ class Fixtures:
         need(bool(re.fullmatch(r"[0-9a-f]{24}", run_id)), "FIXTURE_RUN_ID_INVALID")
         self.root, self.run_id, self.before = root, run_id, before
         self.specs = {}
+        self.journal = DiagnosticJournal(root, run_id)
         self.deadline = time.monotonic() + 180
 
     def check_time(self):
@@ -484,25 +811,38 @@ class Fixtures:
                       "-U", PG_USER, "-d", PG_DB, "-c", statement, timeout=10)
 
     def wait_db(self, cid):
-        until = min(self.deadline, time.monotonic() + 45)
-        while time.monotonic() < until:
-            need(self.inspect(cid, "postgres")["State"]["Running"] is True,
-                 "FIXTURE_DB_EXITED")
-            ready = run(["/usr/bin/docker", "--host", "unix:///var/run/docker.sock",
-                         "exec", "--user", "postgres", cid, "pg_isready", "-q", "-h",
-                         "/var/run/postgresql", "-U", PG_USER, "-d", PG_DB], check=False)
-            # The official image briefly starts a socket-only server during
-            # initdb. Require the final postgres process as PID 1.
-            if ready.returncode == 0 and docker("exec", "--user", "postgres", cid,
-                                               "cat", "/proc/1/comm") == "postgres":
-                need(self.sql(cid, "SELECT current_database()||'|'||current_user||'|'||"
-                                   "(inet_server_addr() IS NULL)::text;") == PG_DB + "|" + PG_USER + "|true",
-                     "FIXTURE_DB_IDENTITY")
-                version = self.sql(cid, "SHOW server_version_num;")
-                need(version.isdigit() and 170000 <= int(version) < 180000, "FIXTURE_PG17_REQUIRED")
-                return
-            time.sleep(1)
-        raise Hold("FIXTURE_DB_NOT_READY")
+        with self.journal.phase("PG_READY_PROBE"):
+            until = min(self.deadline, time.monotonic() + 45)
+            last_rc = None
+            while time.monotonic() < until:
+                need(self.inspect(cid, "postgres")["State"]["Running"] is True,
+                     "FIXTURE_DB_EXITED")
+                ready = run(["/usr/bin/docker", "--host", "unix:///var/run/docker.sock",
+                             "exec", "--user", "postgres", cid, "pg_isready", "-q", "-h",
+                             "/var/run/postgresql", "-U", PG_USER, "-d", PG_DB], check=False)
+                last_rc = ready.returncode
+                # pg_isready 1/2 can be ordinary rejection/no response. Exit 3
+                # (invalid/no attempt) or Docker exec failures are not readiness
+                # retries and must be retained as a checked command failure.
+                if last_rc not in (0, 1, 2):
+                    raise CommandFailure("COMMAND_FAILED", "DOCKER_EXEC_PG_ISREADY",
+                                         last_rc, error_category(ready.stderr))
+                # Transient readiness nonzero is expected; never retry a failed
+                # checked create/start/SQL command or mislabel it as readiness.
+                if ready.returncode == 0 and docker("exec", "--user", "postgres", cid,
+                                                   "cat", "/proc/1/comm") == "postgres":
+                    break
+                time.sleep(1)
+            else:
+                raise CommandFailure("FIXTURE_DB_NOT_READY", "DOCKER_EXEC_PG_ISREADY",
+                                     last_rc, "READINESS_DEADLINE")
+        with self.journal.phase("PG_SOCKET_IDENTITY"):
+            need(self.sql(cid, "SELECT current_database()||'|'||current_user||'|'||"
+                               "(inet_server_addr() IS NULL)::text;") == PG_DB + "|" + PG_USER + "|true",
+                 "FIXTURE_DB_IDENTITY")
+        with self.journal.phase("PG_VERSION"):
+            version = self.sql(cid, "SHOW server_version_num;")
+            need(version.isdigit() and 170000 <= int(version) < 180000, "FIXTURE_PG17_REQUIRED")
 
     def cleanup(self):
         # Discover only this exact unguessable run label. Never prune, remove
@@ -534,59 +874,76 @@ class Fixtures:
         return tuple(states)
 
     def exercise(self):
-        db = self.create("postgres")
-        self.start(db, "postgres")
+        with self.journal.phase("PG_CREATE"):
+            db = self.create("postgres")
+        with self.journal.phase("PG_START"):
+            self.start(db, "postgres")
         self.wait_db(db)
-        quiet()
-        self.sql(db, f"CREATE TABLE f5b_baseline (id integer PRIMARY KEY); INSERT INTO f5b_baseline VALUES (1);"
-                     f"CREATE TABLE f5b_scope (run_id text PRIMARY KEY); CREATE ROLE {WORKER} NOLOGIN NOINHERIT")
-        need(self.sql(db, "SELECT count(*) FROM f5b_baseline;") == "1", "FIXTURE_BASELINE")
-        pending = write_once(self.root, "pending.json", {"run_id": self.run_id, "synthetic_only": True})
-        pending_hash = digest(pending)
-        # F4C2's partial-issuance and never-started boundary, with a separate
-        # synthetic schema and no use of the actual MD08 approval registry.
-        quiet()
-        self.sql(db, f"BEGIN; INSERT INTO f5b_scope VALUES ('{self.run_id}'); "
-                     f"ALTER ROLE {WORKER} LOGIN PASSWORD 'synthetic-fixture-only'; COMMIT;")
-        need(self.sql(db, f"SELECT rolcanlogin::text||'|'||(rolpassword IS NULL)::text "
-                          f"FROM pg_authid WHERE rolname='{WORKER}';") == "true|false", "FIXTURE_ISSUANCE")
-        need(self.sql(db, "SELECT run_id FROM f5b_scope;") == self.run_id, "FIXTURE_SCOPE")
-        idle = f"SELECT count(*) FROM pg_stat_activity WHERE usename='{WORKER}';"
-        need(self.sql(db, idle) == "0", "FIXTURE_WRITER_SESSION")
-        child = self.create("never-started")
-        need(never_started(self.inspect(child, "never-started")["State"]), "FIXTURE_STARTED")
-        plan = write_once(self.root, "recovery-plan.json", {"run_id": self.run_id,
-                          "pending_sha256": pending_hash, "container_id": child})
-        plan_hash = digest(plan)
-        need(self.recovery_intents(plan_hash) == (False, False, False), "FIXTURE_INTENT_PRESENT")
-        quiet()
-        self.sql(db, f"ALTER ROLE {WORKER} NOLOGIN PASSWORD NULL;")
-        need(self.sql(db, f"SELECT rolcanlogin::text||'|'||(rolpassword IS NULL)::text "
-                          f"FROM pg_authid WHERE rolname='{WORKER}';") == "false|true", "FIXTURE_FENCE")
-        write_once(self.root, "remove-intent.json", {"plan_sha256": plan_hash})
-        need(self.recovery_intents(plan_hash) == (True, False, False), "FIXTURE_STEP_ORDER")
-        need(never_started(self.inspect(child, "never-started")["State"]), "FIXTURE_STARTED")
-        need(docker("rm", child) == child and child not in self.inventory(), "FIXTURE_REMOVE")
-        write_once(self.root, "scope-intent.json", {"plan_sha256": plan_hash})
-        need(self.recovery_intents(plan_hash) == (True, True, False), "FIXTURE_STEP_ORDER")
-        self.sql(db, f"DELETE FROM f5b_scope WHERE run_id='{self.run_id}';")
-        need(self.sql(db, "SELECT count(*) FROM f5b_scope;") == "0" and
-             self.sql(db, "SELECT count(*) FROM f5b_baseline;") == "1" and
-             self.sql(db, idle) == "0" and digest(pending) == pending_hash, "FIXTURE_RECOVERY_DRIFT")
-        # No real pending release. The receipt-bound abandonment contract is
-        # exercised as a pure record, not used as operational authority.
-        receipt = write_once(self.root, "receipt.json", {"plan_sha256": plan_hash,
-                             "never_started": True, "automatic_retry_allowed": False})
-        record = abandonment_record(self.run_id, pending_hash, digest(receipt))
-        write_once(self.root, "synthetic-abandonment-record.json", record)
-        need(digest(pending) == pending_hash, "FIXTURE_PENDING_RELEASED")
+        with self.journal.phase("PG_BASELINE_SCHEMA"):
+            quiet()
+            self.sql(db, f"CREATE TABLE f5b_baseline (id integer PRIMARY KEY); INSERT INTO f5b_baseline VALUES (1);"
+                         f"CREATE TABLE f5b_scope (run_id text PRIMARY KEY); CREATE ROLE {WORKER} NOLOGIN NOINHERIT")
+        with self.journal.phase("PG_BASELINE_READBACK"):
+            need(self.sql(db, "SELECT count(*) FROM f5b_baseline;") == "1", "FIXTURE_BASELINE")
+        with self.journal.phase("SYNTHETIC_PENDING_RECORD"):
+            pending = write_once(self.root, "pending.json", {"run_id": self.run_id, "synthetic_only": True})
+            pending_hash = digest(pending)
+            # F4C2's partial-issuance and never-started boundary, with a separate
+            # synthetic schema and no use of the actual MD08 approval registry.
+        with self.journal.phase("SCOPE_ISSUANCE"):
+            quiet()
+            self.sql(db, f"BEGIN; INSERT INTO f5b_scope VALUES ('{self.run_id}'); "
+                         f"ALTER ROLE {WORKER} LOGIN PASSWORD 'synthetic-fixture-only'; COMMIT;")
+        with self.journal.phase("SCOPE_READBACK"):
+            need(self.sql(db, f"SELECT rolcanlogin::text||'|'||(rolpassword IS NULL)::text "
+                              f"FROM pg_authid WHERE rolname='{WORKER}';") == "true|false", "FIXTURE_ISSUANCE")
+            need(self.sql(db, "SELECT run_id FROM f5b_scope;") == self.run_id, "FIXTURE_SCOPE")
+            idle = f"SELECT count(*) FROM pg_stat_activity WHERE usename='{WORKER}';"
+            need(self.sql(db, idle) == "0", "FIXTURE_WRITER_SESSION")
+        with self.journal.phase("NEVER_STARTED_CREATE"):
+            child = self.create("never-started")
+            need(never_started(self.inspect(child, "never-started")["State"]), "FIXTURE_STARTED")
+        with self.journal.phase("RECOVERY_PLAN"):
+            plan = write_once(self.root, "recovery-plan.json", {"run_id": self.run_id,
+                              "pending_sha256": pending_hash, "container_id": child})
+            plan_hash = digest(plan)
+            need(self.recovery_intents(plan_hash) == (False, False, False), "FIXTURE_INTENT_PRESENT")
+        with self.journal.phase("ROLE_FENCE"):
+            quiet()
+            self.sql(db, f"ALTER ROLE {WORKER} NOLOGIN PASSWORD NULL;")
+            need(self.sql(db, f"SELECT rolcanlogin::text||'|'||(rolpassword IS NULL)::text "
+                              f"FROM pg_authid WHERE rolname='{WORKER}';") == "false|true", "FIXTURE_FENCE")
+        with self.journal.phase("NEVER_STARTED_REMOVE"):
+            write_once(self.root, "remove-intent.json", {"plan_sha256": plan_hash})
+            need(self.recovery_intents(plan_hash) == (True, False, False), "FIXTURE_STEP_ORDER")
+            need(never_started(self.inspect(child, "never-started")["State"]), "FIXTURE_STARTED")
+            need(docker("rm", child) == child and child not in self.inventory(), "FIXTURE_REMOVE")
+        with self.journal.phase("SCOPE_DELETE_READBACK"):
+            write_once(self.root, "scope-intent.json", {"plan_sha256": plan_hash})
+            need(self.recovery_intents(plan_hash) == (True, True, False), "FIXTURE_STEP_ORDER")
+            self.sql(db, f"DELETE FROM f5b_scope WHERE run_id='{self.run_id}';")
+            need(self.sql(db, "SELECT count(*) FROM f5b_scope;") == "0" and
+                 self.sql(db, "SELECT count(*) FROM f5b_baseline;") == "1" and
+                 self.sql(db, idle) == "0" and digest(pending) == pending_hash, "FIXTURE_RECOVERY_DRIFT")
+        with self.journal.phase("ABANDONMENT_RECORD"):
+            # No real pending release. The receipt-bound abandonment contract is
+            # exercised as a pure record, not used as operational authority.
+            receipt = write_once(self.root, "receipt.json", {"plan_sha256": plan_hash,
+                                 "never_started": True, "automatic_retry_allowed": False})
+            record = abandonment_record(self.run_id, pending_hash, digest(receipt))
+            write_once(self.root, "synthetic-abandonment-record.json", record)
+            need(digest(pending) == pending_hash, "FIXTURE_PENDING_RELEASED")
         print("F5B_SYNTHETIC_PG17_FENCE_AND_NEVER_STARTED_PASS", flush=True)
-        http = self.create("synthetic-http")
-        self.start(http, "synthetic-http")
-        need(docker("wait", http, timeout=15) == "0", "SYNTHETIC_HTTP_EXIT")
-        item = self.inspect(http, "synthetic-http")
-        need(item["State"]["Status"] == "exited" and item["State"]["ExitCode"] == 0 and
-             docker("logs", http) == "F5B_SYNTHETIC_LOOPBACK_GET=1", "SYNTHETIC_HTTP_RESULT")
+        with self.journal.phase("HTTP_CREATE"):
+            http = self.create("synthetic-http")
+        with self.journal.phase("HTTP_START"):
+            self.start(http, "synthetic-http")
+        with self.journal.phase("HTTP_WAIT"):
+            need(docker("wait", http, timeout=15) == "0", "SYNTHETIC_HTTP_EXIT")
+        with self.journal.phase("HTTP_VERIFY"):
+            item = self.inspect(http, "synthetic-http")
+            need(item["State"]["Status"] == "exited" and item["State"]["ExitCode"] == 0 and
+                 docker("logs", http) == "F5B_SYNTHETIC_LOOPBACK_GET=1", "SYNTHETIC_HTTP_RESULT")
         print("F5B_SYNTHETIC_LOOPBACK_GET=1", flush=True)
 
 
@@ -631,13 +988,20 @@ def execute(repo, expected):
     finally:
         try:
             if fixture is not None:
-                fixture.cleanup()
-                cleaned = True
-            need(not container_ids("label=" + RUN_LABEL), "FIXTURE_GLOBAL_RESIDUAL")
-            need(operating_snapshot() == before, "OPERATING_BASELINE_DRIFT")
-            quiet()
-            if passed and cleaned and root is not None:
+                with fixture.journal.phase("CLEANUP_FIXTURES", cleanup=True):
+                    fixture.cleanup()
+                    cleaned = True
+                with fixture.journal.phase("FINAL_GUARDS", cleanup=True):
+                    need(not container_ids("label=" + RUN_LABEL), "FIXTURE_GLOBAL_RESIDUAL")
+                    need(operating_snapshot() == before, "OPERATING_BASELINE_DRIFT")
+                    quiet()
+            else:
+                need(not container_ids("label=" + RUN_LABEL), "FIXTURE_GLOBAL_RESIDUAL")
+                need(operating_snapshot() == before, "OPERATING_BASELINE_DRIFT")
+                quiet()
+            if passed and cleaned and root is not None and not fixture.journal.broken:
                 # Only the exact mkdtemp tree, never shared production state.
+                fixture.journal.check_root()
                 shutil.rmtree(root)
                 print("F5B_TEMP_RESOURCES_REMOVED=YES", flush=True)
             elif root is not None:
@@ -645,12 +1009,15 @@ def execute(repo, expected):
         finally:
             os.close(fd)
     need(passed and cleaned, "F5B_INCOMPLETE")
+    need(not fixture.journal.broken, "DIAGNOSTIC_JOURNAL_INCOMPLETE")
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate-sha", required=True)
-    parser.add_argument("--execute", choices=[CONFIRM])
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--execute", choices=[CONFIRM])
+    modes.add_argument("--docker-compatibility-only", action="store_true")
     args = parser.parse_args(argv)
     repo = Path(__file__).resolve().parents[2]
     old_umask = os.umask(0o077)
@@ -662,10 +1029,16 @@ def main(argv=None):
         if args.execute:
             execute(repo, args.candidate_sha)
             print("FOLIOSENTRY_MD08C5F5B_MINIPC_ISOLATED_PASS")
+        elif args.docker_compatibility_only:
+            compatibility_only(repo, args.candidate_sha)
+            print("FOLIOSENTRY_MD08C5F5B2_R2_DOCKER_COMPATIBILITY_READONLY_PASS")
         else:
             preflight(repo, args.candidate_sha)
             print("FOLIOSENTRY_MD08C5F5B_READONLY_PREFLIGHT_PASS")
     except Hold as exc:
+        if isinstance(exc, CommandFailure):
+            print("F5B_COMMAND_FAILURE=" + json.dumps(exc.evidence(), sort_keys=True,
+                                                       separators=(",", ":")))
         print("F5B_HOLD=" + str(exc))
         return 1
     except Exception:
