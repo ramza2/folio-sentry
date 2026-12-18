@@ -44,7 +44,18 @@ IMG = re.compile(r"sha256:[0-9a-f]{64}")
 CONFIRM = "F5B_DISPOSABLE_SYNTHETIC_ONLY"
 MIN_DISK = 2 * 1024**3
 MIN_RAM_KIB = 2 * 1024**2
-SERVICES = ("foliosentry-collect@KR", "foliosentry-collect@US", "foliosentry-backup")
+# Timer names are not derived from the templated collection service names.
+# These pairs are pinned to ops/systemd and the MiniPC F5B1 diagnostic.
+OPERATING_SCHEDULE = (
+    ("foliosentry-collect@KR.service", "foliosentry-collect-kr.timer"),
+    ("foliosentry-collect@US.service", "foliosentry-collect-us.timer"),
+    ("foliosentry-backup.service", "foliosentry-backup.timer"),
+)
+# Keep the previous job guard for unexpected legacy timer names too.
+LEGACY_COLLECTION_TIMERS = ("foliosentry-collect@KR.timer", "foliosentry-collect@US.timer")
+MIN_TIMER_MARGIN_SECONDS = 600
+UNIT_STATE_PROPERTIES = ("Id", "LoadState", "ActiveState", "SubState")
+TIMER_PROPERTIES = UNIT_STATE_PROPERTIES + ("Unit", "NextElapseUSecRealtime")
 FLAGS = {
     "FOLIOSENTRY_MD08_OWNER_MANAGEMENT_ENABLED": "yes",
     "FOLIOSENTRY_MD08_LONG_HISTORY_ENABLED": "no",
@@ -200,32 +211,119 @@ def check_host():
          "INCOMPATIBLE_ENVIRONMENT")
 
 
-def systemd_property(unit, prop):
-    return run(["/usr/bin/systemctl", "--user", "show", unit, "--property=" + prop, "--value"], timeout=3).stdout.strip()
+def observed_token(value):
+    """Bound state diagnostics; never emit arbitrary subprocess output."""
+    if value is None:
+        return "MISSING"
+    if value == "":
+        return "EMPTY"
+    if re.fullmatch(r"[A-Za-z0-9@_.:+-]{1,128}", value):
+        return value
+    return "UNRECOGNIZED"
+
+
+def systemd_properties(unit, properties):
+    # One named-property snapshot per unit (not several independent reads).
+    # A missing key is handled by its specific state/target/schedule guard.
+    try:
+        output = run(["/usr/bin/systemctl", "--user", "show", "--all", "--no-pager",
+                      unit, "--property=" + ",".join(properties)], timeout=3).stdout
+    except Hold as exc:
+        raise Hold("OPERATING_UNIT_QUERY_FAILED unit=" + unit +
+                   " reason=" + observed_token(str(exc))) from None
+    facts = {}
+    for line in output.splitlines():
+        if not line:
+            continue
+        key, sep, value = line.partition("=")
+        need(bool(sep) and key in properties and key not in facts,
+             "OPERATING_UNIT_PROPERTIES_UNKNOWN unit=" + unit)
+        facts[key] = value
+    return facts
+
+
+def require_unit_property(unit, facts, prop, expected, code):
+    value = facts.get(prop)
+    need(value == expected,
+         code + " unit=" + unit + " property=" + prop + " expected=" +
+         expected + " observed=" + observed_token(value))
+
+
+def check_operating_jobs():
+    try:
+        jobs = run(["/usr/bin/systemctl", "--user", "list-jobs", "--no-legend",
+                    "--plain", "--full", "--no-pager"], timeout=3).stdout
+    except Hold as exc:
+        raise Hold("OPERATING_JOBS_QUERY_FAILED reason=" +
+                   observed_token(str(exc))) from None
+    watched = tuple(unit for pair in OPERATING_SCHEDULE for unit in pair) + LEGACY_COLLECTION_TIMERS
+    # Preserve previous conservative substring blocking, using complete names.
+    for unit in watched:
+        need(unit not in jobs, "OPERATING_JOB_PENDING unit=" + unit)
+    for line in jobs.splitlines():
+        if not line.strip() or line.strip() in ("No jobs running.", "0 jobs listed."):
+            continue
+        cols = line.split()
+        need(len(cols) == 4 and cols[0].isascii() and cols[0].isdigit(),
+             "OPERATING_JOBS_UNKNOWN")
+
+
+def require_timer_margin(timer, due, now):
+    need(due - now >= MIN_TIMER_MARGIN_SECONDS,
+         "OPERATING_TIMER_IMMINENT unit=" + timer +
+         " minimum_seconds=" + str(MIN_TIMER_MARGIN_SECONDS) +
+         " observed_seconds=" + str(int(due - now)))
 
 
 def quiet():
     until = time.monotonic() + 12
-    jobs = run(["/usr/bin/systemctl", "--user", "list-jobs", "--no-legend", "--plain"], timeout=3).stdout
-    need(not any(name + suffix in jobs for name in SERVICES for suffix in (".timer", ".service")),
-         "OPERATING_JOB_PENDING")
-    now = time.time()
-    for name in SERVICES:
-        need(time.monotonic() < until, "OPERATING_OBSERVATION_TIMEOUT")
-        service, timer = name + ".service", name + ".timer"
-        need(systemd_property(service, "LoadState") == "loaded" and
-             systemd_property(service, "ActiveState") == "inactive" and
-             systemd_property(service, "SubState") == "dead", "OPERATING_SERVICE_BUSY_OR_UNKNOWN")
-        need(systemd_property(timer, "LoadState") == "loaded" and
-             systemd_property(timer, "ActiveState") == "active" and
-             systemd_property(timer, "SubState") == "waiting", "OPERATING_TIMER_UNKNOWN")
-        stamp = systemd_property(timer, "NextElapseUSecRealtime")
-        need(bool(re.fullmatch(r"[A-Za-z]{3} [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8} [A-Za-z0-9+:-]+", stamp)),
-             "OPERATING_NEXT_TIMER_UNKNOWN")
-        seconds = run(["/usr/bin/date", "--date", stamp, "+%s"]).stdout.strip()
-        need(seconds.isascii() and seconds.isdigit() and int(seconds) - now >= 600,
-             "OPERATING_TIMER_IMMINENT")
+    check_operating_jobs()
+    due_times = {}
+    for service, timer in OPERATING_SCHEDULE:
+        need(time.monotonic() < until,
+             "OPERATING_OBSERVATION_TIMEOUT unit=" + service)
+        service_facts = systemd_properties(service, UNIT_STATE_PROPERTIES)
+        require_unit_property(service, service_facts, "Id", service,
+                              "OPERATING_UNIT_IDENTITY_MISMATCH")
+        for prop, expected in (("LoadState", "loaded"), ("ActiveState", "inactive"),
+                               ("SubState", "dead")):
+            require_unit_property(service, service_facts, prop, expected,
+                                  "OPERATING_SERVICE_BUSY_OR_UNKNOWN")
+        need(time.monotonic() < until,
+             "OPERATING_OBSERVATION_TIMEOUT unit=" + timer)
+        timer_facts = systemd_properties(timer, TIMER_PROPERTIES)
+        require_unit_property(timer, timer_facts, "Id", timer,
+                              "OPERATING_UNIT_IDENTITY_MISMATCH")
+        for prop, expected in (("LoadState", "loaded"), ("ActiveState", "active"),
+                               ("SubState", "waiting")):
+            require_unit_property(timer, timer_facts, prop, expected,
+                                  "OPERATING_TIMER_UNKNOWN")
+        # systemd Timer.Unit is the live activation target, not merely a
+        # guessed name from the unit file. Missing/empty/mismatch all hold.
+        require_unit_property(timer, timer_facts, "Unit", service,
+                              "OPERATING_TIMER_TARGET_MISMATCH")
+        stamp = timer_facts.get("NextElapseUSecRealtime")
+        need(stamp is not None and bool(re.fullmatch(
+                 r"[A-Za-z]{3} [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8} [A-Za-z0-9+:-]+", stamp)),
+             "OPERATING_NEXT_TIMER_UNKNOWN unit=" + timer +
+             " property=NextElapseUSecRealtime")
+        try:
+            seconds = run(["/usr/bin/date", "--date", stamp, "+%s"]).stdout.strip()
+        except Hold as exc:
+            raise Hold("OPERATING_NEXT_TIMER_UNKNOWN unit=" + timer +
+                       " reason=" + observed_token(str(exc))) from None
+        need(bool(re.fullmatch(r"[0-9]{1,12}", seconds)),
+             "OPERATING_NEXT_TIMER_UNKNOWN unit=" + timer + " reason=INVALID_EPOCH")
+        due = int(seconds)
+        require_timer_margin(timer, due, time.time())
+        due_times[timer] = due
+    # Recheck jobs after all snapshots and enforce the same 600s margin
+    # against the final wall time; do not consume observation time from it.
+    check_operating_jobs()
     need(time.monotonic() < until, "OPERATING_OBSERVATION_TIMEOUT")
+    final_now = time.time()
+    for timer, due in due_times.items():
+        require_timer_margin(timer, due, final_now)
 
 
 def resources():

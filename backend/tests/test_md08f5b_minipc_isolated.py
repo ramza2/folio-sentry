@@ -112,9 +112,13 @@ class TestCommandBoundaries(unittest.TestCase):
             images.assert_not_called()
 
     def test_busy_timer_blocks(self):
+        # Retain the original busy-service regression with the named snapshot.
+        service = "foliosentry-collect@KR.service"
         with patch.object(f, "run", return_value=Mock(stdout="")), \
-             patch.object(f, "systemd_property", side_effect=["loaded", "active"]):
-            with self.assertRaisesRegex(f.Hold, "OPERATING_SERVICE_BUSY"):
+             patch.object(f, "systemd_properties", return_value={
+                 "Id": service, "LoadState": "loaded",
+                 "ActiveState": "active", "SubState": "running"}):
+            with self.assertRaisesRegex(f.Hold, "OPERATING_SERVICE_BUSY.*unit=" + service):
                 f.quiet()
 
     def test_create_postgres_no_pull_no_prod_mount(self):
@@ -270,6 +274,221 @@ class TestCommandBoundaries(unittest.TestCase):
         self.assertIn('{"lo"}', f.HTTP_FIXTURE)
         self.assertIn("127.0.0.1", f.HTTP_FIXTURE)
         self.assertNotIn("koreainvestment", f.HTTP_FIXTURE)
+
+
+class TestMiniPCTimerMappingR1(unittest.TestCase):
+    """F5B1 live diagnostic replay and fail-closed timer admission (offline)."""
+
+    # Independent expectation from 2026-12-18 MiniPC output and ops/systemd.
+    PAIRS = (
+        ("foliosentry-collect@KR.service", "foliosentry-collect-kr.timer"),
+        ("foliosentry-collect@US.service", "foliosentry-collect-us.timer"),
+        ("foliosentry-backup.service", "foliosentry-backup.timer"),
+    )
+    STAMPS = ("Sat 2026-12-19 07:00:00 KST", "Fri 2026-12-18 21:00:00 KST",
+              "Sat 2026-12-19 03:30:00 KST")
+
+    def setUp(self):
+        self.facts = {}
+        self.dates = {}
+        self.jobs = ["", ""]
+        self.call_args = []
+        self.clock = 1000.0
+        self.monotonic = 0.0
+        for (service, timer), stamp in zip(self.PAIRS, self.STAMPS):
+            self.facts[service] = {"Id": service, "LoadState": "loaded",
+                                   "ActiveState": "inactive", "SubState": "dead"}
+            self.facts[timer] = {"Id": timer, "LoadState": "loaded",
+                                 "ActiveState": "active", "SubState": "waiting",
+                                 "Unit": service, "NextElapseUSecRealtime": stamp}
+            self.dates[stamp] = "1600"
+
+    def fake_run(self, args, **kwargs):
+        self.call_args.append((tuple(args), kwargs))
+        if args[:3] == ["/usr/bin/systemctl", "--user", "list-jobs"]:
+            self.assertIn("--full", args)
+            self.assertIn("--no-pager", args)
+            return Mock(stdout=self.jobs.pop(0))
+        if args[:3] == ["/usr/bin/systemctl", "--user", "show"]:
+            unit = args[-2]
+            self.assertIn(unit, self.facts, "wrong timer/service name queried")
+            fields = args[-1].removeprefix("--property=").split(",")
+            self.assertEqual(set(fields), set(f.TIMER_PROPERTIES if unit.endswith(".timer")
+                                              else f.UNIT_STATE_PROPERTIES))
+            observed = self.facts[unit]
+            if isinstance(observed, Exception):
+                raise observed
+            if isinstance(observed, str):
+                return Mock(stdout=observed)
+            # systemctl may report properties in any order.
+            return Mock(stdout="\n".join(k + "=" + observed[k] for k in reversed(fields)
+                                        if k in observed))
+        if args[:2] == ["/usr/bin/date", "--date"]:
+            value = self.dates[args[2]]
+            if isinstance(value, Exception):
+                raise value
+            return Mock(stdout=value)
+        self.fail("unexpected mutating or external command: " + repr(args))
+
+    def quiet(self):
+        with patch.object(f, "run", side_effect=self.fake_run), \
+             patch.object(f.time, "time", side_effect=self.clock if isinstance(self.clock, list) else None,
+                          return_value=None if isinstance(self.clock, list) else self.clock), \
+             patch.object(f.time, "monotonic",
+                          side_effect=self.monotonic if isinstance(self.monotonic, list) else None,
+                          return_value=None if isinstance(self.monotonic, list) else self.monotonic):
+            f.quiet()
+
+    def assert_hold(self, reason):
+        with self.assertRaisesRegex(f.Hold, reason):
+            self.quiet()
+
+    def test_mapping_matches_all_installed_unit_definitions(self):
+        self.assertEqual(f.OPERATING_SCHEDULE, self.PAIRS)
+        self.assertEqual(f.MIN_TIMER_MARGIN_SECONDS, 600)
+        root = Path(__file__).resolve().parents[2]
+        for service, timer in self.PAIRS:
+            path = root / "ops" / "systemd" / timer
+            targets = [line.split("=", 1)[1] for line in path.read_text().splitlines()
+                       if line.startswith("Unit=")]
+            self.assertEqual(targets, [service])
+
+    def test_registered_names_and_exact_600_second_margin_pass(self):
+        self.quiet()
+        unit_queries = [args[-2] for args, _ in self.call_args
+                        if args[:3] == ("/usr/bin/systemctl", "--user", "show")]
+        self.assertEqual(unit_queries, [unit for pair in self.PAIRS for unit in pair])
+        self.assertEqual(len([args for args, _ in self.call_args
+                              if args[:3] == ("/usr/bin/systemctl", "--user", "list-jobs")]), 2)
+        self.assertTrue(all(kwargs.get("timeout") == 3
+                            for args, kwargs in self.call_args if args[0].endswith("systemctl")))
+
+    def test_all_three_real_pending_timers_block(self):
+        for _, timer in self.PAIRS:
+            with self.subTest(timer=timer):
+                self.jobs = [f"21 {timer} start waiting", ""]
+                self.assert_hold("OPERATING_JOB_PENDING unit=" + timer)
+
+    def test_service_and_legacy_timer_jobs_still_block(self):
+        for unit in ("foliosentry-collect@KR.service", "foliosentry-collect@US.timer",
+                     "foliosentry-backup.service"):
+            with self.subTest(unit=unit):
+                self.jobs = [f"21 {unit} start waiting", ""]
+                self.assert_hold("OPERATING_JOB_PENDING unit=" + unit)
+
+    def test_new_job_during_observation_blocks(self):
+        self.jobs = ["", "21 foliosentry-collect-us.timer start waiting"]
+        self.assert_hold("OPERATING_JOB_PENDING unit=foliosentry-collect-us.timer")
+
+    def test_unrelated_full_job_and_empty_summary_pass(self):
+        self.jobs = ["21 unrelated.timer start waiting", "No jobs running."]
+        self.quiet()
+
+    def test_unknown_or_truncated_job_observation_holds(self):
+        self.jobs = ["21 unrelated... start", ""]
+        self.assert_hold("OPERATING_JOBS_UNKNOWN")
+
+    def test_real_timer_not_found_reports_specific_state(self):
+        timer = self.PAIRS[0][1]
+        self.facts[timer] = {"Id": timer, "LoadState": "not-found",
+                             "ActiveState": "inactive", "SubState": "dead"}
+        self.assert_hold("OPERATING_TIMER_UNKNOWN unit=" + timer +
+                         " property=LoadState expected=loaded observed=not-found")
+
+    def test_inactive_or_nonwaiting_timer_blocks(self):
+        timer = self.PAIRS[1][1]
+        original = dict(self.facts[timer])
+        for field, value in (("ActiveState", "inactive"), ("SubState", "elapsed")):
+            with self.subTest(field=field):
+                self.jobs = ["", ""]
+                self.facts[timer] = dict(original, **{field: value})
+                self.assert_hold("OPERATING_TIMER_UNKNOWN unit=" + timer + " property=" + field)
+
+    def test_wrong_timer_target_blocks_before_its_date_query(self):
+        service, timer = self.PAIRS[0]
+        self.facts[timer]["Unit"] = self.PAIRS[1][0]
+        self.assert_hold("OPERATING_TIMER_TARGET_MISMATCH unit=" + timer +
+                         " property=Unit expected=" + service)
+        self.assertFalse(any(args[0] == "/usr/bin/date" for args, _ in self.call_args))
+
+    def test_missing_empty_and_multiple_targets_hold_without_raw_content(self):
+        service, timer = self.PAIRS[0]
+        original = dict(self.facts[timer])
+        for value, expected in ((None, "MISSING"), ("", "EMPTY"),
+                                (service + " unknown.service", "UNRECOGNIZED")):
+            with self.subTest(value=value):
+                self.jobs = ["", ""]
+                self.facts[timer] = dict(original)
+                if value is None:
+                    self.facts[timer].pop("Unit")
+                else:
+                    self.facts[timer]["Unit"] = value
+                self.assert_hold("OPERATING_TIMER_TARGET_MISMATCH.*observed=" + expected)
+
+    def test_wrong_canonical_id_holds(self):
+        _, timer = self.PAIRS[0]
+        self.facts[timer]["Id"] = "other.timer"
+        self.assert_hold("OPERATING_UNIT_IDENTITY_MISMATCH unit=" + timer + " property=Id")
+
+    def test_missing_state_and_duplicate_property_hold(self):
+        service, _ = self.PAIRS[0]
+        del self.facts[service]["SubState"]
+        self.assert_hold("OPERATING_SERVICE_BUSY_OR_UNKNOWN.*property=SubState.*observed=MISSING")
+        self.jobs = ["", ""]
+        self.facts[service] = "Id=" + service + "\nLoadState=loaded\nLoadState=not-found\n"
+        self.assert_hold("OPERATING_UNIT_PROPERTIES_UNKNOWN unit=" + service)
+
+    def test_systemctl_failure_has_unit_and_reason(self):
+        _, timer = self.PAIRS[0]
+        self.facts[timer] = f.Hold("COMMAND_UNAVAILABLE_OR_TIMEOUT")
+        self.assert_hold("OPERATING_UNIT_QUERY_FAILED unit=" + timer +
+                         " reason=COMMAND_UNAVAILABLE_OR_TIMEOUT")
+
+    def test_unknown_timer_time_and_date_failure_hold(self):
+        _, timer = self.PAIRS[0]
+        original = dict(self.facts[timer])
+        for stamp in (None, "", "n/a", "tomorrow", "bad date with secret"):
+            with self.subTest(stamp=stamp):
+                self.jobs = ["", ""]
+                self.facts[timer] = dict(original)
+                if stamp is None:
+                    self.facts[timer].pop("NextElapseUSecRealtime")
+                else:
+                    self.facts[timer]["NextElapseUSecRealtime"] = stamp
+                self.assert_hold("OPERATING_NEXT_TIMER_UNKNOWN unit=" + timer)
+        self.facts[timer] = original
+        self.jobs = ["", ""]
+        self.dates[self.STAMPS[0]] = f.Hold("COMMAND_FAILED")
+        self.assert_hold("OPERATING_NEXT_TIMER_UNKNOWN unit=" + timer + " reason=COMMAND_FAILED")
+
+    def test_epoch_invalid_and_599_seconds_block(self):
+        _, timer = self.PAIRS[0]
+        self.dates[self.STAMPS[0]] = "not-epoch"
+        self.assert_hold("OPERATING_NEXT_TIMER_UNKNOWN unit=" + timer + " reason=INVALID_EPOCH")
+        self.jobs = ["", ""]
+        self.dates[self.STAMPS[0]] = "1599"
+        self.assert_hold("OPERATING_TIMER_IMMINENT unit=" + timer +
+                         " minimum_seconds=600 observed_seconds=599")
+
+    def test_final_600_second_recheck_blocks_elapsed_observation_time(self):
+        self.clock = [1000.0, 1000.0, 1000.0, 1001.0]
+        self.assert_hold("OPERATING_TIMER_IMMINENT unit=foliosentry-collect-kr.timer"
+                         " minimum_seconds=600 observed_seconds=599")
+
+    def test_readonly_entrypoint_retains_specific_hold_diagnostic(self):
+        detail = ("OPERATING_TIMER_TARGET_MISMATCH unit=foliosentry-collect-kr.timer "
+                  "property=Unit expected=foliosentry-collect@KR.service observed=other.service")
+        with patch.object(f, "preflight", side_effect=f.Hold(detail)), \
+             patch.object(f, "execute") as execute, contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(f.main(["--candidate-sha", "f"*40]), 1)
+            self.assertIn("F5B_HOLD=" + detail, out.getvalue())
+            self.assertIn("PRODUCTION_ADMISSION=HOLD", out.getvalue())
+            self.assertNotIn("READONLY_PREFLIGHT_PASS", out.getvalue())
+            execute.assert_not_called()
+
+    def test_observation_deadline_is_still_12_seconds(self):
+        self.monotonic = [0.0, 12.0]
+        self.assert_hold("OPERATING_OBSERVATION_TIMEOUT unit=foliosentry-collect@KR.service")
 
 
 if __name__ == "__main__":
