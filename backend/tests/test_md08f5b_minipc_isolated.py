@@ -27,6 +27,25 @@ BEFORE = {"db": ("d" * 64, PG, "true|old|0"),
 CREATED = {"Status": "created", "Running": False, "StartedAt": "0001-01-01T00:00:00Z"}
 
 
+def seed_execution(test, state):
+    journal = state / "f5b-d_il51tm"
+    journal.mkdir(mode=0o700)
+    plan = journal / "postgres-planned.json"
+    plan.write_bytes(b"{}")
+    plan.chmod(0o600)
+    pin = patch.object(f, "HISTORY_SHA256", f.digest(plan))
+    pin.start()
+    test.addCleanup(pin.stop)
+    approval.write_issued_approval(state, approval.build_approval(
+        approval_id="1"*32, candidate_sha="a"*40,
+        reviewed_evidence_digest=approval.inspect_state_layout(state)[1],
+        expires_at_utc=(datetime.now(timezone.utc)+timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")))
+
+
+def new_runs(state):
+    return [p for p in state.glob("f5b-*") if p.name != "f5b-d_il51tm"]
+
+
 class TestSharedContract(unittest.TestCase):
     def test_never_started_exact(self):
         self.assertTrue(never_started(CREATED))
@@ -235,6 +254,7 @@ class TestCommandBoundaries(unittest.TestCase):
     def test_execute_cleanup_on_exercise_failure(self):
         state = self.root / "state"
         state.mkdir(mode=0o700)
+        seed_execution(self, state)
         real_fd = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
         fake = Mock()
         fake.journal.phase.side_effect = lambda *args, **kwargs: contextlib.nullcontext()
@@ -244,10 +264,10 @@ class TestCommandBoundaries(unittest.TestCase):
              patch.object(f, "container_ids", return_value=[]), patch.object(f, "operating_snapshot", return_value=BEFORE), \
              patch.object(f, "quiet"), contextlib.redirect_stdout(io.StringIO()) as out:
             with self.assertRaisesRegex(f.Hold, "EXERCISE_FAILED"):
-                f.execute(self.root, "a"*40)
+                f.execute(self.root, "a"*40, "1"*32)
             fake.cleanup.assert_called_once()
             self.assertIn("PRIVATE_FAILURE_EVIDENCE_RETAINED", out.getvalue())
-            self.assertEqual(len(list(state.iterdir())), 1)
+            self.assertEqual(len(new_runs(state)), 1)
 
     def test_exercise_sequence_and_durable_records(self):
         db, child, http = "1"*64, "2"*64, "3"*64
@@ -636,6 +656,7 @@ class TestF5B2R2Diagnostics(unittest.TestCase):
     def test_execute_retains_failed_stage_and_cleanup_receipts(self):
         state=self.root/"state"
         state.mkdir(mode=0o700)
+        seed_execution(self, state)
         fd=os.open(state,os.O_RDONLY|os.O_DIRECTORY)
         failure=f.CommandFailure("COMMAND_FAILED","DOCKER_CREATE",125,"MOUNT_CONFIG_INVALID")
         with patch.object(f,"STATE",state),patch.object(f,"state_lock",return_value=fd), \
@@ -644,10 +665,10 @@ class TestF5B2R2Diagnostics(unittest.TestCase):
              patch.object(f.Fixtures,"create",side_effect=failure) as create, \
              patch.object(f.Fixtures,"cleanup") as cleanup,contextlib.redirect_stdout(io.StringIO()) as out:
             with self.assertRaises(f.CommandFailure):
-                f.execute(self.root,"a"*40)
+                f.execute(self.root,"a"*40,"1"*32)
         create.assert_called_once_with("postgres")
         cleanup.assert_called_once()
-        root=next(state.iterdir())
+        root=new_runs(state)[0]
         records=[json.loads(x.read_text()) for x in sorted(root.glob("diagnostic-*.json"))]
         self.assertEqual([(r["stage"],r["status"]) for r in records],
                          [("PG_CREATE","BEGIN"),("PG_CREATE","HOLD"),("CLEANUP_FIXTURES","BEGIN"),
@@ -657,18 +678,20 @@ class TestF5B2R2Diagnostics(unittest.TestCase):
     def test_execute_cleanup_failure_preserves_both_stage_records(self):
         state=self.root/"state"
         state.mkdir(mode=0o700)
+        seed_execution(self, state)
         fd=os.open(state,os.O_RDONLY|os.O_DIRECTORY)
         create_failure=f.CommandFailure("COMMAND_FAILED","DOCKER_CREATE",125,"MOUNT_CONFIG_INVALID")
         cleanup_failure=f.CommandFailure("COMMAND_FAILED","DOCKER_RM",1,"PERMISSION_DENIED")
         with patch.object(f,"STATE",state),patch.object(f,"state_lock",return_value=fd), \
              patch.object(f,"preflight",return_value=BEFORE), \
+             patch.object(f,"container_ids",return_value=[]), \
              patch.object(f.Fixtures,"create",side_effect=create_failure), \
              patch.object(f.Fixtures,"cleanup",side_effect=cleanup_failure) as cleanup, \
              contextlib.redirect_stdout(io.StringIO()) as out:
             with self.assertRaises(f.CommandFailure):
-                f.execute(self.root,"a"*40)
+                f.execute(self.root,"a"*40,"1"*32)
         cleanup.assert_called_once()
-        root=next(state.iterdir())
+        root=new_runs(state)[0]
         records=[json.loads(x.read_text()) for x in sorted(root.glob("diagnostic-*.json"))]
         self.assertEqual([r["error"] for r in records if r["status"]=="HOLD"],
                          [create_failure.evidence(),cleanup_failure.evidence()])
@@ -677,6 +700,7 @@ class TestF5B2R2Diagnostics(unittest.TestCase):
     def test_execute_success_with_broken_cleanup_journal_is_hold(self):
         state=self.root/"state"
         state.mkdir(mode=0o700)
+        seed_execution(self, state)
         fd=os.open(state,os.O_RDONLY|os.O_DIRECTORY)
         with patch.object(f,"STATE",state),patch.object(f,"state_lock",return_value=fd), \
              patch.object(f,"preflight",return_value=BEFORE),patch.object(f,"container_ids",return_value=[]), \
@@ -685,9 +709,9 @@ class TestF5B2R2Diagnostics(unittest.TestCase):
              patch.object(f.DiagnosticJournal,"record",side_effect=OSError("private")), \
              contextlib.redirect_stdout(io.StringIO()) as out:
             with self.assertRaisesRegex(f.Hold,"DIAGNOSTIC_JOURNAL_INCOMPLETE"):
-                f.execute(self.root,"a"*40)
+                f.execute(self.root,"a"*40,"1"*32)
         cleanup.assert_called_once()
-        self.assertEqual(len(list(state.iterdir())),1)
+        self.assertEqual(len(new_runs(state)),1)
         self.assertIn("F5B_PRIVATE_FAILURE_EVIDENCE_RETAINED=YES",out.getvalue())
         self.assertNotIn("F5B_TEMP_RESOURCES_REMOVED=YES",out.getvalue())
 
@@ -924,6 +948,9 @@ class TestF5B2R4Approval(unittest.TestCase):
             json.dumps({"plan": "prior-failure"}, sort_keys=True), encoding="utf-8")
         os.chmod(self.journal / "postgres-planned.json", 0o600)
         self.entries, self.digest = approval.inspect_state_layout(self.state)
+        pin = patch.object(f, "HISTORY_SHA256", f.digest(self.journal / "postgres-planned.json"))
+        pin.start()
+        self.addCleanup(pin.stop)
 
     def _expiry(self, hours=1):
         return (datetime.now(timezone.utc) + timedelta(hours=hours)).strftime(
@@ -1084,8 +1111,7 @@ class TestF5B2R4Approval(unittest.TestCase):
         before = sorted((p, p.stat().st_mtime_ns, p.read_bytes()
                          if p.is_file() else None)
                         for p in self.state.rglob("*"))
-        with patch.object(f, "STATE", self.state), \
-             contextlib.redirect_stdout(io.StringIO()) as out:
+        with patch.object(f, "STATE", self.state), patch.object(f, "check_host"), patch.object(f, "check_candidate"), contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(
                 f.main(["--candidate-sha", self.CANDIDATE, "--print-evidence-digest"]), 0)
             self.assertIn(self.digest, out.getvalue())
@@ -1150,6 +1176,126 @@ class TestF5B2R4Approval(unittest.TestCase):
         stranger.mkdir(mode=0o700)
         with self.assertRaisesRegex(approval.ApprovalHold, "APPROVAL_REGISTRY_UNKNOWN_ENTRY"):
             approval.inspect_state_layout(self.state)
+
+
+    def test_d01_whole_history_missing_even_with_registry(self):
+        self._issue()
+        (self.journal / "postgres-planned.json").unlink()
+        self.journal.rmdir()
+        with patch.object(f, "STATE", self.state), patch.object(f, "Fixtures") as fixtures, \
+             patch.object(f, "preflight", return_value=BEFORE), \
+             patch.object(f, "operating_snapshot", return_value=BEFORE), \
+             patch.object(f, "container_ids", return_value=[]), patch.object(f, "quiet"):
+            for aid, code in ((None, "APPROVAL_REQUIRED"),
+                              (self.APPROVAL_ID, "EVIDENCE_REVIEW_MISSING")):
+                with self.assertRaisesRegex(f.Hold, code):
+                    f.execute(self.state, self.CANDIDATE, aid)
+            fixtures.assert_not_called()
+
+    def test_d01_rebased_digest_cannot_replace_original(self):
+        (self.journal / "postgres-planned.json").write_bytes(b"changed")
+        self._issue(reviewed_evidence_digest=approval.inspect_state_layout(self.state)[1])
+        with patch.object(f, "STATE", self.state), patch.object(f, "container_ids", return_value=[]):
+            with self.assertRaisesRegex(f.Hold, "EVIDENCE_REVIEW_TAMPERED"):
+                f.consume_prior_evidence_approval(self.CANDIDATE, self.APPROVAL_ID)
+        self.assertFalse(approval.consumed_path(self.state, self.APPROVAL_ID).exists())
+
+    def _drift(self, where):
+        self._issue()
+        def change():
+            (self.state / "unknown").write_bytes(b"unreviewed")
+
+        def preflight(*args, **kwargs):
+            if where == "preflight" and approval.consumed_path(self.state, self.APPROVAL_ID).exists():
+                change()
+            return BEFORE
+
+        with patch.object(f, "STATE", self.state), patch.object(f, "preflight", side_effect=preflight), \
+             patch.object(f, "operating_snapshot", return_value=BEFORE), \
+             patch.object(f, "container_ids", return_value=[]), patch.object(f, "docker") as docker, \
+             patch.object(f, "quiet", side_effect=change if where == "create" else None), \
+             contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(f.Hold, "EVIDENCE_REVIEW_TAMPERED"):
+                f.execute(self.state, self.CANDIDATE, self.APPROVAL_ID)
+            docker.assert_not_called()
+        self.assertTrue(approval.consumed_path(self.state, self.APPROVAL_ID).exists())
+        self.assertEqual(len(new_runs(self.state)), int(where == "create"))
+
+    def test_d02_drift_during_second_preflight(self):
+        self._drift("preflight")
+
+    def test_d02_drift_during_last_quiet_check(self):
+        self._drift("create")
+
+    def _consume(self):
+        return approval.consume_approval(state=self.state, approval_id=self.APPROVAL_ID,
+                                         candidate_sha=self.CANDIDATE)
+
+    def test_d03_unrelated_corrupt_consumption_blocks(self):
+        self._issue()
+        self._issue(approval_id="2"*32)
+        approval.consume_approval(state=self.state, approval_id="2"*32,
+                                  candidate_sha=self.CANDIDATE)
+        bad = approval.consumed_path(self.state, "2"*32)
+        for data in ("malformed", "{}", '{"schema":1,"schema":2}'):
+            bad.write_text(data)
+            with self.assertRaises(approval.ApprovalHold):
+                self._consume()
+        self.assertFalse(approval.consumed_path(self.state, self.APPROVAL_ID).exists())
+
+    def test_d03_orphan_record_blocks(self):
+        self._issue()
+        path = approval.consumed_path(self.state, "2"*32)
+        path.write_text("{}")
+        path.chmod(0o600)
+        with self.assertRaisesRegex(approval.ApprovalHold, "APPROVAL_LEDGER_MISMATCH"):
+            self._consume()
+
+    def test_d04_missing_consumed_directory_and_empty_replacement(self):
+        self._issue()
+        self._consume()
+        path = approval.consumed_path(self.state, self.APPROVAL_ID)
+        path.unlink()
+        path.parent.rmdir()
+        with self.assertRaises(approval.ApprovalHold):
+            self._consume()
+        with self.assertRaises(approval.ApprovalHold):
+            approval.ensure_registry_dirs(self.state)
+        self.assertFalse(path.parent.exists())
+        path.parent.mkdir(mode=0o700)
+        with self.assertRaises(approval.ApprovalHold):
+            self._consume()
+        self.assertFalse(path.exists())
+
+    def test_d04_partial_commit_cannot_retry(self):
+        self._issue()
+        persist = approval._persist_once
+        def interrupt(path, record):
+            if path.parent.name == approval.CONSUMED_NAME:
+                raise InterruptedError
+            persist(path, record)
+        with patch.object(approval, "_persist_once", side_effect=interrupt):
+            with self.assertRaises(InterruptedError):
+                self._consume()
+        with self.assertRaises(approval.ApprovalHold):
+            self._consume()
+
+    def test_d05_digest_rejects_host_and_candidate_before_read(self):
+        for host_error, sha in ((f.Hold("MINIPC_IDENTITY_REQUIRED"), self.CANDIDATE),
+                                (None, "invalid")):
+            with patch.object(f, "check_host", side_effect=host_error), \
+                 patch.object(f, "print_evidence_digest") as read, \
+                 patch.object(f, "docker") as docker, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(f.main(["--candidate-sha", sha, "--print-evidence-digest"]), 1)
+                read.assert_not_called()
+                docker.assert_not_called()
+
+    def test_d05_digest_missing_state_never_created(self):
+        missing = self.state / "missing"
+        with patch.object(f, "STATE", missing), patch.object(f, "check_host"), \
+             patch.object(f, "check_candidate"), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(f.main(["--candidate-sha", self.CANDIDATE, "--print-evidence-digest"]), 1)
+        self.assertFalse(missing.exists())
 
 
 if __name__ == "__main__":

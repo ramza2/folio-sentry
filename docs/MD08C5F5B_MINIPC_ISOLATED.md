@@ -30,7 +30,7 @@ python3 -I -B backend/scripts/md08f5b_minipc_isolated.py \
   --candidate-sha REVIEWED_FULL_SHA
 # 실제 합성 fixture 생성은 읽기 전용 PASS 및 별도 명시 승인 이후에만:
 python3 -I -B backend/scripts/md08f5b_minipc_isolated.py \
-  --candidate-sha REVIEWED_FULL_SHA --execute F5B_DISPOSABLE_SYNTHETIC_ONLY
+  --candidate-sha REVIEWED_FULL_SHA --approval-id APPROVAL_ID_32HEX --execute F5B_DISPOSABLE_SYNTHETIC_ONLY
 ```
 
 - ramza UID, ramzaminiserver hostname, unix Docker socket, 실제 후보
@@ -217,7 +217,7 @@ MD08 live activation과 운영 admission은 별도 HOLD.
   실패 증적 트리 SHA-256 digest, write-once issued/consumed 기록,
   flock 하 원자적 소비, 종료 시 검토 항목 재검증. Docker/KIS/운영 DB 접근 없음.
 - 상태 분리: 과거 실패 저널은 STATE 하위 기존 경로 유지.
-  `approval-registry/issued/`·`approval-registry/consumed/`만 승인 전용.
+  `approval-registry/` 아래의 `issued/`, `spent/`, `consumed/`는 승인 전용.
   신규 실행 디렉터리(`f5b-*`)는 기존과 같이 STATE 아래 mkdtemp이며
   검토 digest에는 소비 시점 스냅샷만 포함(신규 run은 재검증 대상에서 제외).
 - 승인 레코드(`F5B2_R4_APPROVAL_V1`) 필수 필드: 고유 `approval_id`(32 hex),
@@ -254,3 +254,23 @@ python3 -I -B backend/scripts/md08f5b_minipc_isolated.py \
   execute 우회 차단, readonly 무변경, 600초 회귀, 신규 실패 시 기존
   증적 보존. mock/임시 파일만 사용. MiniPC 실격리·운영 변경·KIS·token·
   MD08 activation·기존 실패 저널 접근/변경 없음.
+
+## F5B2-R4-R1 — 승인 우회 및 증적 유실 차단
+
+- D01. 모든 실행에 승인 ID가 필요하다. R3에서 검증한 원본
+  `f5b-d_il51tm/postgres-planned.json`의 경로, 모드, SHA-256을 고정한다.
+  원본이 누락되거나 바뀌면 새 digest로 승인해도 HOLD한다.
+- D02. 소비 후 두 번째 사전검사 직후와 실행 진입 전, 각 Docker create
+  직전에 원본과 전체 승인 증적을 재검증한다. 이번에 만든 실행 폴더만
+  제외한다. 정리 실패 시에도 잠금 해제 전 다시 확인한다.
+- D03·D04. 발급 시에만 새 레지스트리를 초기화한다. 소비 시 먼저
+  spent에 발급·소비 레코드의 SHA-256을 배타적으로 기록하고 파일과
+  디렉터리를 동기화한 뒤 consumed를 기록한다. 부분 기록, 하위 폴더 유실,
+  다른 승인 ID의 손상, 두 기록의 불일치도 HOLD한다. 기존 2폴더 형식은
+  자동 변환하거나 복구하지 않는다. 기록을 삭제하거나 재발급하지 말고
+  별도 검토한다. 두 기록을 모두 과거 상태로 복원하는 경우의 탐지는
+  로컬 레지스트리만으로 보장할 수 없다.
+- D05. digest 조회도 호스트와 후보 Git 검증을 통과해야 한다.
+  조회는 승인 발급·소비 또는 실행 허가를 의미하지 않는다.
+- 기존 94건과 추가 회귀 검사는 합성 파일·mock 기반이다. 600초 조건,
+  운영 차단, 최초 COMMAND_FAILED 원인 미확정 및 모든 기존 판정은 유지한다.
