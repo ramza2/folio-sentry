@@ -136,3 +136,74 @@ MD08 live activation과 운영 admission은 별도 HOLD.
   신규 Hosted CI는 별도 확인. 운영 unit 파일/DB/이미지/설정/기존 증적
   변경 없음. 실제 fixture, KIS, token, MD08 활성화, Cursor 없음.
   R1 읽기 전용 검증 및 F5B2 실제 실행에는 각각 별도 승인 필요.
+
+## F5B2-R2 — 실패 구간 증적 및 읽기 전용 Docker 호환성 (2026-12-18)
+
+- 기준: PR #103 squash `4e752565fe8135f2d39acc30fab7b0a6437b09ab`,
+  main CI #581 SUCCESS. 사용자 F5B2의 실제 격리 결과는 HOLD
+  (`F5B_HOLD=COMMAND_FAILED`), 격리 컨테이너 잔여 0, Docker 볼륨/네트워크/
+  이미지 동일, 운영 identity·타이머 안전조건·기존 증적 보존 PASS.
+  F5B2-R1 읽기 전용 진단 PASS에서 `postgres-planned.json`만 존재하고
+  `pending.json` 이후 기록은 없었다. 따라서 PostgreSQL 생성/시작/준비/
+  socket identity/초기 schema·baseline SQL 범위로 좁혀졌지만 원본 stderr
+  미보존, 해당 run Docker events 0(부재는 실패 증명 아님), daemon journal
+  미확인으로 **직접 원인은 미확정**이다. R2는 미확정 원인 자체를 수정했다고
+  주장하지 않는다. 과거 저널·receipt·PASS/HOLD는 다시 쓰거나 삭제하지 않는다.
+- 새 실행만 사용하는 `F5B2_R2_STAGE_V1` 진단 저널은 기존 recovery intent /
+  pending / receipt 파일명·JSON·순서·digest 계약을 바꾸지 않는다.
+  각 단계에 `diagnostic-NNNN.json` BEGIN/PASS/HOLD(최대 128개, 고정
+  stage/sequence/run id)를 private 0600, exclusive create, 파일 및 디렉터리
+  fsync로 기록한다. PostgreSQL create/start/readiness/PID1 관측, 별도
+  socket identity/version, baseline schema/readback, scope/role fence,
+  never-started remove, synthetic HTTP create/start/wait/verify, exact-ID
+  cleanup 및 최종 운영 guard를 구분한다. BEGIN은 계획/진입 증거이지 실제
+  command 성공 증거가 아니다.
+- 실패한 checked command는 고정 operation, 제한된 정수 returncode(없으면
+  null), 고정 heuristic error category만 기록한다. Raw argv, SQL, stdin,
+  stdout/stderr, env, 비밀값, traceback은 진단 로그·저널에 쓰지 않는다.
+  기존 `COMMAND_FAILED` 및 timer HOLD 코드 자체는 유지한다. 단계 HOLD는
+  원래 오류를 기록하고 cleanup 오류도 별도로 기록한다. 저널 I/O 실패는
+  일반 단계의 추가 mutation을 차단한다. 다만 이미 만든 정확히 소유권
+  확인된 fixture의 회수는 diagnostic write 오류만으로 막지 않는다.
+  진단 저널 불완전 시 성공/정리 마커 금지, 최소 실패 저널 보존 및 별도
+  검토. SIGKILL/전원 장애·daemon 장애 시 기록/회수를 보장하지 않는다.
+- 기존 PG readiness bounded poll에서 정상 startup rejection/no response
+  (pg_isready 1/2)만 기다린다. 3(잘못된 인자 등 no attempt), 기타 exec
+  실패는 즉시 HOLD, checked create/start/SQL 재시도 없음.
+  공식 문서: https://www.postgresql.org/docs/17/app-pg-isready.html
+- 읽기 전용 Docker 호환성 gate를 full preflight 내 이미지/자원 검증 후,
+  최종 timer guard 전에 추가한다. Linux에서 보수적으로 API 1.41 이상과
+  client/server/minimum 협상 범위, 실제 create 옵션 20개(`create --help`만),
+  advertised memory/swap/CFS period/quota/pids 제한, local log driver,
+  기존 none/null/local network를 검사한다. 5개 조회 각 5초 timeout.
+  이 API 하한은 프로젝트의 보수적 정책이지 Docker 공식 최소 API 주장
+  또는 실제 create/start/커널 기능 검증이 아니다. 불명 또는 부족하면
+  fail closed하며 값을 수정하거나 완화하지 않는다.
+  참고: https://docs.docker.com/reference/cli/docker/version/ ,
+  https://docs.docker.com/reference/cli/docker/container/create/ ,
+  https://github.com/moby/moby/blob/master/api/types/system/info.go .
+- 과거 실패 상태가 남아 있는 현재 MiniPC에서는 full preflight/execute를
+  계속 차단해야 한다. 별도 `--docker-compatibility-only`는 정확한 host/
+  후보 SHA/운영 identity, F5B container 잔여 0, 기존 로컬 image/volume
+  policy 및 위 Docker capability만 읽기 전용 조회한다. 과거 state 파일을
+  읽거나 변경·이동·회수하지 않고 flock·journal·fixture를 생성하지 않는다.
+  `--execute`와 상호 배타이며 최종 운영 identity/census 재검사.
+  호환성 전용 PASS는 full preflight/격리 검증/운영 admission 승인 아님.
+  실제 실행 승인은 별도이고 과거 실패 상태를 우회할 수 없다.
+
+  ```bash
+  # 병합 후 별도 승인된 임시 후보 checkout에서만, 읽기 전용:
+  python3 -I -B backend/scripts/md08f5b_minipc_isolated.py \
+    --candidate-sha REVIEWED_FULL_SHA --docker-compatibility-only
+  # 성공: FOLIOSENTRY_MD08C5F5B2_R2_DOCKER_COMPATIBILITY_READONLY_PASS
+  ```
+
+- 오프라인 집중 테스트: 기존 46개 의도/기존 검증 유지(격리 cleanup mock에
+  context manager만 추가), R2 신규 37개(총 83개 PASS). 명령 오류/timeout/
+  raw 비밀정보 비노출, stage 구분, journal mode·exclusive·root identity·
+  상한·I/O 실패, cleanup 실패와 최초 실패 동시 보존, 정상 readiness와
+  exec failure 분리, 실제 create argv/호환성 flag 집합 일치, 보존된 상태의
+  full preflight 차단 및 read-only mode 분리, API/flag/리소스/driver/network
+  negative를 모의 실행으로 검증했다. 실제 MiniPC/Docker/PG 격리 재실행,
+  운영 변경, KIS, token, MD08 activation, Cursor 없음. 600초 조건, 기존
+  일정 매핑 및 F4C2 역사 pin, 운영 admission HOLD 유지.

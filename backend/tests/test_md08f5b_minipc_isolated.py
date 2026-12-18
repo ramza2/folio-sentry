@@ -234,6 +234,7 @@ class TestCommandBoundaries(unittest.TestCase):
         state.mkdir(mode=0o700)
         real_fd = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
         fake = Mock()
+        fake.journal.phase.side_effect = lambda *args, **kwargs: contextlib.nullcontext()
         fake.exercise.side_effect = f.Hold("EXERCISE_FAILED")
         with patch.object(f, "STATE", state), patch.object(f, "state_lock", return_value=real_fd), \
              patch.object(f, "preflight", return_value=BEFORE), patch.object(f, "Fixtures", return_value=fake), \
@@ -489,6 +490,418 @@ class TestMiniPCTimerMappingR1(unittest.TestCase):
     def test_observation_deadline_is_still_12_seconds(self):
         self.monotonic = [0.0, 12.0]
         self.assert_hold("OPERATING_OBSERVATION_TIMEOUT unit=foliosentry-collect@KR.service")
+
+class TestF5B2R2Diagnostics(unittest.TestCase):
+    """Replay only fake command failures. No subprocess, real Docker or SQL."""
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.fx = f.Fixtures(self.root, RID, BEFORE)
+        self.docker_prefix = ["/usr/bin/docker", "--host", "unix:///var/run/docker.sock"]
+
+    def records(self):
+        return [json.loads(p.read_text()) for p in sorted(self.root.glob("diagnostic-*.json"))]
+
+    def test_checked_failure_metadata_has_no_raw_payload(self):
+        marker = "SECRET_KIS_TOKEN_SQL_PATH"
+        args = self.docker_prefix + ["create", "--env", marker]
+        result = subprocess.CompletedProcess(args, 125, marker, "unknown flag: " + marker)
+        with patch.object(f.subprocess, "run", return_value=result) as run:
+            with self.assertRaises(f.CommandFailure) as ctx:
+                f.run(args)
+        self.assertEqual(ctx.exception.evidence(), {"code": "COMMAND_FAILED",
+                         "operation": "DOCKER_CREATE", "returncode": 125,
+                         "error_category": "UNSUPPORTED_FLAG"})
+        self.assertNotIn(marker, str(ctx.exception))
+        self.assertNotIn(marker, json.dumps(ctx.exception.evidence()))
+        run.assert_called_once()
+
+    def test_distinguishes_docker_operations(self):
+        for args, expected in [
+            (["create", "--help"], "DOCKER_CREATE_HELP"),
+            (["create", "--pull=never"], "DOCKER_CREATE"),
+            (["start", CID], "DOCKER_START"),
+            (["container", "inspect", CID], "DOCKER_CONTAINER_INSPECT"),
+            (["exec", "--user", "postgres", CID, "psql", "-c", "secret"], "DOCKER_EXEC_PSQL"),
+            (["exec", "--user", "postgres", CID, "pg_isready"], "DOCKER_EXEC_PG_ISREADY"),
+            (["exec", "--user", "postgres", CID, "cat", "/proc/1/comm"], "DOCKER_EXEC_PID1"),
+            (["rm", "-f", CID], "DOCKER_RM"),
+            (["unknown", "secret"], "DOCKER_UNKNOWN"),
+        ]:
+            with self.subTest(args=args[:1]):
+                self.assertEqual(f.command_operation(self.docker_prefix + args), expected)
+
+    def test_timeout_does_not_leak_command_or_stderr(self):
+        args = self.docker_prefix + ["start", CID]
+        err = subprocess.TimeoutExpired(args, 12, output="SECRET", stderr="SECRET")
+        with patch.object(f.subprocess, "run", side_effect=err):
+            with self.assertRaises(f.CommandFailure) as ctx:
+                f.run(args)
+        self.assertEqual(ctx.exception.evidence(), {"code": "COMMAND_UNAVAILABLE_OR_TIMEOUT",
+                         "operation": "DOCKER_START", "returncode": None, "error_category": "TIMEOUT"})
+        self.assertNotIn("SECRET", str(ctx.exception))
+
+    def test_os_error_redacted(self):
+        with patch.object(f.subprocess, "run", side_effect=OSError("SECRET")):
+            with self.assertRaises(f.CommandFailure) as ctx:
+                f.run(self.docker_prefix + ["info"])
+        self.assertEqual(ctx.exception.category, "OS_ERROR")
+        self.assertNotIn("SECRET", repr(ctx.exception))
+
+    def test_nonzero_readiness_is_not_checked_failure(self):
+        args = self.docker_prefix + ["exec", "--user", "postgres", CID, "pg_isready"]
+        with patch.object(f.subprocess, "run", return_value=subprocess.CompletedProcess(args, 2, "", "")):
+            self.assertEqual(f.run(args, check=False).returncode, 2)
+
+    def test_error_categories_never_echo_stderr(self):
+        for stderr, expected in (
+            ("OCI runtime error: arbitrary", "OCI_RUNTIME_ERROR"),
+            ("invalid mount config: SECRET", "MOUNT_CONFIG_INVALID"),
+            ("password authentication failed for SECRET", "PG_AUTH_REJECTED"),
+            ("permission denied: SECRET", "PERMISSION_DENIED"),
+            ("SECRET unknown output", "UNCLASSIFIED_STDERR"),
+            ("", "NO_STDERR"),
+        ):
+            self.assertEqual(f.error_category(stderr), expected)
+
+    def test_stage_begin_and_pass_are_write_once_private(self):
+        with self.fx.journal.phase("PG_CREATE"):
+            records = self.records()
+            self.assertEqual([(r["stage"], r["status"]) for r in records], [("PG_CREATE", "BEGIN")])
+        self.assertEqual([r["status"] for r in self.records()], ["BEGIN", "PASS"])
+        for p in self.root.glob("diagnostic-*.json"):
+            self.assertEqual(p.stat().st_mode & 0o777, 0o600)
+        self.assertEqual([r["sequence"] for r in self.records()], [1, 2])
+
+    def test_pg_create_failure_is_exactly_journaled_once(self):
+        failure = f.CommandFailure("COMMAND_FAILED", "DOCKER_CREATE", 125, "MOUNT_CONFIG_INVALID")
+        with patch.object(self.fx, "create", side_effect=failure) as create, \
+             patch.object(self.fx, "start") as start, contextlib.redirect_stdout(io.StringIO()) as out:
+            with self.assertRaises(f.CommandFailure):
+                self.fx.exercise()
+        create.assert_called_once_with("postgres")
+        start.assert_not_called()
+        self.assertEqual([r["status"] for r in self.records()], ["BEGIN", "HOLD"])
+        self.assertEqual(self.records()[-1]["error"], failure.evidence())
+        self.assertIn("F5B_STAGE_HOLD=PG_CREATE", out.getvalue())
+
+    def test_pg_start_failure_distinct_from_create(self):
+        failure = f.CommandFailure("COMMAND_FAILED", "DOCKER_START", 125, "OCI_RUNTIME_ERROR")
+        with patch.object(self.fx, "create", return_value=CID), \
+             patch.object(self.fx, "start", side_effect=failure), \
+             patch.object(self.fx, "wait_db") as wait, contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(f.CommandFailure):
+                self.fx.exercise()
+        wait.assert_not_called()
+        self.assertEqual([(r["stage"], r["status"]) for r in self.records()],
+                         [("PG_CREATE","BEGIN"),("PG_CREATE","PASS"),("PG_START","BEGIN"),("PG_START","HOLD")])
+
+    def test_pg_readiness_socket_identity_and_version_phases(self):
+        with patch.object(self.fx, "inspect", return_value={"State":{"Running":True}}), \
+             patch.object(f, "run", side_effect=[Mock(returncode=2), Mock(returncode=0)]) as probe, \
+             patch.object(f.time, "sleep"), patch.object(f, "docker", return_value="postgres"), \
+             patch.object(self.fx, "sql", side_effect=[f.PG_DB+"|"+f.PG_USER+"|true","170016"]):
+            self.fx.wait_db(CID)
+        self.assertEqual(probe.call_count, 2)
+        self.assertEqual([r["stage"] for r in self.records() if r["status"]=="PASS"],
+                         ["PG_READY_PROBE","PG_SOCKET_IDENTITY","PG_VERSION"])
+
+    def test_pg_readiness_deadline_reports_last_probe(self):
+        with patch.object(self.fx, "inspect", return_value={"State":{"Running":True}}), \
+             patch.object(f, "run", return_value=Mock(returncode=2)), patch.object(f.time, "sleep"), \
+             patch.object(f.time, "monotonic", side_effect=[0, 0, 46]), \
+             contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(f.CommandFailure, "FIXTURE_DB_NOT_READY"):
+                self.fx.wait_db(CID)
+        self.assertEqual(self.records()[-1]["error"], {"code":"FIXTURE_DB_NOT_READY",
+                         "operation":"DOCKER_EXEC_PG_ISREADY","returncode":2,
+                         "error_category":"READINESS_DEADLINE"})
+
+    def test_readiness_exec_failure_not_retried(self):
+        for rc in (3, 125, 126, 127):
+            with self.subTest(rc=rc), patch.object(self.fx, "inspect", return_value={"State":{"Running":True}}), \
+                 patch.object(f, "run", return_value=Mock(returncode=rc,stderr="permission denied SECRET")) as run, \
+                 patch.object(f.time, "sleep") as sleep, contextlib.redirect_stdout(io.StringIO()) as out:
+                with self.assertRaisesRegex(f.CommandFailure, "COMMAND_FAILED"):
+                    self.fx.wait_db(CID)
+                run.assert_called_once()
+                sleep.assert_not_called()
+                self.assertEqual(self.records()[-1]["error"]["returncode"],rc)
+                self.assertNotIn("SECRET",out.getvalue())
+
+    def test_execute_retains_failed_stage_and_cleanup_receipts(self):
+        state=self.root/"state"
+        state.mkdir(mode=0o700)
+        fd=os.open(state,os.O_RDONLY|os.O_DIRECTORY)
+        failure=f.CommandFailure("COMMAND_FAILED","DOCKER_CREATE",125,"MOUNT_CONFIG_INVALID")
+        with patch.object(f,"STATE",state),patch.object(f,"state_lock",return_value=fd), \
+             patch.object(f,"preflight",return_value=BEFORE),patch.object(f,"container_ids",return_value=[]), \
+             patch.object(f,"operating_snapshot",return_value=BEFORE),patch.object(f,"quiet"), \
+             patch.object(f.Fixtures,"create",side_effect=failure) as create, \
+             patch.object(f.Fixtures,"cleanup") as cleanup,contextlib.redirect_stdout(io.StringIO()) as out:
+            with self.assertRaises(f.CommandFailure):
+                f.execute(self.root,"a"*40)
+        create.assert_called_once_with("postgres")
+        cleanup.assert_called_once()
+        root=next(state.iterdir())
+        records=[json.loads(x.read_text()) for x in sorted(root.glob("diagnostic-*.json"))]
+        self.assertEqual([(r["stage"],r["status"]) for r in records],
+                         [("PG_CREATE","BEGIN"),("PG_CREATE","HOLD"),("CLEANUP_FIXTURES","BEGIN"),
+                          ("CLEANUP_FIXTURES","PASS"),("FINAL_GUARDS","BEGIN"),("FINAL_GUARDS","PASS")])
+        self.assertIn("F5B_PRIVATE_FAILURE_EVIDENCE_RETAINED=YES",out.getvalue())
+
+    def test_execute_cleanup_failure_preserves_both_stage_records(self):
+        state=self.root/"state"
+        state.mkdir(mode=0o700)
+        fd=os.open(state,os.O_RDONLY|os.O_DIRECTORY)
+        create_failure=f.CommandFailure("COMMAND_FAILED","DOCKER_CREATE",125,"MOUNT_CONFIG_INVALID")
+        cleanup_failure=f.CommandFailure("COMMAND_FAILED","DOCKER_RM",1,"PERMISSION_DENIED")
+        with patch.object(f,"STATE",state),patch.object(f,"state_lock",return_value=fd), \
+             patch.object(f,"preflight",return_value=BEFORE), \
+             patch.object(f.Fixtures,"create",side_effect=create_failure), \
+             patch.object(f.Fixtures,"cleanup",side_effect=cleanup_failure) as cleanup, \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            with self.assertRaises(f.CommandFailure):
+                f.execute(self.root,"a"*40)
+        cleanup.assert_called_once()
+        root=next(state.iterdir())
+        records=[json.loads(x.read_text()) for x in sorted(root.glob("diagnostic-*.json"))]
+        self.assertEqual([r["error"] for r in records if r["status"]=="HOLD"],
+                         [create_failure.evidence(),cleanup_failure.evidence()])
+        self.assertNotIn("F5B_TEMP_RESOURCES_REMOVED=YES",out.getvalue())
+
+    def test_execute_success_with_broken_cleanup_journal_is_hold(self):
+        state=self.root/"state"
+        state.mkdir(mode=0o700)
+        fd=os.open(state,os.O_RDONLY|os.O_DIRECTORY)
+        with patch.object(f,"STATE",state),patch.object(f,"state_lock",return_value=fd), \
+             patch.object(f,"preflight",return_value=BEFORE),patch.object(f,"container_ids",return_value=[]), \
+             patch.object(f,"operating_snapshot",return_value=BEFORE),patch.object(f,"quiet"), \
+             patch.object(f.Fixtures,"exercise"),patch.object(f.Fixtures,"cleanup") as cleanup, \
+             patch.object(f.DiagnosticJournal,"record",side_effect=OSError("private")), \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            with self.assertRaisesRegex(f.Hold,"DIAGNOSTIC_JOURNAL_INCOMPLETE"):
+                f.execute(self.root,"a"*40)
+        cleanup.assert_called_once()
+        self.assertEqual(len(list(state.iterdir())),1)
+        self.assertIn("F5B_PRIVATE_FAILURE_EVIDENCE_RETAINED=YES",out.getvalue())
+        self.assertNotIn("F5B_TEMP_RESOURCES_REMOVED=YES",out.getvalue())
+
+    def test_pg_baseline_sql_failure_stops_before_pending(self):
+        failure = f.CommandFailure("COMMAND_FAILED","DOCKER_EXEC_PSQL",1,"ERROR_REPORTED")
+        with patch.object(self.fx, "create", return_value=CID), patch.object(self.fx, "start"), \
+             patch.object(self.fx, "wait_db"), patch.object(f, "quiet"), \
+             patch.object(self.fx,"sql",side_effect=failure) as sql, contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(f.CommandFailure):
+                self.fx.exercise()
+        sql.assert_called_once()
+        self.assertFalse((self.root/"pending.json").exists())
+        self.assertEqual(self.records()[-1]["stage"], "PG_BASELINE_SCHEMA")
+
+    def test_unknown_exception_text_redacted(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            with self.assertRaises(ValueError):
+                with self.fx.journal.phase("PG_CREATE"):
+                    raise ValueError("SECRET")
+        self.assertEqual(self.records()[-1]["error"], {"code":"UNEXPECTED_OR_INTERRUPTED"})
+        self.assertNotIn("SECRET", out.getvalue())
+
+    def test_unknown_contract_hold_redacted(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            with self.assertRaises(f.Hold):
+                with self.fx.journal.phase("PG_CREATE"):
+                    raise f.Hold("SECRET")
+        self.assertEqual(self.records()[-1]["error"], {"code":"CONTRACT_HOLD"})
+        self.assertNotIn("SECRET", out.getvalue())
+
+    def test_existing_diagnostic_file_refuses_overwrite_and_mutation(self):
+        p = self.root/"diagnostic-0001.json"
+        p.write_text("prior evidence")
+        called = Mock()
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(f.Hold,"DIAGNOSTIC_JOURNAL_WRITE_FAILED"):
+                with self.fx.journal.phase("PG_CREATE"):
+                    called()
+        called.assert_not_called()
+        self.assertEqual(p.read_text(),"prior evidence")
+        self.assertTrue(self.fx.journal.broken)
+
+    def test_cleanup_still_runs_when_journal_write_fails(self):
+        called = Mock()
+        with patch.object(self.fx.journal,"record",side_effect=OSError("secret")), \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            with self.fx.journal.phase("CLEANUP_FIXTURES",cleanup=True):
+                called()
+        called.assert_called_once()
+        self.assertTrue(self.fx.journal.broken)
+        self.assertNotIn("secret",out.getvalue())
+
+    def test_failure_record_write_failure_preserves_original_exception(self):
+        failure = f.CommandFailure("COMMAND_FAILED","DOCKER_START",125,"OCI_RUNTIME_ERROR")
+        with patch.object(self.fx.journal,"record",side_effect=[None,OSError("secret")]), \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            with self.assertRaises(f.CommandFailure) as ctx:
+                with self.fx.journal.phase("PG_START"):
+                    raise failure
+        self.assertIs(ctx.exception,failure)
+        self.assertTrue(self.fx.journal.broken)
+        self.assertIn("DOCKER_START",out.getvalue())
+        self.assertNotIn("secret",out.getvalue())
+
+    def test_root_identity_replacement_blocks_record(self):
+        prior = self.root.with_name(self.root.name+"-prior")
+        self.root.rename(prior)
+        self.root.mkdir(mode=0o700)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(f.Hold,"DIAGNOSTIC_JOURNAL_WRITE_FAILED"):
+                    with self.fx.journal.phase("PG_CREATE"):
+                        self.fail("operation must not run")
+            self.assertEqual(list(self.root.iterdir()),[])
+        finally:
+            self.root.rmdir()
+            prior.rename(self.root)
+
+    def test_journal_limit_holds(self):
+        self.fx.journal.sequence = f.MAX_DIAGNOSTIC_RECORDS
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(f.Hold):
+                with self.fx.journal.phase("PG_CREATE"):
+                    self.fail("journal cap must block operation")
+
+    def test_primary_and_cleanup_failure_both_recorded(self):
+        a = f.CommandFailure("COMMAND_FAILED","DOCKER_CREATE",125,"UNSUPPORTED_FLAG")
+        b = f.CommandFailure("COMMAND_FAILED","DOCKER_RM",1,"PERMISSION_DENIED")
+        with contextlib.redirect_stdout(io.StringIO()):
+            try:
+                with self.fx.journal.phase("PG_CREATE"):
+                    raise a
+            except f.Hold:
+                with self.assertRaises(f.CommandFailure):
+                    with self.fx.journal.phase("CLEANUP_FIXTURES",cleanup=True):
+                        raise b
+        self.assertEqual([r["error"] for r in self.records() if r["status"]=="HOLD"],
+                         [a.evidence(), b.evidence()])
+
+
+class TestF5B2R2Compatibility(unittest.TestCase):
+    def replies(self, *, version="1.53|1.53|1.44", missing=None,
+                limits="linux|true|true|true|true|true", logs='["json-file","local"]',
+                network="none|null|local"):
+        flags = sorted(f.CREATE_FLAGS - ({missing} if missing else set()))
+        help_text = "\n".join(("  -m, " if x=="--memory" else "      ")+x+" value" for x in flags)
+        return [version, help_text, limits, logs, network]
+
+    def probe(self, **kwargs):
+        with patch.object(f,"docker",side_effect=self.replies(**kwargs)) as docker, \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            f.docker_compatibility()
+        return docker,out.getvalue()
+
+    def test_probe_readonly_verbs_and_timeout(self):
+        docker,out=self.probe()
+        self.assertEqual([call.args[:2] for call in docker.call_args_list],
+                         [("version","--format"),("create","--help"),("info","--format"),
+                          ("info","--format"),("network","inspect")])
+        self.assertTrue(all(call.kwargs=={"timeout":5} for call in docker.call_args_list))
+        self.assertIn("F5B_DOCKER_COMPATIBILITY_CHECKS=PASS",out)
+
+    def test_bad_api_or_platform_held(self):
+        for version in ("1.40|1.50|1.20","1.43|1.53|1.44","bad|1.53|1.44","1.53|1.53"):
+            with self.subTest(version=version),self.assertRaises(f.Hold):
+                self.probe(version=version)
+        with self.assertRaisesRegex(f.Hold,"DOCKER_API_INCOMPATIBLE"):
+            self.probe(limits="windows|true|true|true|true|true")
+
+    def test_required_flags_fail_closed_without_raw_help(self):
+        for flag in f.CREATE_FLAGS:
+            with self.subTest(flag=flag),self.assertRaisesRegex(f.Hold,"DOCKER_CREATE_FLAGS_UNSUPPORTED"):
+                self.probe(missing=flag)
+
+    def test_resource_flags_fail_closed(self):
+        for i in range(5):
+            values=["true"]*5
+            values[i]="false"
+            with self.subTest(i=i),self.assertRaisesRegex(f.Hold,"DOCKER_RESOURCE_CAPABILITIES_UNSUPPORTED"):
+                self.probe(limits="linux|"+"|".join(values))
+
+    def test_log_driver_missing_or_malformed(self):
+        for raw in ('["json-file"]','null','{"local":true}','SECRET'):
+            with self.subTest(raw=raw),self.assertRaisesRegex(f.Hold,"DOCKER_LOG_DRIVER_UNSUPPORTED"):
+                self.probe(logs=raw)
+
+    def test_network_none_must_be_local_null_driver(self):
+        for raw in ("none|bridge|local","none|null|swarm","other|null|local"):
+            with self.subTest(raw=raw),self.assertRaisesRegex(f.Hold,"DOCKER_NONE_NETWORK_UNSUPPORTED"):
+                self.probe(network=raw)
+
+    def test_compatibility_cli_mode_not_execution_or_full_preflight(self):
+        with patch.object(f,"compatibility_only") as compat, patch.object(f,"preflight") as pre, \
+             patch.object(f,"execute") as execute,contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(f.main(["--candidate-sha","a"*40,"--docker-compatibility-only"]),0)
+        compat.assert_called_once()
+        pre.assert_not_called();execute.assert_not_called()
+        self.assertIn("DOCKER_COMPATIBILITY_READONLY_PASS",out.getvalue())
+        self.assertNotIn("MINIPC_ISOLATED_PASS",out.getvalue())
+
+    def test_compatibility_and_execute_mutually_exclusive(self):
+        with patch.object(f,"execute") as execute,contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                f.main(["--candidate-sha","a"*40,"--docker-compatibility-only","--execute",f.CONFIRM])
+        execute.assert_not_called()
+
+    def test_retained_evidence_blocks_full_preflight_but_not_diagnostic(self):
+        with tempfile.TemporaryDirectory() as path:
+            state=Path(path)
+            old=state/"old-failure.json";old.write_text("prior failure")
+            with patch.object(f,"STATE",state),patch.object(f,"check_host"),patch.object(f,"check_candidate"), \
+                 patch.object(f,"operating_snapshot",return_value=BEFORE),patch.object(f,"container_ids",return_value=[]), \
+                 patch.object(f,"check_fixture_images"),patch.object(f,"docker_compatibility") as compat, \
+                 patch.object(f,"state_lock") as lock:
+                with self.assertRaisesRegex(f.Hold,"PRIOR_FAILURE_EVIDENCE_REQUIRES_REVIEW"):
+                    f.preflight(state,"a"*40)
+                compat.assert_not_called()
+                f.compatibility_only(state,"a"*40)
+                compat.assert_called_once()
+                lock.assert_not_called()
+            self.assertEqual(old.read_text(),"prior failure")
+            self.assertEqual(list(state.iterdir()),[old])
+
+    def test_compatibility_only_residual_stops_probe(self):
+        with patch.object(f,"check_host"),patch.object(f,"check_candidate"), \
+             patch.object(f,"operating_snapshot",return_value=BEFORE),patch.object(f,"container_ids",return_value=[CID]), \
+             patch.object(f,"docker_compatibility") as compat:
+            with self.assertRaisesRegex(f.Hold,"PRIOR_FIXTURE_REMAINS"):
+                f.compatibility_only(Path("/candidate"),"a"*40)
+        compat.assert_not_called()
+
+    def test_compatibility_only_final_operating_drift_holds(self):
+        with patch.object(f,"check_host"),patch.object(f,"check_candidate"), \
+             patch.object(f,"operating_snapshot",side_effect=[BEFORE,{}]),patch.object(f,"container_ids",return_value=[]), \
+             patch.object(f,"check_fixture_images"),patch.object(f,"docker_compatibility"):
+            with self.assertRaisesRegex(f.Hold,"DOCKER_COMPATIBILITY_ONLY_BASELINE_DRIFT"):
+                f.compatibility_only(Path("/candidate"),"a"*40)
+
+    def test_full_preflight_checks_compatibility_before_quiet(self):
+        order=[]
+        with tempfile.TemporaryDirectory() as path:
+            with patch.object(f,"STATE",Path(path)),patch.object(f,"check_host"),patch.object(f,"check_candidate"), \
+                 patch.object(f,"operating_snapshot",return_value=BEFORE),patch.object(f,"container_ids",return_value=[]), \
+                 patch.object(f,"check_fixture_images"),patch.object(f,"resources"), \
+                 patch.object(f,"docker_compatibility",side_effect=lambda:order.append("compat")), \
+                 patch.object(f,"quiet",side_effect=lambda:order.append("quiet")):
+                self.assertEqual(f.preflight(Path(path),"a"*40),BEFORE)
+        self.assertEqual(order,["compat","quiet"])
+
+    def test_required_flags_match_actual_create_commands(self):
+        with tempfile.TemporaryDirectory() as path:
+            fx=f.Fixtures(Path(path),RID,BEFORE)
+            with patch.object(f,"quiet"),patch.object(f,"docker",return_value=CID) as docker, \
+                 patch.object(fx,"inventory",return_value=[CID]),patch.object(fx,"inspect",return_value={"State":CREATED}):
+                fx.create("postgres"); fx.create("synthetic-http")
+            flags={arg.split("=",1)[0] for call in docker.call_args_list for arg in call.args if arg.startswith("--")}
+        self.assertEqual(flags,f.CREATE_FLAGS)
 
 
 if __name__ == "__main__":
