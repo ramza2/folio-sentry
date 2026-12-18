@@ -90,3 +90,49 @@ full Watchdog/Collector, actual backup restore, production authorization
 또는 시작된 run 정합성/해제 및 전원장애 복구 인증이 아니다.
 운영 변경·실제 KIS 호출·신규 토큰 발급·운영 backup 생성·Cursor 없음.
 MD08 live activation과 운영 admission은 별도 HOLD.
+
+## F5B1-R1 — 실제 타이머 이름 및 대상 서비스 매핑 (2026-12-18)
+
+- 기준: PR #102 squash `26f264b070970e7313fe024995a1beb17cada369`,
+  main CI #579 SUCCESS. 기존 F5A-R1 및 F4C2/CI PASS는 그대로 유지.
+- 사용자 MiniPC F5B1 최초 검사:
+  `FOLIOSENTRY_MD08C5F5B1_MINIPC_READONLY_HOLD`,
+  `F5B_HOLD=OPERATING_TIMER_UNKNOWN` (receipt
+  `/home/ramza/foliosentry-f5b1.bEDd15tj.log`).
+  source pin/운영 사전 snapshot/운영 identity 불변/private state 불변/
+  F5B container census zero/임시 checkout 제거는 PASS.
+- 2026-12-18 10:48:24 KST 읽기 전용 진단: 기존 도구가 조회한
+  `foliosentry-collect@KR.timer` 및 `foliosentry-collect@US.timer`는
+  `LoadState=not-found`. 템플릿 인스턴스 service는 loaded/inactive/dead.
+  실제 등록된 KR/US collection timer는 각각 `foliosentry-collect-kr.timer`,
+  `foliosentry-collect-us.timer` (enabled); backup timer는
+  loaded/active/waiting. 실제 대상 서비스와 KR/US 상태의 최종 실측은 R1에서
+  확인하며 최초 HOLD를 PASS로 재분류하지 않는다.
+- 저장소 `ops/systemd/` 내 timer 파일의 `Unit=` 설정과 정확히 일치하는
+  고정 매핑:
+
+  | 서비스 | 타이머 |
+  |---|---|
+  | `foliosentry-collect@KR.service` | `foliosentry-collect-kr.timer` |
+  | `foliosentry-collect@US.service` | `foliosentry-collect-us.timer` |
+  | `foliosentry-backup.service` | `foliosentry-backup.timer` |
+
+- systemctl show 한 번에 각 unit의 명시된 속성만 읽어 Id, LoadState,
+  ActiveState, SubState 및 timer Unit, NextElapseUSecRealtime을 확인.
+  live Unit이 해당 service와 정확히 일치해야 한다. 누락/중복/비정상
+  응답, 비활성 timer, ID 또는 대상 불일치, 조회 실패, 시간 불명,
+  관련 pending job은 HOLD. 기존 오류 코드에 안전한 unit/property/
+  expected/observed/고정 reason을 덧붙이며 임의 출력/비밀정보를 노출하지
+  않는다.
+- 실제 service 및 timer의 full 이름과 이전 legacy timer 이름의 pending
+  job을 차단한다. 시작 및 최종 job 관측, 12초 전체 관측 한도, 개별
+  systemctl 3초 timeout 유지. 다음 실행까지 여유 **600초 이상**을
+  각 관측 및 최종 시각 기준으로 검사한다. 관측 중 600초 미만으로
+  감소하면 HOLD. 시스템 스케줄러 lock이라는 의미는 아니다.
+- 오프라인 집중 테스트 46/46 PASS: 기존 27개(기존 busy-service 검사
+  의도 유지) + 신규 19개(타이머 정의 일치, 실제 명칭, 정확히 600초,
+  599초, 최종 여유시간, pending/legacy job, target/Id/누락/중복/오류,
+  안전한 HOLD 출력, 12초 관측 한도). 실제 MiniPC 재검증 미실행,
+  신규 Hosted CI는 별도 확인. 운영 unit 파일/DB/이미지/설정/기존 증적
+  변경 없음. 실제 fixture, KIS, token, MD08 활성화, Cursor 없음.
+  R1 읽기 전용 검증 및 F5B2 실제 실행에는 각각 별도 승인 필요.
