@@ -4,16 +4,19 @@ import io
 import itertools
 import json
 import os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 import md08f5b_minipc_isolated as f
+import md08f5b_approval_contract as approval
 from md08f4c2_recovery_contract import abandonment_record, never_started, ordered_intents
 
 RID = "a" * 24
@@ -902,6 +905,251 @@ class TestF5B2R2Compatibility(unittest.TestCase):
                 fx.create("postgres"); fx.create("synthetic-http")
             flags={arg.split("=",1)[0] for call in docker.call_args_list for arg in call.args if arg.startswith("--")}
         self.assertEqual(flags,f.CREATE_FLAGS)
+
+
+class TestF5B2R4Approval(unittest.TestCase):
+    """Reviewed-evidence approval negatives. Temp files/mocks only; no Docker."""
+
+    CANDIDATE = "a" * 40
+    APPROVAL_ID = "1" * 32
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.state = Path(directory.name)
+        os.chmod(self.state, 0o700)
+        self.journal = self.state / "f5b-d_il51tm"
+        self.journal.mkdir(mode=0o700)
+        (self.journal / "postgres-planned.json").write_text(
+            json.dumps({"plan": "prior-failure"}, sort_keys=True), encoding="utf-8")
+        os.chmod(self.journal / "postgres-planned.json", 0o600)
+        self.entries, self.digest = approval.inspect_state_layout(self.state)
+
+    def _expiry(self, hours=1):
+        return (datetime.now(timezone.utc) + timedelta(hours=hours)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ")
+
+    def _issue(self, **overrides):
+        payload = approval.build_approval(
+            approval_id=self.APPROVAL_ID, candidate_sha=self.CANDIDATE,
+            reviewed_evidence_digest=self.digest, expires_at_utc=self._expiry())
+        payload.update(overrides)
+        # Rebuild through helper when core identity fields change.
+        if set(overrides) & {"approval_id", "candidate_sha",
+                             "reviewed_evidence_digest", "expires_at_utc", "scope"}:
+            payload = approval.build_approval(
+                approval_id=payload["approval_id"],
+                candidate_sha=payload["candidate_sha"],
+                reviewed_evidence_digest=payload["reviewed_evidence_digest"],
+                expires_at_utc=payload["expires_at_utc"],
+                scope=payload.get("scope", approval.SCOPE_SYNTHETIC))
+        return approval.write_issued_approval(self.state, payload)
+
+    def test_missing_expired_and_candidate_mismatch(self):
+        with patch.object(f, "STATE", self.state), patch.object(f, "container_ids", return_value=[]):
+            with self.assertRaisesRegex(f.Hold, "APPROVAL_REQUIRED"):
+                f.consume_prior_evidence_approval(self.CANDIDATE, None)
+            self._issue()
+            with self.assertRaisesRegex(f.Hold, "APPROVAL_CANDIDATE_MISMATCH"):
+                f.consume_prior_evidence_approval("b" * 40, self.APPROVAL_ID)
+            expired = approval.build_approval(
+                approval_id="2" * 32, candidate_sha=self.CANDIDATE,
+                reviewed_evidence_digest=self.digest,
+                expires_at_utc=(datetime.now(timezone.utc) - timedelta(seconds=1))
+                .strftime("%Y-%m-%dT%H:%M:%SZ"))
+            approval.write_issued_approval(self.state, expired)
+            with self.assertRaisesRegex(f.Hold, "APPROVAL_EXPIRED"):
+                f.consume_prior_evidence_approval(self.CANDIDATE, "2" * 32)
+
+    def test_tampered_added_or_missing_evidence_holds(self):
+        self._issue()
+        planned = self.journal / "postgres-planned.json"
+        original = planned.read_bytes()
+        planned.write_bytes(original + b"\n")
+        with patch.object(f, "STATE", self.state), patch.object(f, "container_ids", return_value=[]):
+            with self.assertRaisesRegex(f.Hold, "APPROVAL_EVIDENCE_DIGEST_MISMATCH"):
+                f.consume_prior_evidence_approval(self.CANDIDATE, self.APPROVAL_ID)
+        planned.write_bytes(original)
+        extra = self.journal / "extra.json"
+        extra.write_text("{}", encoding="utf-8")
+        with patch.object(f, "STATE", self.state), patch.object(f, "container_ids", return_value=[]):
+            with self.assertRaisesRegex(f.Hold, "APPROVAL_EVIDENCE_DIGEST_MISMATCH"):
+                f.consume_prior_evidence_approval(self.CANDIDATE, self.APPROVAL_ID)
+        extra.unlink()
+        planned.unlink()
+        with patch.object(f, "STATE", self.state), patch.object(f, "container_ids", return_value=[]):
+            with self.assertRaisesRegex(f.Hold, "APPROVAL_EVIDENCE_DIGEST_MISMATCH"):
+                f.consume_prior_evidence_approval(self.CANDIDATE, self.APPROVAL_ID)
+
+    def test_reuse_and_concurrent_consume_denied(self):
+        self._issue()
+        with patch.object(f, "STATE", self.state), patch.object(f, "container_ids", return_value=[]):
+            first = f.consume_prior_evidence_approval(self.CANDIDATE, self.APPROVAL_ID)
+            self.assertEqual(first["approval_id"], self.APPROVAL_ID)
+            with self.assertRaisesRegex(f.Hold, "APPROVAL_ALREADY_CONSUMED"):
+                f.consume_prior_evidence_approval(self.CANDIDATE, self.APPROVAL_ID)
+        # Fresh issued id: concurrent consumers under threads; only one wins.
+        second_id = "3" * 32
+        approval.write_issued_approval(self.state, approval.build_approval(
+            approval_id=second_id, candidate_sha=self.CANDIDATE,
+            reviewed_evidence_digest=self.digest, expires_at_utc=self._expiry()))
+        results = []
+        barrier = threading.Barrier(2)
+
+        def worker():
+            barrier.wait()
+            try:
+                approval.consume_approval(
+                    state=self.state, approval_id=second_id,
+                    candidate_sha=self.CANDIDATE)
+                results.append("ok")
+            except approval.ApprovalHold as exc:
+                results.append(str(exc))
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(sorted(results), ["APPROVAL_ALREADY_CONSUMED", "ok"])
+
+    def test_consume_then_interrupt_blocks_reuse_without_docker(self):
+        self._issue()
+        with patch.object(f, "STATE", self.state), patch.object(f, "container_ids", return_value=[]), \
+             patch.object(f, "preflight", return_value=BEFORE), \
+             patch.object(f, "operating_snapshot", return_value=BEFORE), \
+             patch.object(f, "quiet"), patch.object(f, "Fixtures") as fixtures, \
+             patch.object(f.tempfile, "mkdtemp",
+                          side_effect=f.Hold("F5B_INTERRUPTED")), \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            fd = os.open(self.state, os.O_RDONLY | os.O_DIRECTORY)
+            with patch.object(f, "state_lock", return_value=fd):
+                with self.assertRaisesRegex(f.Hold, "F5B_INTERRUPTED"):
+                    # Approval is consumed under flock before mkdtemp/Docker.
+                    f.execute(self.state, self.CANDIDATE, approval_id=self.APPROVAL_ID)
+            fixtures.assert_not_called()
+            self.assertIn("F5B_APPROVAL_CONSUMED=" + self.APPROVAL_ID, out.getvalue())
+            self.assertIn("PRIOR_EVIDENCE_INTEGRITY=PASS", out.getvalue())
+            with self.assertRaisesRegex(f.Hold, "APPROVAL_ALREADY_CONSUMED"):
+                f.consume_prior_evidence_approval(self.CANDIDATE, self.APPROVAL_ID)
+        self.assertTrue((self.journal / "postgres-planned.json").is_file())
+        self.assertTrue(approval.consumed_path(self.state, self.APPROVAL_ID).is_file())
+
+    def test_consume_write_failure_blocks_before_docker(self):
+        self._issue()
+        with patch.object(f, "STATE", self.state), patch.object(f, "container_ids", return_value=[]), \
+             patch.object(approval, "write_consumed_record",
+                          side_effect=approval.ApprovalHold("APPROVAL_CONSUME_WRITE_FAILED")), \
+             patch.object(f, "Fixtures") as fixtures:
+            with self.assertRaisesRegex(f.Hold, "APPROVAL_CONSUME_WRITE_FAILED"):
+                f.consume_prior_evidence_approval(self.CANDIDATE, self.APPROVAL_ID)
+        fixtures.assert_not_called()
+        self.assertFalse(approval.consumed_path(self.state, self.APPROVAL_ID).exists())
+
+    def test_unreviewed_journal_and_residual_fixture_hold(self):
+        with patch.object(f, "STATE", self.state), patch.object(f, "check_host"), \
+             patch.object(f, "check_candidate"), patch.object(f, "operating_snapshot",
+                                                              return_value=BEFORE), \
+             patch.object(f, "container_ids", return_value=[]), \
+             patch.object(f, "check_fixture_images"), patch.object(f, "resources"), \
+             patch.object(f, "docker_compatibility") as compat, patch.object(f, "quiet"):
+            with self.assertRaisesRegex(f.Hold, "PRIOR_FAILURE_EVIDENCE_REQUIRES_REVIEW"):
+                f.preflight(self.state, self.CANDIDATE)
+            compat.assert_not_called()
+        self._issue()
+        with patch.object(f, "STATE", self.state), \
+             patch.object(f, "container_ids", return_value=[CID]):
+            with self.assertRaisesRegex(f.Hold, "RESIDUAL_FIXTURE_AFTER_REVIEW"):
+                f.consume_prior_evidence_approval(self.CANDIDATE, self.APPROVAL_ID)
+
+    def test_execute_path_cannot_bypass_approval(self):
+        with patch.object(f, "STATE", self.state), patch.object(f, "preflight", return_value=BEFORE), \
+             patch.object(f, "container_ids", return_value=[]), \
+             patch.object(f, "operating_snapshot", return_value=BEFORE), \
+             patch.object(f, "quiet"), patch.object(f, "Fixtures") as fixtures, \
+             contextlib.redirect_stdout(io.StringIO()):
+            fd = os.open(self.state, os.O_RDONLY | os.O_DIRECTORY)
+            with patch.object(f, "state_lock", return_value=fd):
+                with self.assertRaisesRegex(f.Hold, "APPROVAL_REQUIRED"):
+                    f.execute(self.state, self.CANDIDATE)
+            fixtures.assert_not_called()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(
+                f.main(["--candidate-sha", self.CANDIDATE,
+                        "--approval-id", self.APPROVAL_ID]), 1)
+        self.assertIn("F5B_HOLD=APPROVAL_BYPASS_FORBIDDEN", out.getvalue())
+        self.assertNotIn("MINIPC_ISOLATED_PASS", out.getvalue())
+
+    def test_readonly_modes_do_not_consume_or_mutate(self):
+        before = sorted((p, p.stat().st_mtime_ns, p.read_bytes()
+                         if p.is_file() else None)
+                        for p in self.state.rglob("*"))
+        with patch.object(f, "STATE", self.state), \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(
+                f.main(["--candidate-sha", self.CANDIDATE, "--print-evidence-digest"]), 0)
+            self.assertIn(self.digest, out.getvalue())
+            self.assertIn("EVIDENCE_DIGEST_READONLY_PASS", out.getvalue())
+        self.assertFalse((self.state / "approval-registry").exists())
+        after = sorted((p, p.stat().st_mtime_ns, p.read_bytes()
+                        if p.is_file() else None)
+                       for p in self.state.rglob("*"))
+        self.assertEqual(before, after)
+        with patch.object(f, "STATE", self.state), patch.object(f, "check_host"), \
+             patch.object(f, "check_candidate"), patch.object(f, "operating_snapshot",
+                                                              return_value=BEFORE), \
+             patch.object(f, "container_ids", return_value=[]), \
+             patch.object(f, "state_lock") as lock, \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(f.main(["--candidate-sha", self.CANDIDATE]), 1)
+            self.assertIn("PRIOR_FAILURE_EVIDENCE_REQUIRES_REVIEW", out.getvalue())
+            lock.assert_not_called()
+        self.assertFalse(any(self.state.glob("approval-registry/**/*")))
+
+    def test_timer_margin_constant_unchanged(self):
+        self.assertEqual(f.MIN_TIMER_MARGIN_SECONDS, 600)
+        with self.assertRaisesRegex(f.Hold, "OPERATING_TIMER_IMMINENT"):
+            f.require_timer_margin("foliosentry-backup.timer", 1000, 401)
+
+    def test_new_failure_preserves_prior_evidence(self):
+        self._issue()
+        prior = (self.journal / "postgres-planned.json").read_bytes()
+        prior_digest = self.digest
+        fake = Mock()
+        fake.journal.phase.side_effect = lambda *args, **kwargs: contextlib.nullcontext()
+        fake.journal.broken = False
+        fake.exercise.side_effect = f.Hold("EXERCISE_FAILED")
+        with patch.object(f, "STATE", self.state), patch.object(f, "preflight", return_value=BEFORE), \
+             patch.object(f, "container_ids", return_value=[]), \
+             patch.object(f, "operating_snapshot", return_value=BEFORE), \
+             patch.object(f, "quiet"), patch.object(f, "Fixtures", return_value=fake), \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            fd = os.open(self.state, os.O_RDONLY | os.O_DIRECTORY)
+            with patch.object(f, "state_lock", return_value=fd):
+                with self.assertRaisesRegex(f.Hold, "EXERCISE_FAILED"):
+                    f.execute(self.state, self.CANDIDATE, approval_id=self.APPROVAL_ID)
+            fake.cleanup.assert_called_once()
+            self.assertIn("PRIOR_EVIDENCE_INTEGRITY=PASS", out.getvalue())
+            self.assertIn("PRIVATE_FAILURE_EVIDENCE_RETAINED", out.getvalue())
+        self.assertEqual((self.journal / "postgres-planned.json").read_bytes(), prior)
+        # New run dir retained; reviewed digest verification used snapshotted entries.
+        approval.verify_reviewed_entries(self.state, self.entries, prior_digest)
+        self.assertTrue(approval.consumed_path(self.state, self.APPROVAL_ID).is_file())
+        new_runs = [p for p in self.state.iterdir()
+                    if p.name.startswith("f5b-") and p.name != self.journal.name]
+        self.assertEqual(len(new_runs), 1)
+
+    def test_symlink_or_unknown_registry_entry_holds(self):
+        weird = self.state / "unexpected-link"
+        weird.symlink_to(self.journal)
+        with self.assertRaisesRegex(approval.ApprovalHold, "EVIDENCE_SYMLINK_FORBIDDEN"):
+            approval.inspect_state_layout(self.state)
+        weird.unlink()
+        approval.ensure_registry_dirs(self.state)
+        stranger = approval.registry_root(self.state) / "other"
+        stranger.mkdir(mode=0o700)
+        with self.assertRaisesRegex(approval.ApprovalHold, "APPROVAL_REGISTRY_UNKNOWN_ENTRY"):
+            approval.inspect_state_layout(self.state)
 
 
 if __name__ == "__main__":

@@ -207,3 +207,50 @@ MD08 live activation과 운영 admission은 별도 HOLD.
   negative를 모의 실행으로 검증했다. 실제 MiniPC/Docker/PG 격리 재실행,
   운영 변경, KIS, token, MD08 activation, Cursor 없음. 600초 조건, 기존
   일정 매핑 및 F4C2 역사 pin, 운영 admission HOLD 유지.
+
+## F5B2-R4 — 검토 증적 승인 체계 (실행 없음)
+
+- 목적: 기존 실패 저널·PASS/HOLD 증적을 **변경·삭제하지 않고** 보존한 채,
+  명시적으로 승인된 신규 격리 인수검사를 정확히 1회만 허용하는 계약.
+  이 단계의 코드/테스트만 추가하며 **실제 격리 재실행은 하지 않는다**.
+- 보조 모듈 `backend/scripts/md08f5b_approval_contract.py`:
+  실패 증적 트리 SHA-256 digest, write-once issued/consumed 기록,
+  flock 하 원자적 소비, 종료 시 검토 항목 재검증. Docker/KIS/운영 DB 접근 없음.
+- 상태 분리: 과거 실패 저널은 STATE 하위 기존 경로 유지.
+  `approval-registry/issued/`·`approval-registry/consumed/`만 승인 전용.
+  신규 실행 디렉터리(`f5b-*`)는 기존과 같이 STATE 아래 mkdtemp이며
+  검토 digest에는 소비 시점 스냅샷만 포함(신규 run은 재검증 대상에서 제외).
+- 승인 레코드(`F5B2_R4_APPROVAL_V1`) 필수 필드: 고유 `approval_id`(32 hex),
+  `candidate_sha`, `reviewed_evidence_digest`, `expires_at_utc`(UTC `Z`),
+  `scope=SYNTHETIC_ISOLATED_ONLY`, `automatic_retry_allowed=false`.
+- 소비(`F5B2_R4_CONSUMED_V1`)는 기존 STATE flock 아래에서 **mkdtemp/Docker
+  변경 전에** O_EXCL+fsync로 기록. 실패·중단·프로세스 종료 후에도 재사용
+  금지. 쓰기 실패 시 Docker 진입 금지.
+- 미검토 증적, digest 불일치/변조/추가/누락, 심볼릭 링크, 레지스트리
+  알 수 없는 항목, 잔여 F5B 컨테이너는 HOLD. 전체 디렉터리 비우기나
+  증적 무시 우회 없음. `--execute` 경로에도 동일 게이트 적용.
+- 읽기 전용 preflight·`--docker-compatibility-only`·
+  `--print-evidence-digest`는 승인 소비/상태 생성/Docker 변경 없음.
+  readonly에 `--approval-id`를 붙이면 `APPROVAL_BYPASS_FORBIDDEN`.
+- 신규 실행 종료 시 검토했던 증적 항목을 재해시해 무결성 확인.
+  자동 재시도 없음. 600초 타이머·Docker 호환성·운영 identity·리소스/
+  network none·단계 진단·소유권 기반 정리 계약을 유지·완화하지 않음.
+
+```bash
+# 읽기 전용: 보존 증적 digest만 출력 (소비/Docker 없음)
+python3 -I -B backend/scripts/md08f5b_minipc_isolated.py \
+  --candidate-sha REVIEWED_FULL_SHA --print-evidence-digest
+
+# 별도 승인·issued 기록 배치 후에만 (이 PR에서는 실행하지 않음):
+python3 -I -B backend/scripts/md08f5b_minipc_isolated.py \
+  --candidate-sha REVIEWED_FULL_SHA \
+  --approval-id APPROVAL_ID_32HEX \
+  --execute F5B_DISPOSABLE_SYNTHETIC_ONLY
+```
+
+- 오프라인 집중 테스트: 기존 83개 유지 + R4 부정 11개(총 94).
+  승인 누락/만료/커밋 불일치, 증적 변조·추가·누락, 재사용·동시 소비,
+  소비 후 중단, 소비 기록 쓰기 실패, 미검토 저널·잔여 fixture,
+  execute 우회 차단, readonly 무변경, 600초 회귀, 신규 실패 시 기존
+  증적 보존. mock/임시 파일만 사용. MiniPC 실격리·운영 변경·KIS·token·
+  MD08 activation·기존 실패 저널 접근/변경 없음.

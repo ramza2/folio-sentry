@@ -28,6 +28,7 @@ sys.dont_write_bytecode = True
 # Permit the reviewed sibling helper even under python -I; never use PYTHONPATH.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from md08f4c2_recovery_contract import abandonment_record, never_started, ordered_intents
+import md08f5b_approval_contract as approval_contract
 
 BASE = "061078ac573cfcb78d35a10f15cf190d7314a090"
 F4C2_BLOB = "438ac07f93198b5081fc6ed5af429a5403c09448"
@@ -258,11 +259,40 @@ JOURNAL_HOLD_CODES = frozenset((
     "PRIOR_FIXTURE_REMAINS",
     "START_STATE_INVALID",
     "STATE_DIR_NOT_PRIVATE",
+    "STATE_MISSING",
     "STATE_PARENT_INVALID",
     "SYNTHETIC_HTTP_EXIT",
     "SYNTHETIC_HTTP_RESULT",
     "UNEXPECTED_IMAGE_VOLUME",
     "UNKNOWN_FIXTURE_ROLE",
+    "APPROVAL_REQUIRED",
+    "APPROVAL_ID_INVALID",
+    "APPROVAL_ID_MISMATCH",
+    "APPROVAL_RECORD_INVALID",
+    "APPROVAL_RECORD_NAME_INVALID",
+    "APPROVAL_CANDIDATE_SHA_INVALID",
+    "APPROVAL_CANDIDATE_MISMATCH",
+    "APPROVAL_EVIDENCE_DIGEST_INVALID",
+    "APPROVAL_EVIDENCE_DIGEST_MISMATCH",
+    "APPROVAL_EXPIRED",
+    "APPROVAL_SCOPE_INVALID",
+    "APPROVAL_RETRY_FORBIDDEN",
+    "APPROVAL_ALREADY_CONSUMED",
+    "APPROVAL_CONSUME_WRITE_FAILED",
+    "APPROVAL_WITHOUT_EVIDENCE",
+    "APPROVAL_BYPASS_FORBIDDEN",
+    "APPROVAL_REGISTRY_INVALID",
+    "APPROVAL_REGISTRY_UNKNOWN_ENTRY",
+    "APPROVAL_CLOCK_INVALID",
+    "APPROVAL_EXPIRY_INVALID",
+    "EVIDENCE_SYMLINK_FORBIDDEN",
+    "EVIDENCE_HARD_LINK_FORBIDDEN",
+    "EVIDENCE_UNKNOWN_FILE_TYPE",
+    "EVIDENCE_NAME_INVALID",
+    "EVIDENCE_REVIEW_INVALID",
+    "EVIDENCE_REVIEW_MISSING",
+    "EVIDENCE_REVIEW_TAMPERED",
+    "RESIDUAL_FIXTURE_AFTER_REVIEW",
 ))
 
 
@@ -279,6 +309,13 @@ def command_detail(exc):
 def need(ok, code):
     if not ok:
         raise Hold(code)
+
+
+def approval_hold(exc):
+    """Map approval-contract failures onto the F5B Hold surface."""
+    if isinstance(exc, approval_contract.ApprovalHold):
+        raise Hold(str(exc)) from None
+    raise exc
 
 
 def run(args, *, timeout=12, check=True):
@@ -591,7 +628,7 @@ def compatibility_only(repo, expected):
              "DOCKER_COMPATIBILITY_ONLY_BASELINE_DRIFT")
 
 
-def preflight(repo, expected):
+def preflight(repo, expected, *, require_empty_evidence=True):
     check_host()
     check_candidate(repo, expected)
     before = operating_snapshot()
@@ -600,7 +637,14 @@ def preflight(repo, expected):
         st = STATE.lstat()
         need(stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid() and
              stat.S_IMODE(st.st_mode) == 0o700, "STATE_DIR_NOT_PRIVATE")
-        need(not any(STATE.iterdir()), "PRIOR_FAILURE_EVIDENCE_REQUIRES_REVIEW")
+        try:
+            if require_empty_evidence:
+                approval_contract.require_no_unreviewed_evidence(STATE)
+            else:
+                # Still reject symlinks / unknown types / corrupt registry.
+                approval_contract.inspect_state_layout(STATE)
+        except approval_contract.ApprovalHold as exc:
+            approval_hold(exc)
     check_fixture_images(before)
     resources()
     docker_compatibility()
@@ -968,16 +1012,62 @@ def state_lock():
         raise
 
 
-def execute(repo, expected):
-    before = preflight(repo, expected)
+def print_evidence_digest():
+    """Readonly evidence digest for operator review. No flock/consume/Docker."""
+    if not STATE.exists() and not STATE.is_symlink():
+        empty = {"schema": "F5B2_R4_EVIDENCE_V1", "entries": []}
+        digest = hashlib.sha256(
+            (json.dumps(empty, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        ).hexdigest()
+        print("F5B_REVIEWED_EVIDENCE_DIGEST=" + digest)
+        print("F5B_REVIEWED_EVIDENCE_COUNT=0")
+        return
+    try:
+        entries, digest = approval_contract.inspect_state_layout(STATE)
+    except approval_contract.ApprovalHold as exc:
+        approval_hold(exc)
+    print("F5B_REVIEWED_EVIDENCE_DIGEST=" + digest)
+    print("F5B_REVIEWED_EVIDENCE_COUNT=" + str(len(entries)))
+
+
+def consume_prior_evidence_approval(expected, approval_id):
+    """Under flock: require and consume one reviewed approval before Docker."""
+    try:
+        entries, _digest = approval_contract.inspect_state_layout(STATE)
+    except approval_contract.ApprovalHold as exc:
+        approval_hold(exc)
+    if not entries:
+        need(approval_id is None, "APPROVAL_WITHOUT_EVIDENCE")
+        return None
+    need(approval_id is not None, "APPROVAL_REQUIRED")
+    need(not container_ids("label=" + RUN_LABEL), "RESIDUAL_FIXTURE_AFTER_REVIEW")
+    try:
+        record = approval_contract.consume_approval(
+            state=STATE, approval_id=approval_id, candidate_sha=expected)
+    except approval_contract.ApprovalHold as exc:
+        approval_hold(exc)
+    print("F5B_APPROVAL_CONSUMED=" + approval_id, flush=True)
+    print("F5B_REVIEWED_EVIDENCE_DIGEST=" + record["reviewed_evidence_digest"],
+          flush=True)
+    return record
+
+
+def execute(repo, expected, approval_id=None):
+    # Readonly empty-evidence gate still applies to the default preflight path;
+    # execute revalidates layout under flock and consumes approval before Docker.
+    before = preflight(repo, expected, require_empty_evidence=False)
     fd = state_lock()
     root = None
     fixture = None
     passed = False
     cleaned = False
+    consumed = None
     try:
-        need(not any(STATE.iterdir()), "PRIOR_FAILURE_EVIDENCE_REQUIRES_REVIEW")
-        need(preflight(repo, expected) == before, "OPERATING_BASELINE_DRIFT")
+        # Re-check emptiness/approval under the exclusive lock. Consumption is
+        # durable before mkdtemp/Docker so crash after consume cannot reuse.
+        consumed = consume_prior_evidence_approval(expected, approval_id)
+        need(preflight(repo, expected, require_empty_evidence=False) == before,
+             "OPERATING_BASELINE_DRIFT")
         root = Path(tempfile.mkdtemp(prefix="f5b-", dir=STATE))
         run_id = secrets.token_hex(12)
         print("F5B_RUN_ID=" + run_id, flush=True)
@@ -999,6 +1089,14 @@ def execute(repo, expected):
                 need(not container_ids("label=" + RUN_LABEL), "FIXTURE_GLOBAL_RESIDUAL")
                 need(operating_snapshot() == before, "OPERATING_BASELINE_DRIFT")
                 quiet()
+            if consumed is not None:
+                try:
+                    approval_contract.verify_reviewed_entries(
+                        STATE, consumed["reviewed_entries"],
+                        consumed["reviewed_evidence_digest"])
+                except approval_contract.ApprovalHold as exc:
+                    approval_hold(exc)
+                print("F5B_PRIOR_EVIDENCE_INTEGRITY=PASS", flush=True)
             if passed and cleaned and root is not None and not fixture.journal.broken:
                 # Only the exact mkdtemp tree, never shared production state.
                 fixture.journal.check_root()
@@ -1015,9 +1113,14 @@ def execute(repo, expected):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate-sha", required=True)
+    parser.add_argument("--approval-id", default=None,
+                        help="One-shot reviewed approval id required when prior "
+                             "failure evidence remains under the private state root.")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--execute", choices=[CONFIRM])
     modes.add_argument("--docker-compatibility-only", action="store_true")
+    modes.add_argument("--print-evidence-digest", action="store_true",
+                       help="Readonly SHA-256 digest of preserved failure evidence.")
     args = parser.parse_args(argv)
     repo = Path(__file__).resolve().parents[2]
     old_umask = os.umask(0o077)
@@ -1026,13 +1129,19 @@ def main(argv=None):
     old_term = signal.signal(signal.SIGTERM, interrupted)
     old_int = signal.signal(signal.SIGINT, interrupted)
     try:
-        if args.execute:
-            execute(repo, args.candidate_sha)
+        if args.print_evidence_digest:
+            need(args.approval_id is None, "APPROVAL_BYPASS_FORBIDDEN")
+            print_evidence_digest()
+            print("FOLIOSENTRY_MD08C5F5B2_R4_EVIDENCE_DIGEST_READONLY_PASS")
+        elif args.execute:
+            execute(repo, args.candidate_sha, approval_id=args.approval_id)
             print("FOLIOSENTRY_MD08C5F5B_MINIPC_ISOLATED_PASS")
         elif args.docker_compatibility_only:
+            need(args.approval_id is None, "APPROVAL_BYPASS_FORBIDDEN")
             compatibility_only(repo, args.candidate_sha)
             print("FOLIOSENTRY_MD08C5F5B2_R2_DOCKER_COMPATIBILITY_READONLY_PASS")
         else:
+            need(args.approval_id is None, "APPROVAL_BYPASS_FORBIDDEN")
             preflight(repo, args.candidate_sha)
             print("FOLIOSENTRY_MD08C5F5B_READONLY_PREFLIGHT_PASS")
     except Hold as exc:
