@@ -209,7 +209,7 @@ class TestCommandBoundaries(unittest.TestCase):
                 self.fx.inspect(CID, "postgres")
             self.assertEqual(inspect.call_count, 1)
 
-    def test_inspect_rejects_bind_mount_or_bridge(self):
+    def postgres_inspect_data(self):
         self.fx.specs["postgres"] = spec = self.fx.spec("postgres")
         owner = "|".join((CID, "/" + spec["name"], PG, RID, "postgres"))
         host = {"NetworkMode": "none", "IpcMode": "private", "RestartPolicy": {"Name": "no"},
@@ -218,6 +218,13 @@ class TestCommandBoundaries(unittest.TestCase):
         item = {"Id": CID, "Name": "/"+spec["name"], "Image": PG, "State": CREATED,
                 "Config": {"Labels": {f.RUN_LABEL: RID, f.ROLE_LABEL: "postgres", "traefik.enable": "false"}},
                 "HostConfig": host, "Mounts": [], "NetworkSettings": {"Networks":{"none":{}}}}
+        host["LogConfig"] = {"Type": "local", "Config": {
+            "max-size": "1m", "max-file": "1", "compress": "false"}}
+        return owner, item
+
+    def test_inspect_rejects_bind_mount_or_bridge(self):
+        owner, item = self.postgres_inspect_data()
+        host = item["HostConfig"]
         with patch.object(f, "one_inspect", side_effect=[owner, json.dumps(item)]):
             self.assertEqual(self.fx.inspect(CID, "postgres")["Id"], CID)
         for change in ({"Binds": ["/home/ramza:/host"]}, {"NetworkMode": "bridge"},
@@ -226,6 +233,100 @@ class TestCommandBoundaries(unittest.TestCase):
             with patch.object(f, "one_inspect", side_effect=[owner, json.dumps(bad)]):
                 with self.assertRaisesRegex(f.Hold, "FIXTURE_IDENTITY_OR_POLICY"):
                     self.fx.inspect(CID, "postgres")
+
+    def test_all_roles_create_with_single_uncompressed_local_log(self):
+        for role in ("postgres", "never-started", "synthetic-http"):
+            with self.subTest(role=role), patch.object(f, "quiet"), \
+                 patch.object(f, "docker", return_value=CID) as docker, \
+                 patch.object(self.fx, "inventory", return_value=[CID]), \
+                 patch.object(self.fx, "inspect", return_value={"State": CREATED}) as inspect:
+                self.fx.create(role)
+                inspect.assert_called_once_with(CID, role)
+                cmd = docker.call_args.args
+                self.assertEqual(cmd.count("--log-driver"), 1)
+                self.assertEqual(cmd[cmd.index("--log-driver")+1], "local")
+                self.assertCountEqual([cmd[i+1] for i, flag in enumerate(cmd) if flag == "--log-opt"],
+                                      ["max-size=1m", "max-file=1", "compress=false"])
+
+    def test_incompatible_options_block_preflight_and_create(self):
+        opts = f.LOG_OPTIONS
+        for bad in (opts[:2], opts[:2]+(("compress", "true"),), opts+(opts[-1],),
+                    (("max-size", "2m"),)+opts[1:], (opts[0], ("max-file", "2"), opts[2])):
+            with self.subTest(options=bad), patch.object(f, "LOG_OPTIONS", bad), \
+                 patch.object(f, "docker") as docker, patch.object(f, "quiet"):
+                with self.assertRaisesRegex(f.Hold, "DOCKER_LOG_POLICY_INVALID"):
+                    f.docker_compatibility()
+                with self.assertRaisesRegex(f.Hold, "DOCKER_LOG_POLICY_INVALID"):
+                    self.fx.create("postgres")
+                docker.assert_not_called()
+                self.assertFalse((self.root / "postgres-planned.json").exists())
+
+    def test_wrong_driver_blocks_before_approval_consumption(self):
+        with patch.object(f, "LOG_DRIVER", "json-file"), patch.object(f, "check_host"), \
+             patch.object(f, "check_candidate"), patch.object(f, "operating_snapshot", return_value=BEFORE), \
+             patch.object(f, "container_ids", return_value=[]), patch.object(f, "check_fixture_images"), \
+             patch.object(f, "STATE", self.root/"absent"), patch.object(f, "resources"), \
+             patch.object(f, "consume_prior_evidence_approval") as consume, patch.object(f, "docker") as docker:
+            with self.assertRaisesRegex(f.Hold, "DOCKER_LOG_POLICY_INVALID"):
+                f.execute(self.root, "a"*40, "1"*32)
+            consume.assert_not_called()
+            docker.assert_not_called()
+
+    def test_log_config_drift_blocks_start(self):
+        owner, item = self.postgres_inspect_data()
+        config = item["HostConfig"].pop("LogConfig")
+        options = config["Config"]
+        for bad in (None, {}, dict(config, Type="json-file"), dict(config, Config={}),
+                    dict(config, Config=dict(options, compress="true")),
+                    dict(config, Config=dict(options, compress=False)),
+                    dict(config, Config=dict(options, **{"max-size": "2m"})),
+                    dict(config, Config=dict(options, **{"max-file": "2"})),
+                    dict(config, Config=dict(options, env="SECRET"))):
+            if bad is not None:
+                item["HostConfig"]["LogConfig"] = bad
+            with self.subTest(bad=bad), patch.object(f, "quiet"), patch.object(f, "docker") as docker, \
+                 patch.object(f, "one_inspect", side_effect=[owner, json.dumps(item)]):
+                with self.assertRaisesRegex(f.Hold, "FIXTURE_LOG_CONFIG_MISMATCH") as caught:
+                    self.fx.start(CID, "postgres")
+                self.assertEqual(f.command_detail(caught.exception), {"code": "FIXTURE_LOG_CONFIG_MISMATCH"})
+                docker.assert_not_called()
+
+    def test_bad_readback_after_create_still_allows_exact_cleanup(self):
+        owner, item = self.postgres_inspect_data()
+        self.fx.specs.clear()
+        item["HostConfig"]["LogConfig"]["Config"].pop("compress")
+        pair = [owner, json.dumps(item)]
+        with patch.object(f, "quiet"), patch.object(f, "docker", return_value=CID) as docker, \
+             patch.object(self.fx, "inventory", side_effect=[[CID], [CID], []]), \
+             patch.object(f, "one_inspect", side_effect=pair+["postgres"]+pair+pair):
+            with self.assertRaisesRegex(f.Hold, "FIXTURE_LOG_CONFIG_MISMATCH"):
+                self.fx.create("postgres")
+            self.fx.cleanup()
+            self.assertEqual([call.args[0] for call in docker.call_args_list], ["create", "rm"])
+            self.assertEqual(docker.call_args.args, ("rm", "-f", CID))
+
+    def test_cleanup_log_mismatch_does_not_bypass_second_owner_check(self):
+        owner, item = self.postgres_inspect_data()
+        item["HostConfig"].pop("LogConfig")
+        with patch.object(f, "docker") as docker, patch.object(self.fx, "inventory", return_value=[CID]), \
+             patch.object(f, "one_inspect", side_effect=["postgres", owner, json.dumps(item), "wrong"]):
+            with self.assertRaisesRegex(f.Hold, "FIXTURE_OWNER_MISMATCH"):
+                self.fx.cleanup()
+            docker.assert_not_called()
+
+    def test_log_error_category_precedence_and_redaction(self):
+        prefix = "Error: failed to create task: failed to initialize logging driver: "
+        for suffix, expected in (("compression cannot be enabled when max file count is 1",
+                                  "LOG_COMPRESSION_CONFLICT"),
+                                 ("invalid argument", "LOG_DRIVER_INIT_FAILED")):
+            with patch.object(f.subprocess, "run", return_value=Mock(
+                    returncode=1, stderr=prefix+suffix+" SECRET", stdout="")):
+                with self.assertRaises(f.CommandFailure) as caught:
+                    f.docker("start", CID)
+            self.assertEqual(f.command_detail(caught.exception), {
+                "code": "COMMAND_FAILED", "operation": "DOCKER_START",
+                "returncode": 1, "error_category": expected})
+        self.assertEqual(f.error_category("logger truncated output"), "UNCLASSIFIED_STDERR")
 
     def test_sql_no_host_connection(self):
         with patch.object(self.fx, "inspect", return_value={"State": {"Running": True}}), \
