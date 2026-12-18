@@ -14,6 +14,8 @@ import sys
 import time
 from unittest.mock import patch
 
+from md08f4c2_recovery_contract import abandonment_record, never_started, ordered_intents
+
 import test_md08f4c1_supervisor_recovery_isolated_ci as c1
 from app.md08_c5f4b_protocol import require_ci_protocol, HostedProtocolFixture, KEY, CRASH_MARKER, CRASH_READY
 from app.md08_c4b_oneshot import (
@@ -221,8 +223,7 @@ def created_identity(c,p,root,cid,until):
     b1.watchdog._container_identity(item,plan,cid)
     b1.watchdog._assert_container_policy(item,plan,relay_dir=root/"relay")
     state=b1.watchdog._container_state(item)
-    need(state["Status"]=="created" and state["Running"] is False
-         and state["StartedAt"].startswith("0001-01-01T00:00:00"),"F4C2_WORKER_MAY_HAVE_STARTED")
+    need(never_started(state),"F4C2_WORKER_MAY_HAVE_STARTED")
 
 
 def journal(path,c,pin,mode):
@@ -329,8 +330,7 @@ def recover(path,*,interrupt=False):
         removed=authorized(root,REMOVE,digest)
         scoped=authorized(root,SCOPE,digest)
         file_intent=authorized(root,FILES,digest)
-        need(not scoped or removed,"F4C2_STEP_ORDER")
-        need(not file_intent or scoped,"F4C2_STEP_ORDER")
+        need(ordered_intents(removed,scoped,file_intent),"F4C2_STEP_ORDER")
         need(ids==([cid] if cid else []) or (removed and not ids),"F4C2_RECOVERY_CENSUS")
         if ids:
             created_identity(c,p,root,cid,until)
@@ -410,8 +410,7 @@ def release(path):
     with hold_common_launcher_flock(path.parent/"registry"):
         _,pending,_,root,issuance,files=journal(path,c,pin,mode)
         receipt=read(root/RECEIPT)
-        expected={"decision":"ABANDON_UNSTARTED_NO_RECOLLECT","run_id":c["run_id"],
-                  "pending_sha256":sha(pending),"receipt_sha256":sha(root/RECEIPT)}
+        expected=abandonment_record(c["run_id"],sha(pending),sha(root/RECEIPT))
         approval=root/"f4c2-release-approval.json"
         need(approval.exists() and not approval.is_symlink(),"F4C2_APPROVAL_REQUIRED")
         need(read(approval)==expected,"F4C2_APPROVAL_MISMATCH")
@@ -525,8 +524,7 @@ def case_run(mode):
             invoke("retry","F4C1_FRESH_RUN_BLOCKED=YES")
             invoke("release","F4C2_HOLD=F4C2_APPROVAL_REQUIRED",2)
             approval=root/"f4c2-release-approval.json"
-            expected={"decision":"ABANDON_UNSTARTED_NO_RECOLLECT","run_id":run_id,
-                      "pending_sha256":old,"receipt_sha256":digest}
+            expected=abandonment_record(run_id,old,digest)
             write(approval,dict(expected,receipt_sha256="0"*64))
             invoke("release","F4C2_HOLD=F4C2_APPROVAL_MISMATCH",2)
             need(sha(pending)==old and not (root/"f4c2-release-intent.json").exists(),
