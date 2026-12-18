@@ -138,6 +138,9 @@ def error_category(stderr):
         return "NO_STDERR"
     text = stderr[:16384].lower()
     for phrase, category in (
+        ("compression cannot be enabled when max file count is 1", "LOG_COMPRESSION_CONFLICT"),
+        ("failed to initialize logging driver", "LOG_DRIVER_INIT_FAILED"),
+        ("failed to initialize log driver", "LOG_DRIVER_INIT_FAILED"),
         ("unknown flag", "UNSUPPORTED_FLAG"), ("flag provided but not defined", "UNSUPPORTED_FLAG"),
         ("no such image", "IMAGE_MISSING"), ("no such container", "CONTAINER_MISSING"),
         ("password authentication failed", "PG_AUTH_REJECTED"),
@@ -191,6 +194,8 @@ JOURNAL_HOLD_CODES = frozenset((
     "DOCKER_COMPATIBILITY_ONLY_BASELINE_DRIFT",
     "DOCKER_CREATE_FLAGS_UNSUPPORTED",
     "DOCKER_LOG_DRIVER_UNSUPPORTED",
+    "DOCKER_LOG_POLICY_INVALID",
+    "FIXTURE_LOG_CONFIG_MISMATCH",
     "DOCKER_NONE_NETWORK_UNSUPPORTED",
     "DOCKER_RESOURCE_CAPABILITIES_UNSUPPORTED",
     "DOCKER_VERSION_UNKNOWN",
@@ -574,7 +579,25 @@ def docker_api_version(value):
     raise Hold("DOCKER_VERSION_UNKNOWN")
 
 
+# Moby local defaults to compression, which requires more than one file.
+LOG_DRIVER = "local"
+LOG_OPTIONS = (("max-size", "1m"), ("max-file", "1"), ("compress", "false"))
+
+
+def fixture_log_args():
+    # Validate the exact option set, including duplicates, before approval
+    # consumption and again when building each disposable container.
+    need(LOG_DRIVER == "local" and len(LOG_OPTIONS) == 3 and
+         dict(LOG_OPTIONS) == {"max-size": "1m", "max-file": "1", "compress": "false"},
+         "DOCKER_LOG_POLICY_INVALID")
+    args = ["--log-driver", LOG_DRIVER]
+    for key, value in LOG_OPTIONS:
+        args.extend(["--log-opt", f"{key}={value}"])
+    return args
+
+
 def docker_compatibility():
+    fixture_log_args()
     facts = docker("version", "--format",
                    "{{.Client.APIVersion}}|{{.Server.APIVersion}}|{{.Server.MinAPIVersion}}", timeout=5)
     parts = facts.split("|")
@@ -774,7 +797,7 @@ class Fixtures:
                      else {"/tmp": "rw,nosuid,nodev,noexec,size=8m"},
         }
 
-    def inspect(self, cid, role):
+    def inspect(self, cid, role, *, cleanup=False):
         spec = self.specs[role]
         # Check exact nonsecret ownership facts before full fixture inspect.
         owner = one_inspect(cid, '{{.Id}}|{{.Name}}|{{.Image}}|{{index .Config.Labels "' +
@@ -807,9 +830,15 @@ class Fixtures:
             need(cfg.get("User") == "65534:65534" and host.get("ReadonlyRootfs") is True and
                  "ALL" in (host.get("CapDrop") or []) and cfg.get("Entrypoint") == ["python"] and
                  cfg.get("Cmd") == ["-I", "-B", "-c", HTTP_FIXTURE], "FIXTURE_WORKER_POLICY")
+        # A log mismatch blocks use. Cleanup still requires every ownership
+        # and isolation check above, including the full ID on both passes.
+        if not cleanup:
+            need(host.get("LogConfig") == {"Type": LOG_DRIVER, "Config": dict(LOG_OPTIONS)},
+                 "FIXTURE_LOG_CONFIG_MISMATCH")
         return item
 
     def create(self, role):
+        log_args = fixture_log_args()
         self.check_time()
         quiet()
         self.check_time()
@@ -825,7 +854,7 @@ class Fixtures:
                 "--cpus", "0.5", "--pids-limit", "64",
                 "--memory", "384m" if role == "postgres" else "96m",
                 "--memory-swap", "384m" if role == "postgres" else "96m",
-                "--log-driver", "local", "--log-opt", "max-size=1m", "--log-opt", "max-file=1"]
+                *log_args]
         for path, opts in spec["tmpfs"].items():
             argv += ["--tmpfs", path + ":" + opts]
         if role == "postgres":
@@ -902,10 +931,10 @@ class Fixtures:
         for cid in self.inventory():
             role = one_inspect(cid, '{{index .Config.Labels "' + ROLE_LABEL + '"}}')
             need(role in self.specs and role not in by_role, "CLEANUP_UNKNOWN_OBJECT")
-            self.inspect(cid, role)
+            self.inspect(cid, role, cleanup=True)
             by_role[role] = cid
         for role, cid in by_role.items():
-            self.inspect(cid, role)
+            self.inspect(cid, role, cleanup=True)
             need(docker("rm", "-f", cid, timeout=20) == cid, "FIXTURE_REMOVE_UNKNOWN")
         need(not self.inventory(), "FIXTURE_RESIDUAL")
 

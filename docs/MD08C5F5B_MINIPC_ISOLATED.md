@@ -274,3 +274,18 @@ python3 -I -B backend/scripts/md08f5b_minipc_isolated.py \
   조회는 승인 발급·소비 또는 실행 허가를 의미하지 않는다.
 - 기존 94건과 추가 회귀 검사는 합성 파일·mock 기반이다. 600초 조건,
   운영 차단, 최초 COMMAND_FAILED 원인 미확정 및 모든 기존 판정은 유지한다.
+
+### F5B2-R6-R3 격리 컨테이너 로그 설정
+
+- PostgreSQL, 시작 금지 worker, 합성 HTTP 모두 `local` 드라이버에
+  `max-size=1m`, `max-file=1`, `compress=false`를 명시한다.
+  Docker 29.6.2의 local 기본 압축은 단일 파일 설정과 충돌한다.
+  R6-R2의 두 시작 오류는 같은 분류였지만 시간대만 일치했다.
+- 호환성 검사와 각 생성 직전에 설정 조합을 검증한다. 생성 후와 시작 직전
+  `HostConfig.LogConfig`가 정확히 일치해야 한다. 누락, 추가 옵션, 값 변경은
+  HOLD다. 로그 불일치로 중단해도 정리 시 기존 소유권과 격리 조건을 두 번
+  확인하고 이번 실행의 전체 컨테이너 ID만 사용한다.
+- 정적 설정 오류는 `DOCKER_LOG_POLICY_INVALID`, 실제 설정 불일치는
+  `FIXTURE_LOG_CONFIG_MISMATCH`로 기록한다. 명령 실패 시 stderr에 해당
+  문구가 있으면 `LOG_COMPRESSION_CONFLICT` 또는 `LOG_DRIVER_INIT_FAILED`로
+  분류한다. 원문은 저장하지 않는다. 운영 데몬 설정은 변경하지 않는다.
