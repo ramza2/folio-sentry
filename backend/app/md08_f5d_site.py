@@ -179,8 +179,11 @@ class MiniPC(DockerSite):
                     ledger=usage, state=fingerprint(asdict(state)), observed=time.time())
 
     def reviewed_state_matches(self, run):
+        from .md08_f5f_writer import config as writer_probe_config
         prep.prerequisites(self, run)
+        writer_probe_config(self)
         prep.inspect_database(self)
+        require(not os.path.lexists(self.root/(run.uid+".writer-probe")), "WRITER_PROBE_REPLAY")
         for label in ("folio.md08.f5d", "foliosentry.md08c4b=oneshot"):
             require(not command("ps", "-aq", "--no-trunc", "--filter", "label="+label), "RESIDUAL")
         require(not os.path.lexists(self.directory(run)), "STALE_TMPFS")
@@ -197,6 +200,10 @@ class MiniPC(DockerSite):
                 len(sample["ledger"]["times"]) < 40, "REVIEW_STATE")
         return self.priority_clear()
 
+    def verify_writer(self, run, directory, secret, deadline, guard):
+        from .md08_f5f_writer import verify
+        return verify(self, run, directory, secret, deadline, guard)
+
     def capture(self, run):
         require(ops.ENABLED and self.owner_record(run.approval) == run.encode(), "OWNER")
         sample = self.observe_window(run, False)
@@ -209,6 +216,8 @@ class MiniPC(DockerSite):
         require(ops.read(path, limit=32768) == payload, "BASELINE_READBACK")
 
     def create_worker(self, run, deadline):
+        from .md08_f5f_writer import check_record
+        check_record(self, run, deadline)
         self.deadline = deadline
         self.active_run = run
         return super().create_worker(run, deadline)
@@ -220,6 +229,8 @@ class MiniPC(DockerSite):
                 and self.current_binding() == (run.release, run.image, run.evidence))
 
     def start_exact(self, cid):
+        from .md08_f5f_writer import check_record
+        check_record(self, self.active_run, self.deadline)
         obj = self.inspect_full_id(cid)
         ops.owned(self.active_run, cid, obj)
         require(obj["State"]["Status"] == "created" and self.priority_clear()
@@ -249,14 +260,18 @@ class MiniPC(DockerSite):
         require(db.execute("""SELECT current_setting('ssl')='on',
             NOT EXISTS(SELECT FROM pg_settings WHERE pending_restart),
             NOT EXISTS(SELECT FROM pg_hba_file_rules WHERE error IS NOT NULL),
-            (SELECT count(*) FROM pg_hba_file_rules)=12""").fetchone()
-                == (True, True, True, True), "TLS_HBA")
+            (SELECT count(*) FROM pg_hba_file_rules)=12,
+            current_setting('ssl_cert_file')='/run/md08-tls/server.crt'
+            AND current_setting('ssl_key_file')='/run/md08-tls/server.key'
+            AND current_setting('ssl_min_protocol_version') IN ('TLSv1.2','TLSv1.3')""").fetchone()
+                == (True, True, True, True, True), "TLS_HBA")
         require(hba_digest(db) == self.review["hba_digest"], "HBA_DRIFT")
         # A file parse alone cannot establish which policy new connections observe.
         generation = config_generation(db)
         proof = json.loads(pinned(self.config/"connections.json", self.review["connections_sha256"]))
-        prep.writer_receipt(proof, self.review, time.time())
-        verify_probes(proof, self.review["cluster"], generation, self.review["hba_digest"], True)
+        loaded = reload_epoch(db)
+        prep.connection_receipt(proof, self.review, generation, self.review["hba_digest"],
+                                True, loaded, time.time())
         verify_peer(self.db_ip, self.review["source"], self.reviewed_ca_for_probe(),
                     self.review["leaf_sha256"])
 
@@ -347,14 +362,26 @@ def supervise_reviewed(review_sha, *, recover=False):
     return ops.supervise(SupervisorHost(site), run, recover=recover)
 
 
+def reload_epoch(db):
+    row = db.execute("SELECT extract(epoch FROM pg_conf_load_time())::float8").fetchone()
+    require(type(row[0]) in (int, float) and row[0] > 0, "RELOAD_EPOCH")
+    return row[0]
+
+
 def config_generation(db):
-    # pg_conf_load_time can differ across backends. Bind to postmaster + file version.
+    # Both file contents, timestamps and the observed reload must agree.
     row = db.execute("""SELECT extract(epoch FROM pg_postmaster_start_time())::text,
         extract(epoch FROM (pg_stat_file(current_setting('hba_file'))).modification)::text,
         pg_conf_load_time() >= (pg_stat_file(current_setting('hba_file'))).modification
-        """).fetchone()
+        AND pg_conf_load_time() >= (pg_stat_file(%s)).modification,
+        extract(epoch FROM (pg_stat_file(%s)).modification)::text,
+        encode(sha256(pg_read_binary_file(current_setting('hba_file'),0,1048577)),'hex'),
+        encode(sha256(pg_read_binary_file(%s,0,1048577)),'hex'),
+        extract(epoch FROM pg_conf_load_time())::text
+        """, (str(prep.TLS), str(prep.TLS), str(prep.TLS))).fetchone()
     require(row[2] is True, "HBA_NOT_LOADED")
-    return fingerprint(row[:2])
+    require(len(row) == 7 and ops.hex64(row[4]) and ops.hex64(row[5]), "GENERATION")
+    return fingerprint([*row[:2], *row[3:]])
 
 
 class MaintenanceSite(tx.ConfigFiles):
@@ -390,17 +417,22 @@ class MaintenanceSite(tx.ConfigFiles):
             require(self.quiet() and not os.path.lexists(self.machine.root/"pending.json"), "LAST_GUARD")
         super()._guard_change(expected)
 
+    def guard_acl(self, expected):
+        self._guard_change(expected)
+
     def compare_replace_reload(self, old, new):
         require(getattr(self, "_active", False) and new == self._target, "TRANSITION_TARGET")
         return super().compare_replace_reload(old, new)
 
     @contextmanager
-    def maintenance(self, plan, reverse):
+    def maintenance(self, plan, reverse, *, config_only=False):
         require(tx.TRANSITION_ENABLED and self.machine.review_sha == trusted_pin(), "TRANSITION_OFF")
         prep.bootstrap(plan)
         prep.dedicated_environment()
         require(self.hba == prep.HBA and self.fragment == prep.TLS, "MANAGED_PATHS")
-        action = "rollback" if reverse else "install"
+        require(type(reverse) is bool and type(config_only) is bool
+                and (reverse or not config_only), "TRANSITION_ACTION")
+        action = "rollback_config_only" if config_only else ("rollback" if reverse else "install")
         require(self.review["action"] == action and self.review["before"] == plan.before_digest
                 and self.review["source"] == plan.source and self.review["acl"] == plan.acl_digest
                 and self.review["certificate"] == plan.certificate_digest
@@ -410,22 +442,24 @@ class MaintenanceSite(tx.ConfigFiles):
             require(not os.path.lexists(root/"pending.json"), "PENDING")
             prep.staged_review(self.machine, plan, reverse)
             prep.inspect_database(self.machine)
-            with self.local_admin() as db:
+            with self.local_admin() as db, db.transaction():
+                tx._admin(db)
                 current = tx.Config(self._read(self.hba)[0], self._read(self.fragment)[0])
-                candidate = plan.candidate()
-                require((reverse and current.hba in (plan.before.hba, candidate.hba)
-                         and current.tls in (plan.before.tls, candidate.tls))
-                        or current == plan.before, "UNREVIEWED_CONFIGURATION")
+                prep.transition_precheck(db, plan, current, action, self.catalog_digest)
                 prep.mapped_bytes(db, current)
                 require(db.execute("""SELECT current_setting('hba_file'),
                       EXISTS(SELECT FROM pg_file_settings WHERE sourcefile=%s AND name='ssl'),
                       NOT EXISTS(SELECT FROM pg_file_settings WHERE error IS NOT NULL)""",
                       (str(self.fragment),)).fetchone() == (str(self.hba), True, True), "CONFIG_PATH")
-            if not reverse:
-                require(self.verify_certificate_and_source(plan), "PRE_SPEND_TLS")
-            require(self.quiet() and not os.path.lexists(root/"pending.json"), "PRIORITY")
-            self.transition_started = time.time()
-            ops.once(root/("transition-"+self.machine.review_sha), action.encode())
+                if not reverse:
+                    require(self.verify_certificate_and_source(plan), "PRE_SPEND_TLS")
+                require(self.quiet() and not os.path.lexists(root/"pending.json"), "PRIORITY")
+                require(self.config_matches(current), "CONFIG_DRIFT")
+                prep.mapped_bytes(db, current)
+                prep.transition_precheck(db, plan, current, action, self.catalog_digest)
+                require(self.quiet() and not os.path.lexists(root/"pending.json"), "PRIORITY")
+                self.transition_started = time.time()
+                ops.once(root/("transition-"+self.machine.review_sha), action.encode())
             self._target = plan.before if reverse else plan.candidate()
             self._active = True
             try:
@@ -462,16 +496,20 @@ class MaintenanceSite(tx.ConfigFiles):
         with self.local_admin() as db:
             row = db.execute("""SELECT current_setting('ssl')='on',
                 NOT EXISTS(SELECT FROM pg_settings WHERE pending_restart),
-                NOT EXISTS(SELECT FROM pg_hba_file_rules WHERE error IS NOT NULL)""").fetchone()
-            require(row == (tls, True, True), "RELOAD_STATE")
+                NOT EXISTS(SELECT FROM pg_hba_file_rules WHERE error IS NOT NULL),
+                current_setting('ssl')='off' OR
+                (current_setting('ssl_cert_file')='/run/md08-tls/server.crt'
+                 AND current_setting('ssl_key_file')='/run/md08-tls/server.key'
+                 AND current_setting('ssl_min_protocol_version') IN ('TLSv1.2','TLSv1.3'))""").fetchone()
+            require(row == (tls, True, True, True), "RELOAD_STATE")
             prep.mapped_bytes(db, config)
             generation, hba = config_generation(db), hba_digest(db)
-            loaded = db.execute("SELECT extract(epoch FROM pg_conf_load_time())::float8").fetchone()[0]
+            loaded = reload_epoch(db)
         if tls:
             verify_peer(self.machine.db_ip, self.review["source"], self.machine.reviewed_ca_for_probe(),
                         self.machine.review["leaf_sha256"])
         # Independent probe service must attest fresh app/MD06/backup connections.
-        # Writer cannot log in before ACL installation. Full probes are mandatory at run admission.
+        # Writer remains NOLOGIN until the individual run lease. Only service proofs here.
         deadline = time.monotonic()+5
         while True:
             try:
@@ -480,12 +518,13 @@ class MaintenanceSite(tx.ConfigFiles):
             except FileNotFoundError:
                 require(time.monotonic() < deadline, "PROBE_MISSING")
                 time.sleep(.1)
-        require(type(proof["observed"]) in (int, float)
-                and max(loaded, self.transition_started) <= proof["observed"] <= time.time()
-                and time.time()-proof["observed"] <= 5, "STALE_PROBE")
-        require(proof["generation"] == generation and proof["cluster"] == self.machine.review["cluster"]
-                and proof["hba"] == hba and proof["tls"] is tls, "PROBE_BINDING")
-        return all(proof["checks"].get(k) is True for k in ("backend", "md06", "backup"))
+        prep.connection_receipt(proof, self.machine.review, generation, hba, tls, loaded,
+                                time.time(), transition_start=self.transition_started)
+        with self.local_admin() as db:
+            prep.mapped_bytes(db, config)
+            require(config_generation(db) == generation and reload_epoch(db) == loaded,
+                    "PROBE_DRIFT")
+        return True
 
 
 def read_probe(review_sha):

@@ -167,7 +167,7 @@ class Probe(unittest.TestCase):
     def setUp(self):
         self.keys = ("backend","md06","backup")
         self.review = dict(cluster="123",clients={k:dict(user="folio",address=SRC,ssl=True) for k in self.keys},
-                           db_cid=CID,source=SRC,leaf_sha256="e"*64,hba_digest="b"*64)
+                           db_cid=CID,source=SRC,leaf_sha256="e"*64,hba_digest="b"*64,probe_challenge="f"*64)
         self.rows = [(i,99.5,"folio",SRC,True,True) for i in range(1,4)]
         self.expected = [(99.5,"folio",SRC,True)]*3
 
@@ -227,6 +227,7 @@ class MaintenanceBoundary(unittest.TestCase):
                     before=PLAN.before_digest,source=SRC,acl=PLAN.acl_digest,
                     certificate=PLAN.certificate_digest,expires=4102444800)}
         self.db = Mock()
+        self.db.transaction.side_effect = nullcontext
         m.local_admin.side_effect = lambda:nullcontext(self.db)
         self.db.execute.return_value.fetchone.return_value = (str(p.HBA),True,True)
         self.helper = site.MaintenanceSite(m)
@@ -237,6 +238,7 @@ class MaintenanceBoundary(unittest.TestCase):
                               (ops,"locked",Mock(side_effect=lambda path:nullcontext())),
                               (p,"dedicated_environment",Mock()),(p,"staged_review",Mock()),
                               (p,"inspect_database",Mock()),(p,"mapped_bytes",Mock()),
+                              (t,"_admin",Mock()),
                               (ops,"once",Mock()),(site.os.path,"lexists",Mock(return_value=False))):
             self.enterContext(patch.object(obj,key,value))
 
@@ -263,6 +265,8 @@ class MaintenanceBoundary(unittest.TestCase):
 
     def test_rollback_does_not_require_candidate_certificate(self):
         self.helper.review["action"] = "rollback"
+        self.helper._read.side_effect = lambda path:(PLAN.candidate().hba if path==p.HBA else PLAN.candidate().tls,None)
+        self.helper.catalog_digest = Mock(return_value=PLAN.acl_digest)
         with self.helper.maintenance(PLAN,True):
             self.assertEqual(self.helper._target,BASE)
         self.assertFalse(self.helper._active)
@@ -274,3 +278,130 @@ class MaintenanceBoundary(unittest.TestCase):
             p.inspect_database.side_effect = t.Hold("DIRECTORY_BIND")
             with self.assertRaisesRegex(t.Hold,"DIRECTORY_BIND"):
                 self.helper._guard_change(BASE)
+
+    def test_install_acl_failure_before_spend(self):
+        self.db.execute.side_effect = lambda query,*args: (
+            (_ for _ in ()).throw(t.Hold("ACL")) if query==t.PREFLIGHT else self.db.execute.return_value)
+        self.refused("ACL")
+
+    def test_full_rollback_partial_pair_refused_before_spend(self):
+        self.helper.review["action"] = "rollback"
+        with self.assertRaisesRegex(t.Hold,"ROLLBACK_PAIR"),self.helper.maintenance(PLAN,True):
+            self.fail()
+        ops.once.assert_not_called()
+
+    def test_full_rollback_requires_catalog_and_revoke(self):
+        self.helper.review["action"] = "rollback"
+        self.helper._read.side_effect = lambda path:(PLAN.candidate().hba if path==p.HBA else PLAN.candidate().tls,None)
+        self.helper.catalog_digest = Mock(return_value="other")
+        with self.assertRaisesRegex(t.Hold,"ACL_DRIFT"),self.helper.maintenance(PLAN,True):
+            self.fail()
+        self.db.execute.assert_any_call(t.REVOKE_GUARD)
+        ops.once.assert_not_called()
+
+    def test_config_only_rollback_uses_distinct_action_and_preflight(self):
+        self.helper.review["action"] = "rollback_config_only"
+        self.helper._read.side_effect = lambda path:(PLAN.candidate().hba if path==p.HBA else BASE.tls,None)
+        with self.helper.maintenance(PLAN,True,config_only=True):
+            self.assertEqual(self.helper._target,BASE)
+        ops.once.assert_called_once_with(self.machine.root/("transition-"+CID),b"rollback_config_only")
+        self.db.execute.assert_any_call(t.PREFLIGHT)
+
+    def test_config_only_cannot_consume_full_rollback(self):
+        self.helper.review["action"] = "rollback"
+        with self.assertRaisesRegex(t.Hold,"TRANSITION_SCOPE"),self.helper.maintenance(PLAN,True,config_only=True):
+            self.fail()
+        ops.once.assert_not_called()
+
+    def test_acl_drift_after_cert_preflight(self):
+        original = p.transition_precheck
+        calls = []
+        def check(*args):
+            calls.append(args)
+            if len(calls)==2:
+                raise t.Hold("ACL_LAST")
+            original(*args)
+        with patch.object(p,"transition_precheck",side_effect=check):
+            self.refused("ACL_LAST")
+
+
+class AdditionalMapTests(unittest.TestCase):
+    def test_origin_alias_at_different_target(self):
+        base = Prepare()
+        base.setUp()
+        for source in (str(p.CONFIG),str(p.CONFIG.parent),str(p.HBA)):
+            for rw in (True,False):
+                obj = dict(base.obj,Mounts=[*base.obj["Mounts"],dict(p.layout()[1],Source=source,Destination="/extra",RW=rw)])
+                with self.assertRaisesRegex(t.Hold,"DIRECTORY_BIND"):
+                    p.docker_map(obj,CID,DB)
+
+    def test_symbolic_origin_alias(self):
+        base = Prepare()
+        base.setUp()
+        obj = dict(base.obj,Mounts=[*base.obj["Mounts"],dict(p.layout()[1],Source="/alias",Destination="/extra",RW=True)])
+        original = Path.resolve
+        with patch.object(Path,"resolve",lambda path,*a,**kw:p.CONFIG if str(path)=="/alias" else original(path,*a,**kw)):
+            with self.assertRaises(t.Hold):
+                p.docker_map(obj,CID,DB)
+
+    def test_no_duplicate_target(self):
+        base = Prepare()
+        base.setUp()
+        extra = dict(Type="bind",Source="/other",Destination="/other",RW=False,Propagation="rprivate")
+        obj = dict(base.obj,Mounts=[*base.obj["Mounts"],extra,extra])
+        with self.assertRaisesRegex(t.Hold,"DUPLICATE_TARGET"):
+            p.docker_map(obj,CID,DB)
+
+
+class GenerationTests(unittest.TestCase):
+    def test_tls_file_and_reload_both_in_generation(self):
+        row = ("1","2",True,"3","a"*64,"b"*64,"4")
+        db = Mock()
+        db.execute.return_value.fetchone.return_value = row
+        before = site.config_generation(db)
+        for idx,new in ((1,"22"),(3,"33"),(4,"c"*64),(5,"d"*64),(6,"44")):
+            db.execute.return_value.fetchone.return_value = row[:idx]+(new,)+row[idx+1:]
+            self.assertNotEqual(site.config_generation(db),before)
+        db.execute.return_value.fetchone.return_value = row[:2]+(False,)+row[3:]
+        with self.assertRaises(t.Hold):
+            site.config_generation(db)
+
+    def test_service_receipt_without_writer_login(self):
+        tester = Probe()
+        tester.setUp()
+        proof = tester.observe()
+        p.connection_receipt(proof,tester.review,"a","b"*64,True,98,100)
+        for change in (dict(challenge="x"),dict(db_cid="x"),dict(reload=97),
+                       dict(started=97),dict(observed=101),dict(generation="old"),
+                       dict(checks=dict(proof["checks"],writer_tls=True))):
+            with self.subTest(change=change),self.assertRaises(t.Hold):
+                p.connection_receipt(dict(proof,**change),tester.review,"a","b"*64,True,98,100)
+        with self.assertRaises(t.Hold):
+            p.connection_receipt(proof,tester.review,"a","b"*64,True,98,100,transition_start=99.1)
+        with self.assertRaises(t.Hold):
+            p.connection_receipt(proof,tester.review,"a","b"*64,True,98,106,transition_start=98)
+
+
+class HostBindAliasTests(unittest.TestCase):
+    def test_bind_alias_of_managed_parent_or_child(self):
+        import tempfile
+        import os
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            protected = base/"managed"
+            protected.mkdir()
+            alias = base/"other"
+            alias.mkdir()
+            desc = alias/"child"
+            desc.mkdir()
+            regular = Path.stat
+            def fake_stat(path,*args,**kw):
+                if path==alias:
+                    st=regular(protected)
+                    return SimpleNamespace(st_dev=st.st_dev,st_ino=st.st_ino)
+                return regular(path,*args,**kw)
+            with patch.object(p,"MOUNTS",((protected,"/managed"),)),patch.object(Path,"stat",fake_stat):
+                for src in (alias,desc):
+                    with self.assertRaisesRegex(t.Hold,"HOST_BIND_ALIAS"):
+                        p.verify_host_bind_identity([dict(Type="bind",Source=str(src))])

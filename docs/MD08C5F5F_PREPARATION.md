@@ -53,11 +53,45 @@ user, address(로컬은 null), ssl 부울을 고정한다. 관리 연결은 같�
 /run/folio-sentry/<review SHA>.probe로 게시한다. 여기서는 연결 생성이나 파일 게시를
 수행하지 않는다. 검사기 설치와 운영 인증정보 연동은 별도 작업이다.
 
-ACL 적용 전에는 세 연결만 확인한다. 실행 전에는 별도 connections.json에 기존 8개 검사 외
-observed(Unix 초), pg_client_addr, leaf_sha256, db_cid가 필요하다. 설치 후 PG에서 관측한
-송신 주소와 실제 DB Relay의 bind 주소가 일치해야 한다. 영수증은 600초 이내만 인정한다.
-인증서 불일치, 평문·다른 주소·복제 접속 거절은 실제 독립 검사로 입증해야 한다.
-기존 평문 2개 세션에 대한 영향과 새 연결 전환은 별도 확인한다.
+ACL 적용 및 신규 실행 승인 소비 전에는 backend·md06·backup 세 연결의 독립 영수증만
+요구한다. Writer는 이 시점에 NOLOGIN이어야 한다. 기존 평문 2개 세션의 영향과
+새 연결 전환은 별도 확인한다.
+
+## F5F-R1 최종 안전조건
+
+F5F 기존 집중 검사 102개 및 이전 185 PASS·HOLD 증적을 보존한다. R1에서 확장된
+입력은 이전 미설치 환경의 검토 파일을 자동 생성하거나 승인 소비 이력을 재사용하지 않는다.
+
+- D01: 기존 공용 잠금, 승인/attempt 소비 및 Pending 생성, DB 자격 트랜잭션 commit
+  이후 Writer TLS 접속을 한 번 검사한다. 실제 PostgreSQL 세션의 계정·주소·TLS·PID를
+  동일 클러스터 관리자 조회와 대조하며 읽기 전용으로 닫는다. 동일 자격의 새 발급은 없다.
+  이어 평문·다른 송신 주소·복제 요청은 PostgreSQL의 명시적 HBA 거절만 인정한다.
+  EOF, 시간 초과, SCRAM 등 인증 요청은 거절 증적으로 인정하지 않는다. 잘못된 CA는
+  실제 체인 검증 거부를 요구한다. 부정 검사에는 비밀번호를 전송하지 않는다.
+  모든 검사와 회수는 기존 90초 실행 기한과 승인 만료·600초 타이머 및 MD06 우선권을
+  유지한다. Worker·Relay 생성 전에 실패하면 기존 _contain이 정확한 scope 자격 회수와
+  임시 파일 정리를 수행하고 Pending·소비 기록을 보존한다. 성공하면 run UID·검토 SHA·
+  DB CID·세대와 검사 부울만 영속 .writer-probe로 기록하며 Worker 생성·시작 직전 재검증한다.
+  추가 검토 입력은 review.wrong_source(다른 실제 로컬 RFC1918 주소),
+  review.wrong_ca_sha256(별도 공개 wrong-ca.crt 해시)다. 실제 다른 송신 주소 확보와
+  HBA 오류 메시지/SSL 검증의 호환성은 현장에서 확인해야 한다. 자동 주소 추가 또는
+  인증서 생성은 하지 않는다.
+- D02: 동일·상하위 원본 또는 대상, 중복 대상, 실경로 alias, 호스트 bind inode와 상하위
+  alias 및 잘못된 RW 설정을 차단한다. 소켓 디렉터리만 명시 RW, 관리 설정·인증서는 RO다.
+  접근할 수 없는 bind 원본은 HOLD이며 호스트 권한을 확대하지 않는다.
+- D03: 설치는 원본 쌍과 PREFLIGHT, 전체 원복은 후보 쌍과 REVOKE_GUARD 및 ACL 해시,
+  설정 전용 원복은 네 가지 검토된 쌍과 PREFLIGHT를 각각 소비 전에 확인한다. 설정 전용
+  원복의 review.transition.action은 rollback_config_only로 별도 고정한다. DB advisory
+  lock 내 사전검사를 반복하고 실제 ACL 적용 직전에도 파일·안전조건을 재확인한다.
+- D04: PostgreSQL 시작·reload 시각, HBA와 TLS 조각 각각의 수정 시각·내용 SHA-256으로
+  세대를 계산한다. pg_conf_load_time과 두 파일의 수정 시각, 실제 SSL 설정을 비교한다.
+  독립 서비스 영수증은 review.probe_challenge(별도 검토에서 고정한 64 hex),
+  db_cid, cluster, generation, hba, tls, reload, started, observed 및 세 서비스 검사에
+  결합한다. 전환 후 receipt는 실제 reload 이후 시작·5초 이내, 실행 사전 receipt는
+  600초 이내만 인정하고 현재 세대와 일치해야 한다. 검사자와 소비자의 DB reload 관측
+  값이 일치하지 않으면 중단한다. 새 연결의 PID 및 시작 시각 대조는 기존 검사를 유지한다.
+  운영 독립 검사기 설치·실제 계정 연결과 receipt 게시, 호스트 소켓/파일/UID 및 다른
+  송신 주소/CA 검증이 남아 있다. 운영 설정과 활성화 상수는 변경하지 않는다.
 
 recovery는 기존 Pending 대조를 우선한다. 정확한 설치 ACL과 후보 파일 쌍이면 전체 원복,
 PREFLIGHT 통과 후 부분 교체이면 설정 전용 원복을 검토한다. 두 파일이 이미 원본이어도

@@ -43,18 +43,30 @@ def docker_map(obj, cid, address):
     require(labels.get("com.docker.compose.project") == "foliosentry-prod"
             and labels.get("com.docker.compose.service") == "db"
             and network["IPAddress"] == tx.private_address(address), "DB_ROUTE")
-    # A nested mount can hide one managed file even when the directory matches.
+    # Protect both sides. Source overlap at another destination bypasses RO.
+    def path(value):
+        require(isinstance(value, str) and value.startswith("/") and
+                str(Path(value)) == value and ".." not in Path(value).parts, "MOUNT_PATH")
+        return Path(value)
+
+    def overlap(a, b):
+        return a == b or a in b.parents or b in a.parents
+
+    entries = []
+    for mount in obj["Mounts"]:
+        source = path(mount.get("Source"))
+        target = path(mount.get("Destination"))
+        require(type(mount.get("RW")) is bool, "MOUNT_RW")
+        entries.append((mount, source, source.resolve(), target))
+    require(len({dst for _, _, _, dst in entries}) == len(entries), "DUPLICATE_TARGET")
     for expected in layout():
-        target = Path(expected["Destination"])
-        matches = []
-        for mount in obj["Mounts"]:
-            path = Path(mount["Destination"])
-            require(path.is_absolute() and ".." not in path.parts, "MOUNT_PATH")
-            if path == target or target in path.parents or path in target.parents:
-                matches.append(mount)
-        require(len(matches) == 1 and matches[0]["RW"] is expected["RW"]
-                and all(matches[0].get(k) == v for k, v in expected.items()), "DIRECTORY_BIND")
-    return fingerprint([cid, address, layout()])
+        target, source = path(expected["Destination"]), path(expected["Source"])
+        require(source.resolve() == source, "SOURCE_ALIAS")
+        matches = [m for m, src, real, dst in entries if
+                   overlap(dst, target) or overlap(src, source) or overlap(real, source)]
+        require(len(matches) == 1 and
+                all(matches[0].get(k) == v for k, v in expected.items()), "DIRECTORY_BIND")
+    return fingerprint([cid, address, obj["Mounts"]])
 
 
 def admin_socket():
@@ -190,7 +202,31 @@ def inspect_database(machine):
                          env={"LC_ALL": "C", "HOME": "/nonexistent", "DOCKER_CONFIG": "/nonexistent"},
                          stdin=subprocess.DEVNULL, timeout=4, capture_output=True, check=True)
     require(len(out.stdout) <= 65536, "INSPECT_SIZE")
-    return docker_map(json.loads(out.stdout), cid, machine.db_ip)
+    obj = json.loads(out.stdout)
+    result = docker_map(obj, cid, machine.db_ip)
+    verify_host_bind_identity(obj["Mounts"])
+    return result
+
+
+def verify_host_bind_identity(mounts):
+    """Detect resolved and same-inode parent/child aliases of managed binds."""
+    def ancestry(path):
+        return tuple((st.st_dev, st.st_ino) for st in
+                     (p.stat() for p in (path, *path.parents)))
+    protected = {}
+    for src, _ in MOUNTS:
+        require(src.resolve(strict=True) == src and src.is_dir(), "HOST_BIND_SOURCE")
+        protected[str(src)] = ancestry(src)
+    require(len({chain[0] for chain in protected.values()}) == len(MOUNTS), "HOST_BIND_ALIAS")
+    for mount in mounts:
+        if mount["Type"] != "bind":
+            continue
+        source = mount["Source"]
+        if source in protected:
+            continue  # docker_map already established exactly one matching target.
+        chain = ancestry(Path(source).resolve(strict=True))
+        require(all(chain[0] not in other and other[0] not in chain
+                    for other in protected.values()), "HOST_BIND_ALIAS")
 
 
 def independent_checks(admin, connections, review, started, tls):
@@ -229,8 +265,28 @@ def independent_checks(admin, connections, review, started, tls):
         require(actual == (born, user, addr, encrypted), "CLIENT_CLUSTER")
     require(identity() == (generation, hba, reload_time) and 0 <= time.time()-started <= 5,
             "PROBE_DRIFT")
+    require(ops.hex64(review["probe_challenge"]) and ops.hex64(review["db_cid"]), "CHALLENGE")
     return dict(cluster=review["cluster"], generation=generation, hba=hba, tls=tls,
+                challenge=review["probe_challenge"], db_cid=review["db_cid"],
+                reload=reload_time, started=started,
                 observed=time.time(), checks=dict.fromkeys(connections, True))
+
+
+def connection_receipt(proof, review, generation, hba, tls, loaded, now, *, transition_start=None):
+    """Validate independently observed service sessions, without requiring Writer LOGIN."""
+    require(ops.hex64(review["probe_challenge"]) and proof["challenge"] == review["probe_challenge"]
+            and ops.hex64(review["db_cid"]) and proof["db_cid"] == review["db_cid"]
+            and proof["cluster"] == review["cluster"] and proof["generation"] == generation
+            and proof["hba"] == hba and proof["tls"] is tls and proof["reload"] == loaded,
+            "PROBE_BINDING")
+    started, observed = proof["started"], proof["observed"]
+    floor, age = (loaded, 600) if transition_start is None else (max(loaded, transition_start), 5)
+    require(type(started) in (float, int) and type(observed) in (float, int)
+            and floor <= started <= observed <= now and observed-started <= 5
+            and now-observed <= age, "STALE_PROBE")
+    require(set(proof["checks"]) == {"backend", "md06", "backup"}
+            and all(v is True for v in proof["checks"].values()), "SERVICE_PROBES")
+
 
 
 def writer_receipt(proof, review, now):
@@ -245,6 +301,25 @@ def writer_receipt(proof, review, now):
     verify_probes(proof, review["cluster"], proof["generation"], review["hba_digest"], True)
 
 
+def transition_precheck(db, plan, current, action, catalog):
+    """Called under the DB advisory xact lock before consuming transition approval."""
+    target = plan.candidate()
+    if action == "install":
+        require(current == plan.before, "INSTALL_PAIR")
+    elif action == "rollback":
+        require(current == target, "ROLLBACK_PAIR")
+    elif action == "rollback_config_only":
+        require(current.hba in (plan.before.hba, target.hba)
+                and current.tls in (plan.before.tls, target.tls), "CONFIG_PAIR")
+    else:
+        raise tx.Hold("TRANSITION_ACTION")
+    if action == "rollback":
+        db.execute(tx.REVOKE_GUARD)
+        require(catalog(db) == plan.acl_digest, "ACL_DRIFT")
+    else:
+        db.execute(tx.PREFLIGHT)
+
+
 def staged_review(machine, plan, reverse):
     """Read staged resources before transition consumption. No owner record needed."""
     from .md08_f5d_site import pinned, trusted_pin
@@ -255,7 +330,7 @@ def staged_review(machine, plan, reverse):
     info = parent.lstat()
     require(parent.resolve(strict=True) == parent and stat.S_ISDIR(info.st_mode)
             and info.st_uid == 0 and not info.st_mode & 0o022, "PROBE_DIRECTORY")
-    require(ops.hex64(machine.review_sha)
+    require(ops.hex64(machine.review_sha) and ops.hex64(machine.review["probe_challenge"])
             and not os.path.lexists(parent/(machine.review_sha+".probe")), "PROBE_REPLAY")
     require(not os.path.lexists(machine.root/"pending.json"), "PENDING")
     if not reverse:
