@@ -134,3 +134,7 @@ PGDATA·원본 startup을 보존한 검토 후보를 조립하고 effective Comp
 독립 연결 영수증 세대의 구조를 점검한다. 과거 테스트·타이머 값은 현재 승인 증거가
 아니다. 실제 UID/namespace, restore, 실제 독립 세션 및 ACL/TLS 전환은 현장 검증
 대상이며 운영 활성화·승인 발급/소비 경로는 추가하지 않는다.
+
+F5H-R1은 공유 HBA 구문 검증(주석 연속/비표준 구분자 차단), 유한 JSON 숫자와
+엄격한 canonical 직렬화, 기존 secret bind의 RW/Mode 일치 검증을 보완한다.
+기존 원본 바이트 및 실제 현장 검증 의무, 운영 진입 HOLD와 적용 금지는 유지한다.
