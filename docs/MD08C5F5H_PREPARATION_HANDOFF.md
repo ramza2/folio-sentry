@@ -144,3 +144,29 @@ Compose 후보의 socket bind만 RW이고 설정/인증서 bind는 RO, rprivate,
 F5H 신규 집중 회귀는 기존 159개와 함께 실행한다. 기존 185개는 역사 PASS로 유지한다.
 합성 메타데이터/설정/영수증만 사용하고 DB/Docker/인증서 발급 또는 실제 격리 재실행
 없음. 전체 Hosted CI와 현장 기능은 이 로컬 결과와 별도다.
+
+## F5H-R1 최종 입력 안전조건 보완
+
+기준 PR #110 HEAD `da2fcf000fb07b0501caec84ab67cb5fbe44f345`의 Hosted CI 8/8
+PASS 및 기존 185개 역사 PASS, 218개 집중 PASS, F5G-R3 원본 SHA-256과 모든 HOLD를
+보존한다. D01~D03 모두 오프라인 합성 재현 및 회귀 범위다.
+
+- D01: 공통 `tx.hba_rows`에서 PostgreSQL의 실제 행 연속 문법과 Python 행/공백
+  처리 차이를 차단한다. 주석 포함 행 끝의 backslash(뒤 공백 포함), 단독 CR,
+  비표준 제어문자/구분자는 HOLD. LF/CRLF, SP/TAB 및 정상 주석은 검토된
+  원본 바이트를 그대로 보존한다. `Plan.candidate`와 `prep.bootstrap`은 동일한
+  구문 경계를 공유하며 bootstrap의 정확한 기존 7규칙 검사를 유지한다.
+  임의 정규화, 원본 수정 또는 실제 loaded HBA 검사를 대체하지 않는다.
+- D02: JSON NaN/Infinity 리터럴뿐 아니라 정상 JSON 숫자 문법이더라도
+  `1e309`처럼 float 변환 시 비유한 값이 되는 입력을 중첩 필드까지 거부한다.
+  canonical hash 및 CLI 결과 직렬화도 allow_nan=False로 제한한다.
+  정상 유한 지수 숫자는 유지한다.
+- D03: 변경 전 DB password secret bind는 RW=false, Mode 생략/빈 문자열/ro만
+  허용한다. RW=false인데 Mode=rw이거나 복합·미정의 Mode이면
+  동일한 before/after라도 HOLD. 기존과 후보의 정확한 delta 검사, PGDATA,
+  local volume driver/옵션, 관리 bind의 RO/RW 제약은 유지한다.
+
+기존 218개 + 신규 24개 = **242개 집중 회귀 PASS**. 실제 F5G-R3 제공 출력
+SHA-256 및 24 GAP/9 UNTESTED/HOLD 분류 재검증 PASS. 신규 검사는 운영 DB 및
+Docker, KIS, 인증서 발급, 자격·승인 발급/소비, 격리 재실행을 하지 않는다.
+운영 진입 HOLD, 적용 모드 없음, 기존 600초·MD06 우선권 및 승인/활성화 차단 유지.
