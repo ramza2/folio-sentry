@@ -89,14 +89,14 @@ def bootstrap(plan):
     """Return review material in memory. Operator must independently provision the include."""
     target = plan.candidate()
     require(tx.private_address(plan.source) == plan.source, "SOURCE")
-    lines = [line.split(b"#")[0].split() for line in plan.before.hba.splitlines()]
+    lines = tx.hba_rows(plan.before.hba)
     expected = []
     for db in (b"all", b"replication"):
         expected.extend([[b"local", db, b"all", b"trust"],
                          [b"host", db, b"all", b"127.0.0.1/32", b"trust"],
                          [b"host", db, b"all", b"::1/128", b"trust"]])
     expected.append([b"host", b"all", b"all", b"all", b"scram-sha-256"])
-    require([row for row in lines if row] == expected, "HBA_F5E")
+    require(lines == expected, "HBA_F5E")
     return dict(hba_file=str(HBA), include=f"include = '{TLS}'\n",
                 before=plan.before, after=target, mounts=layout())
 

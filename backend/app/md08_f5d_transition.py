@@ -27,6 +27,28 @@ def private_address(value):
     return str(ip)
 
 
+def hba_rows(raw):
+    """Conservative physical-line HBA subset for exact seven-rule review.
+
+    PostgreSQL joins backslash-continued lines even inside comments. Do not
+    strip comments before checking that boundary, or allow Python's broader
+    whitespace/splitlines grammar to interpret a different set of records.
+    Preserve the caller's original bytes; only LF/CRLF, SP and TAB are allowed
+    as separators. Unknown syntax is HOLD, not normalized or repaired.
+    """
+    require(type(raw) is bytes, "HBA_BYTES")
+    lines = raw.split(b"\n")
+    rows = []
+    for i, physical in enumerate(lines):
+        line = physical.removesuffix(b"\r") if i < len(lines)-1 else physical
+        require(all(c == 9 or (c >= 32 and c != 127) for c in line), "HBA_CONTROL")
+        require(not line.rstrip(b" \t").endswith(b"\\"), "HBA_CONTINUATION")
+        fields = line.split(b"#", 1)[0].split()
+        if fields:
+            rows.append(fields)
+    return rows
+
+
 @dataclass(frozen=True)
 class Config:
     hba: bytes
@@ -43,9 +65,9 @@ class Plan:
 
     def candidate(self):
         raw = self.before.hba
+        rows = hba_rows(raw)
         require(self.before.tls == b"ssl = off\n" and
-                sha256(raw).hexdigest() == self.before_digest and
-                len([s for s in raw.splitlines() if s.split(b"#")[0].strip()]) == 7,
+                sha256(raw).hexdigest() == self.before_digest and len(rows) == 7,
                 "BASELINE")
         for digest in (self.certificate_digest, self.acl_digest):
             require(bool(re.fullmatch("[0-9a-f]{64}", digest)), "PIN")
