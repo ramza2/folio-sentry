@@ -104,3 +104,10 @@ AI News Explainer (later): optional external ModelOps Gateway API
 F5D-R2에서 신규 실행과 기존 Pending의 회수 권한을 분리했다. 회수 권한은 공용 잠금 내부에서
 동일 실행의 검토값·소진 기록·Pending이 일치할 때만 유효하다. 임시 자격은 호스트 원장에
 소유권을 먼저 기록한 뒤 공개한다. Supervisor, PID1과 두 Relay는 같은 단조 시계 종료 시각을 쓴다.
+
+### MD08C5-F5F MiniPC 전환 준비
+
+[F5E 증적과 준비 계약](MD08C5F5F_PREPARATION.md). 관리자 소켓은 DB 전용 디렉터리로
+분리하고 원본 데이터 볼륨과 분리된 설정 디렉터리를 사용한다. DB가 읽은 설정 두 개의
+해시를 교체 직전마다 대조한다. 신규 연결의 PID와 시작 시각은 동일 클러스터에서 독립
+검사한다. 기존 운영 경로와 활성화 상수는 OFF로 유지한다.

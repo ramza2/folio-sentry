@@ -11,6 +11,7 @@ import stat
 import time
 
 from . import md08_f5d_ops as ops
+from . import md08_f5f_prepare as prep
 from . import md08_f5d_transition as tx
 from .md08_f5d_docker import DockerSite, command
 from .md08_f5d_evidence import database_rows, encode, fingerprint, ledger, progress, result
@@ -135,7 +136,9 @@ class MiniPC(DockerSite):
         import psycopg
         # Only a separately provisioned local socket. No TCP, dotenv or password fallback.
         require(not any(k.startswith("PG") for k in os.environ), "PG_ENV")
-        with psycopg.connect(host="/var/run/postgresql", port=5432, user="folio", dbname="folio",
+        legacy = ops.recovering(site=self) and "db_cid" not in self.review
+        directory = "/var/run/postgresql" if legacy else prep.admin_socket()
+        with psycopg.connect(host=directory, port=5432, user="folio", dbname="folio",
                              passfile="/dev/null", connect_timeout=3, autocommit=True,
                              options="-c statement_timeout=5000 -c search_path=pg_catalog,pg_temp") as db:
             db.execute(tx.IDENTITY)
@@ -176,6 +179,8 @@ class MiniPC(DockerSite):
                     ledger=usage, state=fingerprint(asdict(state)), observed=time.time())
 
     def reviewed_state_matches(self, run):
+        prep.prerequisites(self, run)
+        prep.inspect_database(self)
         for label in ("folio.md08.f5d", "foliosentry.md08c4b=oneshot"):
             require(not command("ps", "-aq", "--no-trunc", "--filter", "label="+label), "RESIDUAL")
         require(not os.path.lexists(self.directory(run)), "STALE_TMPFS")
@@ -250,6 +255,7 @@ class MiniPC(DockerSite):
         # A file parse alone cannot establish which policy new connections observe.
         generation = config_generation(db)
         proof = json.loads(pinned(self.config/"connections.json", self.review["connections_sha256"]))
+        prep.writer_receipt(proof, self.review, time.time())
         verify_probes(proof, self.review["cluster"], generation, self.review["hba_digest"], True)
         verify_peer(self.db_ip, self.review["source"], self.reviewed_ca_for_probe(),
                     self.review["leaf_sha256"])
@@ -377,6 +383,11 @@ class MaintenanceSite(tx.ConfigFiles):
         require(getattr(self, "_active", False) and tx.TRANSITION_ENABLED, "NO_MAINTENANCE")
         require(not os.path.lexists(self.machine.root/"pending.json"), "PENDING")
         require(self.quiet(), "NOT_QUIET")
+        if self.hba == prep.HBA:
+            prep.inspect_database(self.machine)
+            with self.local_admin() as db:
+                prep.mapped_bytes(db, expected)
+            require(self.quiet() and not os.path.lexists(self.machine.root/"pending.json"), "LAST_GUARD")
         super()._guard_change(expected)
 
     def compare_replace_reload(self, old, new):
@@ -386,6 +397,9 @@ class MaintenanceSite(tx.ConfigFiles):
     @contextmanager
     def maintenance(self, plan, reverse):
         require(tx.TRANSITION_ENABLED and self.machine.review_sha == trusted_pin(), "TRANSITION_OFF")
+        prep.bootstrap(plan)
+        prep.dedicated_environment()
+        require(self.hba == prep.HBA and self.fragment == prep.TLS, "MANAGED_PATHS")
         action = "rollback" if reverse else "install"
         require(self.review["action"] == action and self.review["before"] == plan.before_digest
                 and self.review["source"] == plan.source and self.review["acl"] == plan.acl_digest
@@ -394,12 +408,22 @@ class MaintenanceSite(tx.ConfigFiles):
         root = self.machine.root
         with ops.locked(root), ops.locked(self.machine.paths.md08_progress):
             require(not os.path.lexists(root/"pending.json"), "PENDING")
+            prep.staged_review(self.machine, plan, reverse)
+            prep.inspect_database(self.machine)
             with self.local_admin() as db:
+                current = tx.Config(self._read(self.hba)[0], self._read(self.fragment)[0])
+                candidate = plan.candidate()
+                require((reverse and current.hba in (plan.before.hba, candidate.hba)
+                         and current.tls in (plan.before.tls, candidate.tls))
+                        or current == plan.before, "UNREVIEWED_CONFIGURATION")
+                prep.mapped_bytes(db, current)
                 require(db.execute("""SELECT current_setting('hba_file'),
                       EXISTS(SELECT FROM pg_file_settings WHERE sourcefile=%s AND name='ssl'),
                       NOT EXISTS(SELECT FROM pg_file_settings WHERE error IS NOT NULL)""",
                       (str(self.fragment),)).fetchone() == (str(self.hba), True, True), "CONFIG_PATH")
-            require(self.quiet(), "PRIORITY")
+            if not reverse:
+                require(self.verify_certificate_and_source(plan), "PRE_SPEND_TLS")
+            require(self.quiet() and not os.path.lexists(root/"pending.json"), "PRIORITY")
             self.transition_started = time.time()
             ops.once(root/("transition-"+self.machine.review_sha), action.encode())
             self._target = plan.before if reverse else plan.candidate()
@@ -412,9 +436,9 @@ class MaintenanceSite(tx.ConfigFiles):
 
     def verify_certificate_and_source(self, plan):
         raw = pinned(self.machine.config/"server.crt", plan.certificate_digest)
-        import ssl
-        require(ops.digest(ssl.PEM_cert_to_DER_cert(raw.decode("ascii"))) ==
-                self.machine.review["leaf_sha256"], "LEAF")
+        with self.local_admin() as db:
+            prep.certificate(self.machine.reviewed_ca_for_probe(), raw,
+                             self.machine.review["leaf_sha256"], db)
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.connect((self.machine.db_ip, 5432))
             return sock.getsockname()[0] == plan.source == self.machine.review["source"]
@@ -440,7 +464,9 @@ class MaintenanceSite(tx.ConfigFiles):
                 NOT EXISTS(SELECT FROM pg_settings WHERE pending_restart),
                 NOT EXISTS(SELECT FROM pg_hba_file_rules WHERE error IS NOT NULL)""").fetchone()
             require(row == (tls, True, True), "RELOAD_STATE")
+            prep.mapped_bytes(db, config)
             generation, hba = config_generation(db), hba_digest(db)
+            loaded = db.execute("SELECT extract(epoch FROM pg_conf_load_time())::float8").fetchone()[0]
         if tls:
             verify_peer(self.machine.db_ip, self.review["source"], self.machine.reviewed_ca_for_probe(),
                         self.machine.review["leaf_sha256"])
@@ -454,7 +480,9 @@ class MaintenanceSite(tx.ConfigFiles):
             except FileNotFoundError:
                 require(time.monotonic() < deadline, "PROBE_MISSING")
                 time.sleep(.1)
-        require(self.transition_started <= proof["observed"] <= time.time(), "STALE_PROBE")
+        require(type(proof["observed"]) in (int, float)
+                and max(loaded, self.transition_started) <= proof["observed"] <= time.time()
+                and time.time()-proof["observed"] <= 5, "STALE_PROBE")
         require(proof["generation"] == generation and proof["cluster"] == self.machine.review["cluster"]
                 and proof["hba"] == hba and proof["tls"] is tls, "PROBE_BINDING")
         return all(proof["checks"].get(k) is True for k in ("backend", "md06", "backup"))

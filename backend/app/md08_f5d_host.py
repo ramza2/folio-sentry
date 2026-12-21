@@ -96,7 +96,9 @@ class SupervisorHost:
         pool = ThreadPoolExecutor(max_workers=2)
         self.stack.callback(pool.shutdown, wait=False, cancel_futures=True)
         for name, addr in ((DB, self.site.db_ip), (HTTPS, self.site.kis_ip)):
-            relay = self.stack.enter_context(FixedRelay(directory, name, addr, deadline))
+            relay = self.stack.enter_context(FixedRelay(
+                directory, name, addr, deadline,
+                source=self.site.review.get("source") if name == DB else None))
             self.listeners.append(relay)
             self.site.record_socket(run, relay.path)
         for relay in self.listeners:
