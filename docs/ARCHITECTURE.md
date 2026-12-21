@@ -95,3 +95,12 @@ AI News Explainer (later): optional external ModelOps Gateway API
 - 차트는 기존 저장값과 검토 필요 거래일을 함께 표시한다. SIG01/SIG02의 90일 입력 및 SIG03 최신 120행 입력에 미해결 충돌이 있으면 계산 전에 거부한다. 기존 스키마는 충돌 이력 미지원으로 표시하며 확정성·신호·알림 허용 조건은 완화하지 않는다.
 - 신규 차트 응답과 엄격한 프런트엔드 파서의 호환성 때문에 통합 배포가 필요하다. 운영 수집/정정 활성화는 별도 승인 및 검증 전 차단한다.
 - 상세: [MD06_OPS_R4C3C_ANALYSIS_CONFLICT_GUARD.md](MD06_OPS_R4C3C_ANALYSIS_CONFLICT_GUARD.md).
+
+### MD08C5-F5D 운영 전용 경로 (기본 OFF)
+
+[운영 전환 및 장애 대조](MD08C5F5D_OPERATIONS.md). 기존 합성 실행기와 별도 PID1을 사용한다.
+운영 진입은 HOLD 상태다. 배포·인증서·Owner 승인 원장·운영 DB 연결 정보는 저장소에 넣지 않는다.
+
+F5D-R2에서 신규 실행과 기존 Pending의 회수 권한을 분리했다. 회수 권한은 공용 잠금 내부에서
+동일 실행의 검토값·소진 기록·Pending이 일치할 때만 유효하다. 임시 자격은 호스트 원장에
+소유권을 먼저 기록한 뒤 공개한다. Supervisor, PID1과 두 Relay는 같은 단조 시계 종료 시각을 쓴다.

@@ -1,0 +1,474 @@
+"""MiniPC binding. Consumes externally reviewed input only; no issuance API."""
+from contextlib import contextmanager
+from dataclasses import asdict
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import socket
+import stat
+import time
+
+from . import md08_f5d_ops as ops
+from . import md08_f5d_transition as tx
+from .md08_f5d_docker import DockerSite, command
+from .md08_f5d_evidence import database_rows, encode, fingerprint, ledger, progress, result
+from .md08_f5d_transition import require
+
+
+def pinned(path, expected):
+    require(path.resolve(strict=True) == path and ops.hex64(expected), "PIN_PATH")
+    ops.private(path.parent.lstat(), True)
+    data = ops.read(path, limit=65536)
+    require(ops.digest(data) == expected, "PIN_DRIFT")
+    return data
+
+
+def environment_matches(run, obj, deadline_key, deadline):
+    actual = {}
+    seen = set()
+    for pair in obj["Config"]["Env"]:
+        key, sep, value = pair.partition("=")
+        require(bool(sep) and bool(key) and key not in seen, "ENV_DUPLICATE")
+        seen.add(key)
+        if key.startswith("FOLIOSENTRY_MD08"):
+            actual[key] = value
+        require(not key.startswith(("PG", "LD_", "SSL_", "OPENSSL_", "PYTHONPATH"))
+                and key not in ("DATABASE_URL", "KIS_APPKEY", "KIS_APPSECRET"), "ENV_UNSAFE")
+    return actual == {
+        deadline_key: str(deadline), "FOLIOSENTRY_MD08_F5D_BINDING": run.uid,
+        "FOLIOSENTRY_MD08_OWNER_APPROVAL_ID": run.approval,
+        "FOLIOSENTRY_MD08_NEW_TOKEN_ISSUE_ALLOWED": "no",
+        "FOLIOSENTRY_MD08_LONG_HISTORY_ENABLED": "yes",
+        "FOLIOSENTRY_MD08_OPS_LIVE_HTTPS_APPROVED": "yes",
+    }
+
+
+def trusted_pin():
+    # The deployment trust anchor is outside the owner's writable directories.
+    path = Path("/etc/folio-sentry/f5d-review.sha256")
+    require(path.resolve(strict=True) == path, "TRUST_ALIAS")
+    for parent in path.parents:
+        info = parent.stat()
+        require(info.st_uid == 0 and not info.st_mode & 0o022, "TRUST_DIRECTORY")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
+                and not info.st_mode & 0o022 and info.st_size in (64, 65), "TRUST_OWNER")
+        return os.read(fd, 66).decode("ascii").removesuffix("\n")
+    finally:
+        os.close(fd)
+
+
+def lock_owners(records, info):
+    owners = set()
+    for line in records.splitlines():
+        fields = line.split()
+        if fields[1:4] != ["FLOCK", "ADVISORY", "WRITE"]:
+            continue
+        major, minor, inode = fields[5].split(":")
+        if (int(major, 16), int(minor, 16), int(inode)) == (
+                os.major(info.st_dev), os.minor(info.st_dev), info.st_ino):
+            owners.add(int(fields[4]))
+    return owners
+
+
+class MiniPC(DockerSite):
+    """Trusted pin is supplied separately from the owner file and the worker."""
+    def __init__(self, review_sha):
+        from .md08_path_contracts import host_layout
+        require(socket.gethostname().split(".")[0] == "ramzaminiserver"
+                and Path.home() == Path("/home/ramza") and os.geteuid() != 0
+                and Path.home().stat().st_uid == os.geteuid(), "HOST")
+        self.paths = host_layout()
+        self.root = Path.home()/".local/state/folio-sentry-md08-watchdog"
+        self.config = Path.home()/".config/folio-sentry/f5d"
+        require(ops.hex64(review_sha) and review_sha == trusted_pin(), "UNTRUSTED_REVIEW")
+        self.review_sha = review_sha
+        self.review = self.load_review()
+        self.db_ip = tx.private_address(self.review["db_ip"])
+        self.kis_ip = self.review["kis_ip"]
+        self.ca_sha256 = self.review["ca_sha256"]
+        self.started = False
+        self.cid = None
+
+    def load_review(self):
+        data = pinned(self.config/"review.json", self.review_sha)
+        review = json.loads(data)
+        require(encode(review) == data and review["purpose"] == "MD08_F5D_ONE_WINDOW", "REVIEW")
+        return review
+
+    def verify_recovery_pin(self, run):
+        # Revalidate under both locks. No new owner issuance, grant or worker.
+        require(self.review_sha == trusted_pin() and self.review == self.load_review()
+                and self.review["approval"] == run.approval
+                and self.review["owner_sha256"] == run.uid, "RECOVERY_PIN")
+
+    def owner_record(self, approval):
+        require(trusted_pin() == self.review_sha and self.load_review() == self.review and approval == self.review["approval"],
+                "REVIEW_CHANGED")
+        return pinned(self.config/"owner.json", self.review["owner_sha256"])
+
+    def current_binding(self):
+        require(ops.ENABLED, "F5D_OFF")
+        sha = subprocess.run(["/usr/bin/git", "-C", str(Path.home()/"folio-sentry"),
+                              "rev-parse", "HEAD"], capture_output=True, text=True,
+                             timeout=3, check=True, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C",
+                             "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1"}).stdout.strip()
+        require(sha == self.review["release"], "RELEASE")
+        image = self.review["image"]
+        require(image.startswith("sha256:") and ops.hex64(image[7:]), "IMAGE")
+        actual = command("image", "inspect", "--format", "{{.Id}}", image)
+        require(actual == image, "IMAGE_DRIFT")
+        pinned(self.config/"evidence.json", self.review["evidence"])
+        return sha, actual, self.review["evidence"]
+
+    def reviewed_ca(self, run):
+        require(self.owner_record(run.approval) == run.encode(), "OWNER")
+        return pinned(self.config/"server-ca.crt", self.ca_sha256)
+
+    @contextmanager
+    def local_admin(self):
+        require(ops.ENABLED or tx.TRANSITION_ENABLED or ops.recovering(site=self), "OFF")
+        import psycopg
+        # Only a separately provisioned local socket. No TCP, dotenv or password fallback.
+        require(not any(k.startswith("PG") for k in os.environ), "PG_ENV")
+        with psycopg.connect(host="/var/run/postgresql", port=5432, user="folio", dbname="folio",
+                             passfile="/dev/null", connect_timeout=3, autocommit=True,
+                             options="-c statement_timeout=5000 -c search_path=pg_catalog,pg_temp") as db:
+            db.execute(tx.IDENTITY)
+            require(db.execute("SELECT system_identifier::text FROM pg_control_system()").fetchone()
+                    == (self.review["cluster"],), "CLUSTER")
+            yield db
+
+    def priority_clear(self):
+        # After launch the child owns this flock; controller + systemd remain authoritative.
+        path = self.paths.kis_shared/"md06-collector.lock"
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            ops.private(os.fstat(fd))
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+            except BlockingIOError:
+                require(self.started and ops.hex64(self.cid), "MD06_BUSY")
+                info = os.fstat(fd)
+                owners = lock_owners(Path("/proc/locks").read_text(), info)
+                lines = command("top", self.cid, "-eo", "pid").splitlines()
+                require(lines and lines[0].strip() == "PID", "PID_LIST")
+                return len(owners) == 1 and owners <= {int(pid) for pid in lines[1:]}
+        finally:
+            os.close(fd)
+
+    def observe_window(self, run, advanced):
+        from .md08_progress_store import read_state_snapshot_readonly
+        state = read_state_snapshot_readonly(self.paths.md08_progress)
+        require(state is not None, "MISSING_PROGRESS")
+        counts = progress(state, run, int(advanced))
+        other = fingerprint({k: asdict(v) for k, v in state.instruments.items() if k != run.key})
+        usage = ledger(self.paths.kis_shared/"kis-shared-state.json")
+        with self.local_admin() as db, db.transaction():
+            db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            rows = database_rows(db, run)
+        return dict(binding=run.uid, counts=counts, rows=rows, other=other,
+                    ledger=usage, state=fingerprint(asdict(state)), observed=time.time())
+
+    def reviewed_state_matches(self, run):
+        for label in ("folio.md08.f5d", "foliosentry.md08c4b=oneshot"):
+            require(not command("ps", "-aq", "--no-trunc", "--filter", "label="+label), "RESIDUAL")
+        require(not os.path.lexists(self.directory(run)), "STALE_TMPFS")
+        for suffix in (".intent", ".commit"):
+            require(not os.path.lexists(self.paths.md08_progress/("f5d-"+run.uid+suffix)), "REPLAY")
+        with self.local_admin() as db, db.transaction():
+            tx._admin(db)
+            db.execute(tx.REVOKE_GUARD)
+            require(self.catalog_digest(db) == self.review["acl_digest"], "ACL_DRIFT")
+            self.check_loaded(db)
+        sample = self.observe_window(run, False)
+        require(sample["state"] == self.review["state_digest"] and
+                fingerprint(sample["rows"]) == self.review["rows_digest"] and
+                len(sample["ledger"]["times"]) < 40, "REVIEW_STATE")
+        return self.priority_clear()
+
+    def capture(self, run):
+        require(ops.ENABLED and self.owner_record(run.approval) == run.encode(), "OWNER")
+        sample = self.observe_window(run, False)
+        require(sample["state"] == self.review["state_digest"] and
+                fingerprint(sample["rows"]) == self.review["rows_digest"] and
+                len(sample["ledger"]["times"]) < 40, "REVIEW_STATE")
+        path = self.root/(run.uid+".before")
+        payload = encode(sample)
+        ops.once(path, payload)
+        require(ops.read(path, limit=32768) == payload, "BASELINE_READBACK")
+
+    def create_worker(self, run, deadline):
+        self.deadline = deadline
+        self.active_run = run
+        return super().create_worker(run, deadline)
+
+    def verify_entrypoint_and_permit(self, run, obj):
+        from .md08_c5c2_host_admission import ENV_HOST_DEADLINE_MONOTONIC
+        return (self.owner_record(run.approval) == run.encode()
+                and environment_matches(run, obj, ENV_HOST_DEADLINE_MONOTONIC, self.deadline)
+                and self.current_binding() == (run.release, run.image, run.evidence))
+
+    def start_exact(self, cid):
+        obj = self.inspect_full_id(cid)
+        ops.owned(self.active_run, cid, obj)
+        require(obj["State"]["Status"] == "created" and self.priority_clear()
+                and time.monotonic() < self.deadline and time.time() < self.active_run.expiry,
+                "PRESTART_DRIFT")
+        super().start_exact(cid)
+        self.cid = cid
+        self.started = True
+
+    def readback(self, run):
+        prefix = self.root/run.uid
+        baseline = json.loads(ops.read(prefix.with_suffix(".before"), limit=32768))
+        started = os.path.lexists(prefix.with_suffix(".start"))
+        terminal = prefix.with_suffix(".terminal")
+        if started:
+            cid = ops.read(prefix.with_suffix(".cid")).decode()
+            require(ops.read(terminal) == encode([run.uid, cid, "EXIT_0", "RELAYS_OK"]), "EXIT")
+        else:
+            require(not os.path.lexists(terminal), "UNEXPECTED_EXIT")
+        current = self.observe_window(run, started)
+        return result(run, baseline, current, self.paths.md08_progress, started)
+
+    def catalog_digest(self, db):
+        return catalog_digest(db)
+
+    def check_loaded(self, db):
+        require(db.execute("""SELECT current_setting('ssl')='on',
+            NOT EXISTS(SELECT FROM pg_settings WHERE pending_restart),
+            NOT EXISTS(SELECT FROM pg_hba_file_rules WHERE error IS NOT NULL),
+            (SELECT count(*) FROM pg_hba_file_rules)=12""").fetchone()
+                == (True, True, True, True), "TLS_HBA")
+        require(hba_digest(db) == self.review["hba_digest"], "HBA_DRIFT")
+        # A file parse alone cannot establish which policy new connections observe.
+        generation = config_generation(db)
+        proof = json.loads(pinned(self.config/"connections.json", self.review["connections_sha256"]))
+        verify_probes(proof, self.review["cluster"], generation, self.review["hba_digest"], True)
+        verify_peer(self.db_ip, self.review["source"], self.reviewed_ca_for_probe(),
+                    self.review["leaf_sha256"])
+
+    def reviewed_ca_for_probe(self):
+        return pinned(self.config/"server-ca.crt", self.ca_sha256)
+
+
+def catalog_digest(db):
+    # Stable object identity, never passwords, OIDs, sequence values or business rows.
+    rows = db.execute("""
+      SELECT kind, name, material FROM (
+        SELECT 'role' kind, rolname::text AS name,
+          jsonb_build_array(rolsuper,rolinherit,rolcreaterole,rolcreatedb,rolcanlogin,
+            rolreplication,rolbypassrls,rolconnlimit,rolconfig)::text AS material
+          FROM pg_roles WHERE rolname IN ('folio_md08_writer','folio_md08_definer')
+        UNION ALL SELECT 'schema',nspname::text,
+          jsonb_build_array(pg_get_userbyid(nspowner),nspacl)::text FROM pg_namespace
+          WHERE nspname IN ('public','md08_restricted')
+        UNION ALL SELECT 'function',p.oid::regprocedure::text,
+          jsonb_build_array(pg_get_userbyid(p.proowner),p.proacl,pg_get_functiondef(p.oid))::text
+          FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+          WHERE n.nspname='md08_restricted' OR p.oid IN
+          ('public.folio_md04c4_block_reference_mutation()'::regprocedure,
+           'public.folio_md06_block_conflict_mutation()'::regprocedure)
+        UNION ALL SELECT 'trigger',tgrelid::regclass::text||'.'||tgname,
+          jsonb_build_array(tgenabled,pg_get_triggerdef(oid))::text FROM pg_trigger
+          WHERE NOT tgisinternal AND tgrelid IN
+            (SELECT oid FROM pg_class WHERE relnamespace='public'::regnamespace)
+        UNION ALL SELECT 'relation',c.oid::regclass::text,
+          jsonb_build_array(pg_get_userbyid(c.relowner),c.relacl,c.relrowsecurity)::text
+          FROM pg_class c WHERE c.relnamespace IN ('public'::regnamespace,'md08_restricted'::regnamespace)
+        UNION ALL SELECT 'column',attrelid::regclass::text||'.'||attname,
+          jsonb_build_array(attacl,format_type(atttypid,atttypmod),attnotnull)::text
+          FROM pg_attribute WHERE attnum>0 AND NOT attisdropped AND attrelid IN
+          (SELECT oid FROM pg_class WHERE relnamespace IN
+           ('public'::regnamespace,'md08_restricted'::regnamespace))
+        UNION ALL SELECT 'constraint',conname::text,pg_get_constraintdef(oid)
+          FROM pg_constraint WHERE connamespace='md08_restricted'::regnamespace
+        UNION ALL SELECT 'database',datname::text,datacl::text FROM pg_database WHERE datname='folio'
+      ) s ORDER BY kind COLLATE "C",name COLLATE "C",material COLLATE "C"
+    """).fetchall()
+    require(bool(rows), "CATALOG_EMPTY")
+    return fingerprint(rows)
+
+
+def hba_digest(db):
+    rows = db.execute("""SELECT type,database,user_name,address,netmask,auth_method,options
+                        FROM pg_hba_file_rules ORDER BY rule_number""").fetchall()
+    return fingerprint(rows)
+
+
+def verify_probes(proof, cluster, generation, hba, tls):
+    required = {"backend", "md06", "backup"}
+    if tls:
+        required.update(("writer_tls", "plaintext_denied", "wrong_source_denied",
+                         "replication_denied", "wrong_ca_denied"))
+    require(proof["cluster"] == cluster and proof["generation"] == generation
+            and proof["hba"] == hba and proof["tls"] is tls
+            and all(proof["checks"].get(k) is True for k in required), "CONNECTION_PROBES")
+
+
+def verify_peer(address, source, ca, leaf):
+    """PostgreSQL SSLRequest only. No user, credentials or startup packet."""
+    require(tx.TRANSITION_ENABLED and ops.hex64(leaf), "TLS_OFF")
+    import ssl
+    import struct
+    context = ssl.create_default_context(cadata=ca.decode("ascii"))
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(3)
+        sock.connect((tx.private_address(address), 5432))
+        require(sock.getsockname()[0] == tx.private_address(source), "RELAY_SOURCE")
+        sock.sendall(struct.pack("!II", 8, 80877103))
+        require(sock.recv(1) == b"S", "SSL_REFUSED")
+        with context.wrap_socket(sock, server_hostname="md08-db.internal") as tls:
+            require(ops.digest(tls.getpeercert(binary_form=True)) == leaf, "CERT_PIN")
+
+
+def supervise_reviewed(review_sha, *, recover=False):
+    """Exact reviewed document, or the retained pending document for recovery."""
+    require(type(recover) is bool and (ops.ENABLED or recover), "F5D_OFF")
+    from .md08_f5d_host import SupervisorHost
+    site = MiniPC(review_sha)
+    raw = (ops.read(site.root/"pending.json") if recover
+           else site.owner_record(site.review["approval"]))
+    run = ops.Run(**json.loads(raw))
+    require(raw == run.encode() and ops.digest(raw) == site.review["owner_sha256"], "BINDING")
+    return ops.supervise(SupervisorHost(site), run, recover=recover)
+
+
+def config_generation(db):
+    # pg_conf_load_time can differ across backends. Bind to postmaster + file version.
+    row = db.execute("""SELECT extract(epoch FROM pg_postmaster_start_time())::text,
+        extract(epoch FROM (pg_stat_file(current_setting('hba_file'))).modification)::text,
+        pg_conf_load_time() >= (pg_stat_file(current_setting('hba_file'))).modification
+        """).fetchone()
+    require(row[2] is True, "HBA_NOT_LOADED")
+    return fingerprint(row[:2])
+
+
+class MaintenanceSite(tx.ConfigFiles):
+    """Config helper for pre-provisioned files only. No implicit copy or restart."""
+    def __init__(self, machine):
+        self.machine = machine
+        self.review = machine.review["transition"]
+        super().__init__(Path(self.review["hba_path"]), Path(self.review["tls_include"]), self.reload_pg)
+
+    def local_admin(self):
+        return self.machine.local_admin()
+
+    def catalog_digest(self, db):
+        return catalog_digest(db)
+
+    def quiet(self):
+        from .md08_f5d_host import system_schedule
+        units, jobs = system_schedule()
+        require(self.machine.priority_clear() and self.machine.review_sha == trusted_pin()
+                and self.machine.load_review() == self.machine.review, "MAINTENANCE_DRIFT")
+        now = time.time()
+        ops.quiet(units, jobs, now)
+        return type(self.review["expires"]) is int and self.review["expires"] > now
+
+    def _guard_change(self, expected):
+        require(getattr(self, "_active", False) and tx.TRANSITION_ENABLED, "NO_MAINTENANCE")
+        require(not os.path.lexists(self.machine.root/"pending.json"), "PENDING")
+        require(self.quiet(), "NOT_QUIET")
+        super()._guard_change(expected)
+
+    def compare_replace_reload(self, old, new):
+        require(getattr(self, "_active", False) and new == self._target, "TRANSITION_TARGET")
+        return super().compare_replace_reload(old, new)
+
+    @contextmanager
+    def maintenance(self, plan, reverse):
+        require(tx.TRANSITION_ENABLED and self.machine.review_sha == trusted_pin(), "TRANSITION_OFF")
+        action = "rollback" if reverse else "install"
+        require(self.review["action"] == action and self.review["before"] == plan.before_digest
+                and self.review["source"] == plan.source and self.review["acl"] == plan.acl_digest
+                and self.review["certificate"] == plan.certificate_digest
+                and self.review["expires"] > time.time(), "TRANSITION_SCOPE")
+        root = self.machine.root
+        with ops.locked(root), ops.locked(self.machine.paths.md08_progress):
+            require(not os.path.lexists(root/"pending.json"), "PENDING")
+            with self.local_admin() as db:
+                require(db.execute("""SELECT current_setting('hba_file'),
+                      EXISTS(SELECT FROM pg_file_settings WHERE sourcefile=%s AND name='ssl'),
+                      NOT EXISTS(SELECT FROM pg_file_settings WHERE error IS NOT NULL)""",
+                      (str(self.fragment),)).fetchone() == (str(self.hba), True, True), "CONFIG_PATH")
+            require(self.quiet(), "PRIORITY")
+            self.transition_started = time.time()
+            ops.once(root/("transition-"+self.machine.review_sha), action.encode())
+            self._target = plan.before if reverse else plan.candidate()
+            self._active = True
+            try:
+                yield
+            finally:
+                self._active = False
+                self._target = None
+
+    def verify_certificate_and_source(self, plan):
+        raw = pinned(self.machine.config/"server.crt", plan.certificate_digest)
+        import ssl
+        require(ops.digest(ssl.PEM_cert_to_DER_cert(raw.decode("ascii"))) ==
+                self.machine.review["leaf_sha256"], "LEAF")
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect((self.machine.db_ip, 5432))
+            return sock.getsockname()[0] == plan.source == self.machine.review["source"]
+
+    def reload_pg(self):
+        require(tx.TRANSITION_ENABLED and getattr(self, "_active", False), "TRANSITION_OFF")
+        with self.local_admin() as db:
+            before = db.execute("SELECT pg_conf_load_time()").fetchone()[0]
+            self._guard_change(self._target)
+            require(db.execute("SELECT pg_reload_conf()").fetchone() == (True,), "RELOAD")
+            deadline = time.monotonic()+5
+            while time.monotonic() < deadline:
+                if db.execute("SELECT pg_conf_load_time() > %s", (before,)).fetchone() == (True,):
+                    return True
+                time.sleep(.1)
+        return False
+
+    def probe_new_connections(self, config):
+        tls = config.tls != b"ssl = off\n"
+        require(self.config_matches(config), "CONFIG_DRIFT")
+        with self.local_admin() as db:
+            row = db.execute("""SELECT current_setting('ssl')='on',
+                NOT EXISTS(SELECT FROM pg_settings WHERE pending_restart),
+                NOT EXISTS(SELECT FROM pg_hba_file_rules WHERE error IS NOT NULL)""").fetchone()
+            require(row == (tls, True, True), "RELOAD_STATE")
+            generation, hba = config_generation(db), hba_digest(db)
+        if tls:
+            verify_peer(self.machine.db_ip, self.review["source"], self.machine.reviewed_ca_for_probe(),
+                        self.machine.review["leaf_sha256"])
+        # Independent probe service must attest fresh app/MD06/backup connections.
+        # Writer cannot log in before ACL installation. Full probes are mandatory at run admission.
+        deadline = time.monotonic()+5
+        while True:
+            try:
+                proof = read_probe(self.machine.review_sha)
+                break
+            except FileNotFoundError:
+                require(time.monotonic() < deadline, "PROBE_MISSING")
+                time.sleep(.1)
+        require(self.transition_started <= proof["observed"] <= time.time(), "STALE_PROBE")
+        require(proof["generation"] == generation and proof["cluster"] == self.machine.review["cluster"]
+                and proof["hba"] == hba and proof["tls"] is tls, "PROBE_BINDING")
+        return all(proof["checks"].get(k) is True for k in ("backend", "md06", "backup"))
+
+
+def read_probe(review_sha):
+    path = Path("/run/folio-sentry")/(review_sha+".probe")
+    require(path.resolve(strict=True) == path and path.parent.stat().st_uid == 0
+            and not path.parent.stat().st_mode & 0o022, "PROBE_PARENT")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        require(stat.S_ISREG(st.st_mode) and st.st_uid == 0 and st.st_nlink == 1
+                and not st.st_mode & 0o022 and 0 < st.st_size <= 8192, "PROBE_OWNER")
+        return json.loads(os.read(fd, 8193))
+    finally:
+        os.close(fd)
