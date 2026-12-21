@@ -257,7 +257,21 @@ def parse_mountinfo(raw):
         fields = head.split(" ")
         require(bool(separator) and len(fields) >= 6 and len(tail.split()) >= 3
                 and bool(re.fullmatch(r"[0-9]+:[0-9]+", fields[2])), "MOUNTINFO_FORMAT")
-        entries.append((fields[2], _mountinfo_path(fields[3]), _mountinfo_path(fields[4])))
+        target = _mountinfo_path(fields[4])
+        filesystem = tail.split()[0]
+        # nsfs reports namespace objects as e.g. net:[4026532000], not
+        # absolute filesystem roots. Keep the target as an opaque mount
+        # barrier; never normalize the object into a path or drop the row.
+        namespace_object = filesystem == "nsfs" and re.fullmatch(
+            r"(?:cgroup|ipc|mnt|net|pid|pid_for_children|time|time_for_children|user|uts):\[[1-9][0-9]{0,19}\]",
+            fields[3]) is not None
+        if namespace_object:
+            root = None
+        else:
+            root = _mountinfo_path(fields[3])
+            if filesystem == "nsfs":
+                root = None  # even an absolute nsfs root is not data storage
+        entries.append((fields[2], root, target))
     require(any(target == Path("/") for _, _, target in entries), "MOUNTINFO_ROOT")
     return entries
 
@@ -270,18 +284,31 @@ def mount_origin(path, entries):
     selected = [entry for entry in candidates if len(entry[2].parts) == longest]
     require(len(selected) == 1, "MOUNTINFO_AMBIGUOUS")
     dev, root, target = selected[0]
+    require(root is not None, "MOUNTINFO_NSFS_ORIGIN")
     return dev, root/path.relative_to(target)
+
+
+def _namespace_clear(path, entries):
+    # An opaque nsfs mount cannot establish a filesystem origin. Reject
+    # both a covering mount and a nested mount in the protected subtree,
+    # even when another visible filesystem has a more specific target.
+    require(not any(root is None and _overlap(path, target)
+                    for _, root, target in entries), "MOUNTINFO_NSFS_OVERLAP")
 
 
 def verify_volume_origin(mounts, origin, entries):
     """Catch visible bind aliases, including roots hidden by Docker directory modes."""
     require(not any(origin == target or origin in target.parents
                     for _, _, target in entries), "PGDATA_OVERSHADOWED")
+    _namespace_clear(origin, entries)
+    for source, _ in MOUNTS:
+        _namespace_clear(source, entries)
     volume_dev, volume_path = mount_origin(origin, entries)
     for mount in mounts:
         if mount["Type"] == "volume":
             continue  # exactly one validated default-local PGDATA, never another volume
         source = _mount_path(mount["Source"]).resolve(strict=True)
+        _namespace_clear(source, entries)
         dev, path = mount_origin(source, entries)
         require(dev != volume_dev or not _overlap(path, volume_path), "PGDATA_HOST_ALIAS")
     # A protected source nested under the Docker origin is unsafe even if its
