@@ -126,3 +126,21 @@ daemon 메타데이터에 의존하며, 호스트 mountinfo는 현재 검사자 
 F5F-R1 127개 PASS 및 기존 HOLD 이력을 유지한다. 합성 metadata/inode/mountinfo
 회귀 테스트는 Docker daemon 및 PGDATA를 실제 접근하거나 생성·삭제하지 않는다.
 Docker 볼륨·Compose·운영 상태·활성화 및 승인 변경은 없다.
+
+## F5G-R2 (F5G-R1 nsfs 진단 후 보완)
+
+기준 main `294659eb`, PR #108의 144개 PASS를 유지한다. 2026-12-21 MiniPC F5G의
+영수증 5개·실패 저널 2개·소비된 승인 연결 2세트 및 운영 불변은 PASS였지만
+`VOLUME_PATH`에서 중단되어 준비 항목은 미검사(HOLD)다. F5G-R1에서 비절대 root
+15건 모두 `nsfs`임을 확인했고 mountinfo 형식 오류는 0건이었다. Linux nsfs의
+namespace 객체 표기(예: `net:[4026532000]`)를 일반 절대 원본 경로로 해석한 오류다.
+실제 raw namespace ID는 수집·저장하지 않았다.
+
+nsfs의 알려진 namespace 종류 및 숫자 inode 표기만 비절대 root로 분류한다.
+nsfs 마운트는 절대 대상 경로를 그대로 보존하며 opaque(파일시스템 원본 증명 불가)로
+표시한다. 일반 경로·다른 filesystem의 root·모든 대상 경로 검사는 기존 그대로다.
+PGDATA 또는 보호된 디렉터리/실제 bind 원본의 동일·상하위 nsfs 마운트, opaque 원본 선택,
+중복 대상·기존 alias는 반드시 HOLD다. namespace 행을 제거하거나 해당 원본을 일반 경로로
+변환하지 않는다. 무관한 nsfs 행만 허용한다. Synthetic 테스트는 실제 namespace·Docker·DB
+접속을 하지 않는다. 과거 F5G HOLD는 보존한다. 실제 MiniPC volume/준비 검사는 별도이며
+F5H와 TLS·ACL·KIS·토큰·승인·MD08 활성화는 이 개발로 허용되지 않는다.
