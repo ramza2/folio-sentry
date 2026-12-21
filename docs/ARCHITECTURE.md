@@ -120,3 +120,7 @@ F5F-R1은 서비스 연결 영수증과 실행별 Writer 검사를 분리한다.
 F5F-R2는 DB의 기존 Compose 데이터 볼륨 foliosentry-prod_pgdata를 기본 local driver,
 옵션 없음 및 정확한 Docker root/원본/대상으로 제한한다. 그 밖의 named volume이나
 관리 경로의 RW 별칭을 차단하고 root 전용 데이터 볼륨은 읽지 않는다.
+
+F5G-R2는 Linux nsfs의 namespace 객체 root를 일반 경로와 분리하되 해당 mount target을
+opaque 경계로 보존한다. 원본 선택이나 PGDATA·관리 bind의 상하위 경계에 겹치면
+fail closed이며, 다른 filesystem 및 기존 named volume/alias 검증을 완화하지 않는다.
