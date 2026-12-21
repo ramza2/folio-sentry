@@ -1,9 +1,13 @@
 """Synthetic F5H gate and artifact tests; no live resources or approval APIs."""
 import base64
+from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 from hashlib import sha256
+import io
+import json
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -398,6 +402,188 @@ class Bundle(unittest.TestCase):
         self.assertFalse(ops.ENABLED)
         self.assertFalse(t.TRANSITION_ENABLED)
 
+
+
+class R1Hba(unittest.TestCase):
+    def reviewed(self, raw):
+        d = config()
+        d["before_hba"] = raw
+        d["before_hba_sha256"] = digest(raw)
+        return d
+
+    def direct_plan(self, raw):
+        return t.Plan(t.Config(raw.encode(), b"ssl = off\n"), config()["source"],
+                      digest(raw), config()["certificate_sha256"], config()["acl_sha256"])
+
+    def test_comment_continuation(self):
+        d = self.reviewed("# comment continues \\\n"+HBA)
+        with self.assertRaisesRegex(t.Hold, "HBA_CONTINUATION"):
+            h.config_review(d)
+
+    def test_inline_comment_continuation(self):
+        raw = HBA.replace("local all all trust\n", "local all all trust # comment \\\n", 1)
+        with self.assertRaisesRegex(t.Hold, "HBA_CONTINUATION"):
+            h.config_candidate(self.reviewed(raw))
+
+    def test_crlf_comment_continuation(self):
+        raw = ("# comment \\\n"+HBA).replace("\n", "\r\n")
+        with self.assertRaisesRegex(t.Hold, "HBA_CONTINUATION"):
+            h.config_candidate(self.reviewed(raw))
+
+    def test_trailing_space_after_backslash_conservatively_held(self):
+        raw = "# ambiguous \\ \t\n"+HBA
+        with self.assertRaisesRegex(t.Hold, "HBA_CONTINUATION"):
+            h.config_candidate(self.reviewed(raw))
+
+    def test_eof_backslash_comment_held(self):
+        with self.assertRaisesRegex(t.Hold, "HBA_CONTINUATION"):
+            h.config_candidate(self.reviewed(HBA+"# unfinished \\"))
+
+    def test_unsupported_whitespace(self):
+        for sep in ("\v", "\f", "\r", "\x1c", "\x7f"):
+            with self.subTest(sep=repr(sep)):
+                raw = HBA.replace("local all", "local"+sep+"all", 1)
+                with self.assertRaisesRegex(t.Hold, "HBA_CONTROL"):
+                    h.config_candidate(self.reviewed(raw))
+
+    def test_lone_cr_line_ends(self):
+        with self.assertRaisesRegex(t.Hold, "HBA_CONTROL"):
+            h.config_candidate(self.reviewed(HBA.replace("\n", "\r")))
+
+    def test_direct_transition_plan_uses_same_syntax_guard(self):
+        for raw, code in (("# comment \\\n"+HBA, "HBA_CONTINUATION"),
+                          (HBA.replace("local all", "local\v all", 1), "HBA_CONTROL")):
+            with self.subTest(code=code), self.assertRaisesRegex(t.Hold, code):
+                self.direct_plan(raw).candidate()
+
+    def test_shared_bootstrap_and_recovery_fail_closed(self):
+        plan = self.direct_plan("# comment \\\n"+HBA)
+        with self.assertRaisesRegex(t.Hold, "HBA_CONTINUATION"):
+            p.bootstrap(plan)
+        with self.assertRaisesRegex(t.Hold, "HBA_CONTINUATION"):
+            p.recovery(plan, plan.before, "PREFLIGHT_PASS", False)
+
+    def test_candidate_bundle_does_not_emit_invalid_hba(self):
+        raw = receipt()
+        with patch.object(h, "RECEIPT_SHA256", digest(raw)), self.assertRaisesRegex(t.Hold, "HBA_CONTINUATION"):
+            h.candidate_bundle(dict(receipt=raw, mounts=mounts(), startup=startup(),
+                                    config=self.reviewed("# comment \\\n"+HBA)))
+
+    def test_lf_crlf_tabs_unicode_comments_preserve_exact_bytes(self):
+        raw = "# 정상 설명; literal backslash \\ inside comment\n"+HBA.replace(
+            "local all all trust", "local\tall all trust # keep", 1)
+        for text in (raw, raw.replace("\n", "\r\n"), raw.rstrip("\n")):
+            with self.subTest(crlf="\r\n" in text, newline=text.endswith("\n")):
+                plan, result = h.config_candidate(self.reviewed(text))
+                self.assertEqual(plan.before.hba, text.encode())
+                self.assertEqual(result["before"].hba, text.encode())
+                self.assertTrue(result["after"].hba.endswith(text.encode()))
+                self.assertEqual(result["before"].tls, b"ssl = off\n")
+
+
+class R1Json(unittest.TestCase):
+    def test_exponent_overflow_rejected_recursively(self):
+        for raw in (b'{"value":1e309}', b'{"value":-1e999}', b'{"nested":[{"value":2e9999}]}'):
+            with self.subTest(raw=raw), self.assertRaisesRegex(t.Hold, "JSON_NONFINITE"):
+                h._json(raw)
+
+    def test_nonfinite_literal_rejected(self):
+        for raw in (b'{"value":NaN}', b'{"value":Infinity}', b'{"value":-Infinity}'):
+            with self.subTest(raw=raw), self.assertRaisesRegex(t.Hold, "JSON_NONFINITE"):
+                h._json(raw)
+
+    def test_compose_overflow_equal_before_after_is_not_a_delta_pass(self):
+        d = compose()
+        for key in ("before", "after"):
+            d[key]["services"]["backend"]["x-number"] = "overflow-placeholder"
+        raw = json.dumps(d).replace('"overflow-placeholder"', "1e309").encode()
+        with self.assertRaisesRegex(t.Hold, "JSON_NONFINITE"):
+            h.compose_review(h._json(raw))
+
+    def test_direct_canonical_nonfinite_refused(self):
+        for value in (float("nan"), float("inf"), -float("inf")):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                h._canonical({"nested": [value]})
+
+    def test_direct_compose_nonfinite_refused_even_if_equal(self):
+        d = compose()
+        for key in ("before", "after"):
+            d[key]["services"]["backend"]["x-number"] = float("inf")
+        with self.assertRaises(ValueError):
+            h.compose_review(d)
+
+    def test_finite_exponents_allowed_and_canonical(self):
+        parsed = h._json(b'{"large":1e308,"small":-2.5e-10,"integer":3}')
+        self.assertEqual(parsed, {"large":1e308, "small":-2.5e-10, "integer":3})
+        self.assertEqual(h._json(h._canonical(parsed)), parsed)
+
+    def test_cli_nonfinite_returns_hold_without_input_leak(self):
+        out, err = io.StringIO(), io.StringIO()
+        fake = SimpleNamespace(buffer=io.BytesIO(b'{"secret":"not-for-output","value":1e309}'))
+        with patch.object(sys, "stdin", fake), redirect_stdout(out), redirect_stderr(err):
+            rc = h.main(["compose-review"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(out.getvalue(), "")
+        report = json.loads(err.getvalue())
+        self.assertEqual(report["hold_code"], "JSON_NONFINITE")
+        self.assertEqual(report["production_admission"], "HOLD")
+        self.assertFalse(report["apply_enabled"])
+        self.assertNotIn("not-for-output", err.getvalue())
+
+
+class R1SecretMount(unittest.TestCase):
+    def test_unchanged_contradictory_rw_mode_held(self):
+        d = mounts()
+        for key in ("before", "after"):
+            d[key][1]["Mode"] = "rw"
+        with self.assertRaisesRegex(t.Hold, "BASELINE_SECRET_MODE"):
+            h.mount_review(d)
+
+    def test_unsupported_secret_mode_held(self):
+        for mode in ("ro,rw", "rw,ro", "ro,Z", None, False, [], "RO", " ro"):
+            with self.subTest(mode=mode):
+                d = mounts()
+                for key in ("before", "after"):
+                    d[key][1]["Mode"] = mode
+                with self.assertRaisesRegex(t.Hold, "BASELINE_SECRET_MODE"):
+                    h.mount_review(d)
+
+    def test_candidate_secret_mode_change_is_delta_hold(self):
+        d = mounts()
+        d["after"][1]["Mode"] = "rw"
+        with self.assertRaisesRegex(t.Hold, "MOUNT_DELTA"):
+            h.mount_review(d)
+
+    def test_baseline_explicit_rw_is_not_read_only(self):
+        d = mounts()
+        for key in ("before", "after"):
+            d[key][1]["RW"] = True
+        with self.assertRaisesRegex(t.Hold, "BASELINE_MOUNTS"):
+            h.mount_review(d)
+
+    def test_valid_secret_read_only_mode_forms(self):
+        for mode in ("ro", "", None):
+            with self.subTest(mode=mode):
+                d = mounts()
+                for key in ("before", "after"):
+                    if mode is None:
+                        d[key][1].pop("Mode")
+                    else:
+                        d[key][1]["Mode"] = mode
+                result = h.mount_review(d)
+                self.assertEqual(result["status"], "STRUCTURAL_DELTA_ONLY")
+                self.assertFalse(result["apply_enabled"])
+                self.assertTrue(result["pgdata_unchanged"])
+
+    def test_bundle_rejects_invalid_baseline_before_config_generation(self):
+        raw, d = receipt(), mounts()
+        for key in ("before", "after"):
+            d[key][1]["Mode"] = "rw"
+        with patch.object(h, "RECEIPT_SHA256", digest(raw)), \
+             patch.object(h, "config_candidate") as config_candidate, \
+             self.assertRaisesRegex(t.Hold, "BASELINE_SECRET_MODE"):
+            h.candidate_bundle(dict(receipt=raw, mounts=d, startup=startup(), config=config()))
+        config_candidate.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()
