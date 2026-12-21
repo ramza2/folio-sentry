@@ -77,14 +77,20 @@ def collect(run, approval, credentials, password, deadline, snapshot):
             require(method == "GET" and self.call_count == 0 and body is None, "GET_ONLY")
             return super().__call__(method, path, headers, params, body)
 
+    def record(bars):
+        from .md08_f5d_evidence import commit_window
+        check()
+        return commit_window(paths.md08_progress, store, run, bars,
+                             lambda: persist(db, run, bars, check))
+
     class Restricted(Md08LongHistoryCollector):
         def _default_persist(self, bound, batch, *, now):
             require(bound.key == run.key and batch.instrument == bound.identity, "IDENTITY")
             bars = validate_reference_batch(batch, now=now)
-            return PriceBarWriteResult(*persist(db, run, bars, check))
+            return PriceBarWriteResult(*record(bars))
 
         def _default_empty_commit(self):
-            persist(db, run, (), check)
+            record(())
 
     def resolve(key):
         require(key == run.key, "KEY")

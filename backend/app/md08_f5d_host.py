@@ -9,7 +9,7 @@ import subprocess
 import time
 
 from . import md08_f5d_ops as ops
-from .md08_f5d_transition import lease, revoke, require, Hold
+from .md08_f5d_transition import _admin, lease, revoke, require, Hold
 from .md08_f5d_relay import FixedRelay, DB, HTTPS
 
 
@@ -75,10 +75,16 @@ class SupervisorHost:
 
     def lease(self, run):
         require(ops.ENABLED, "F5D_OFF")
+        self.run = run
+        self.site.capture(run)
         secret = secrets.token_urlsafe(36).encode()
         directory = self.site.stage_private_tmpfs(run, secret)
         with self.site.local_admin() as db:
-            lease(db, run, secret)
+            with db.transaction():
+                _admin(db)
+                self.site.check_loaded(db)
+                require(self.site.catalog_digest(db) == self.site.review["acl_digest"], "ACL_DRIFT")
+                lease(db, run, secret)
         deadline = time.monotonic() + 90
         pool = ThreadPoolExecutor(max_workers=2)
         relays = [self.stack.enter_context(FixedRelay(directory, name, addr, deadline))
@@ -106,7 +112,22 @@ class SupervisorHost:
         for future in self.futures:
             if future.done():
                 future.result()
-        return self.site.poll_exact(cid, timeout)
+        status = self.site.poll_exact(cid, timeout)
+        if type(status) is int and status == 0:
+            require(len(self.futures) == 2, "RELAYS")
+            for future in self.futures:
+                future.result(timeout=3)
+            from .md08_f5d_evidence import encode
+            run = self.run
+            obj = self.inspect(cid)
+            ops.owned(run, cid, obj)
+            state = obj["State"]
+            require(state["Status"] == "exited" and type(state["ExitCode"]) is int
+                    and state["ExitCode"] == 0 and state["OOMKilled"] is False and state["Error"] == "",
+                    "EXIT_CHANGED")
+            ops.once(self.site.root/(run.uid+".terminal"),
+                     encode([run.uid, cid, "EXIT_0", "RELAYS_OK"]))
+        return status
 
     def remove_exact(self, run, cid):
         self.site.kill_remove_full_id(run, cid)

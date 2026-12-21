@@ -71,6 +71,8 @@ class Run:
                 bool(re.fullmatch("sha256:[a-f0-9]{64}", self.image)) and
                 bool(re.fullmatch("[a-f0-9]{40}", self.release)), "PINS")
         first, last, start, end = self.scope()[5:9]
+        require((self.first, self.last, self.start, self.end) ==
+                tuple(d.isoformat() for d in (first, last, start, end)), "DATE_FORMAT")
         require((last-first).days == 364 and first <= start <= end <= last and
                 (last-end).days % 100 == 0 and (end-start).days == min(99, (end-first).days),
                 "WINDOW")
@@ -126,13 +128,13 @@ def once(path, data):
     sync(path.parent)
 
 
-def read(path):
+def read(path, *, limit=8192):
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     try:
         info = os.fstat(fd)
         private(info)
-        data = os.read(fd, 8193)
-        require(len(data) == info.st_size <= 8192 and bool(data), "RECORD")
+        data = os.read(fd, limit + 1)
+        require(len(data) == info.st_size <= limit and bool(data), "RECORD")
         return data
     finally:
         os.close(fd)
@@ -147,9 +149,10 @@ def owned(run, cid, obj):
 def watchdog(host, run, deadline):
     units, jobs = host.schedule()
     current = host.snapshot()
+    priority = host.md06_idle()
     now = time.time()
     quiet(units, jobs, now)
-    require(current == run.snapshot and host.md06_idle() is True, "PRIORITY")
+    require(current == run.snapshot and priority is True, "PRIORITY")
     require(time.monotonic() < deadline and 0 < run.expiry - now <= 600, "EXPIRED")
 
 
@@ -246,6 +249,8 @@ def _supervise(root, host, run):
     run.validate()
     deadline = time.monotonic() + 90
     require(not os.path.lexists(root / "pending.json"), "PENDING")
+    if os.path.lexists(root/run.attempt) or os.path.lexists(root/run.approval):
+        raise FileExistsError("ALREADY_SPENT")
     require(host.verify_owner_and_release(run), "UNREVIEWED")
     watchdog(host, run, deadline)
     once(root / run.approval, run.encode())
@@ -283,6 +288,9 @@ def _supervise(root, host, run):
 
 def supervise(host: Host, run: Run, *, recover=False):
     require(ENABLED and type(recover) is bool, "F5D_OFF")
+    from .md08_f5d_host import SupervisorHost
+    from .md08_f5d_site import MiniPC
+    require(type(host) is SupervisorHost and type(host.site) is MiniPC, "SITE")
     state = Path.home() / ".local/state"
     root = state / "folio-sentry-md08-watchdog"
     run.validate()

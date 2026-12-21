@@ -61,13 +61,41 @@ rollback_config_only가 이전·후보 파일 조합만 허용한다. 정상 데
 남기며 차감 환원·재호출·자동 보정하지 않는다. 결과 파일을 먼저 영속화하고
 pending의 내용과 inode를 재확인한 뒤 삭제한다. 부분 기록·전원 손실은 HOLD다.
 
-## 남은 현장 통합
+## F5D-R1 안전조건 검토
 
-이 Draft에는 MiniPC 실인증 어댑터나 운영 실행 명령이 없다. DockerSite와 ConfigFiles를
-사용할 현장 구현은 신뢰된 Owner 원장·증적과 승인 대상, digest 산출, 로컬 관리자
-연결, 독립 DB/intent/진행/종료 readback, 인증서·송신 주소, 우선권 관측,
-reload 및 신규 접속 probe를 제공해야 한다. readback은 worker 자가보고를 신뢰하지 않는다.
-현장 바인딩 없이 운영 활성화 금지. 실제 DB·KIS·인증서·Docker·복원·장애 인수는 미검증이다.
+기존 29d9d72에서 CI #589 및 140개 테스트가 통과했다. 다음 차이를 보완했다.
+
+| 검토 항목 | 보완 후 판단 |
+|---|---|
+| 승인과 실제 대상 | 운영 진입 함수는 고정된 MiniPC 구현만 받는다. 별도 신뢰 기준과 Owner 문서, release·이미지·증적, DB 클러스터·ACL, 진행 상태·창 전체 DB 행의 digest가 일치해야 한다. 기존 attempt와 승인 중 하나라도 있으면 둘 다 새로 기록하지 않는다. |
+| 환경과 우선권 | 기존 작업·잔여 컨테이너와 임시 경로, 중복 환경변수, PG 및 인증정보 주입을 차단한다. MD06 락 경합은 장치·inode·실제 Docker PID가 일치할 때만 자기 실행으로 인정한다. 600초와 기존 C1 40건 한도를 유지한다. |
+| 진행 상태 전진 | 정상 전진은 HTTP intent를 초기화한다. 따라서 기존 진행 잠금을 유지하면서 전진 전에 attempt와 창을 대조하고 날짜별 OHLCV 해시를 별도 저장한다. DB 커밋이 반환된 뒤에만 commit 영수증을 쓴다. |
+| 종료 증명 | 전체 CID·이름·이미지·레이블 재대조, 정상 종료와 두 relay 완료를 확인한 뒤 호스트에 terminal 기록을 남긴다. 삭제 후 재진입에서도 이 기록이 없으면 시작된 실행은 HOLD다. |
+| 독립 대조 | 실행 직전과 회수 후 각각 PG 읽기 전용 거래로 전체 창을 조회한다. 요청 시각 기준 24시간 만료분을 제외하고 신규 차감 정확히 1건, 토큰 시도 불변, DB 행 집합, 삽입·기존·충돌 수, 창 1회 전진, 다른 종목 불변을 확인한다. 실패·모호한 commit은 자동 보정하지 않는다. |
+
+### 현장 연결 계약과 미검증 범위
+
+- md08_f5d_site.supervise_reviewed는 운영 상수가 꺼져 있으면 파일을 열기 전에 중단한다.
+  운영 계정과 분리된 root 소유 /etc/folio-sentry/f5d-review.sha256으로
+  ~/.config/folio-sentry/f5d/review.json을 고정한다. JSON은 키 정렬, 공백과 끝 개행 없는
+  UTF-8 형식이다. 해당 디렉터리는 0700, 검토 파일들은 0600이다.
+- purpose는 MD08_F5D_ONE_WINDOW다. approval·owner_sha256은 owner.json의 정규화된 Run과,
+  release·image·evidence는 운영 Git·로컬 이미지 ID·evidence.json과 각각 대조한다.
+  state_digest·rows_digest·acl_digest·cluster와 db_ip·source·kis_ip·ca_sha256·leaf_sha256,
+  hba_digest·connections_sha256은 독립 검토 자료에 고정한다. ca는 server-ca.crt,
+  개별 접속 증적은 connections.json이다. 복구 시 동일 승인 범위의 pending 원문이 필요하다.
+- MiniPC는 고정된 /var/run/postgresql 로컬 소켓과 DB folio, PG17의 system_identifier를
+  확인한다. F5C의 컨테이너 내부 소켓만으로 호스트에서 접속 가능하다고 가정하지 않는다.
+  TCP 관리자 연결이나 컨테이너 제어 권한으로 우회하지 않는다.
+- MaintenanceSite는 사전 준비된 HBA와 TLS include만 다룬다. 별도 검토 범위 transition에
+  action·expires·hba_path·tls_include·before·acl·source·certificate를 고정한다.
+  파일 경로와 DB가 보고하는 설정 경로, 클러스터, 유지보수 잠금, 미해결 pending을 검사한다.
+  독립 검사기가 reload 뒤 /run/folio-sentry 아래 검토 SHA에 해당하는 root 소유 .probe에
+  신규 접속 결과를 제공해야 한다. 발급·검사기 설치는 이 PR 범위에 포함하지 않는다.
+  운영 진입 시 별도 writer TLS 성공, 평문·다른 주소·replication·잘못된 CA 거부까지 필요하다.
+- F5C의 SSL OFF·전용 역할 부재 상태는 운영 실행 요건을 충족하지 않는다. 실제 인증서,
+  소켓·파일 매핑, 독립 검사기, Docker·KIS, 실제 전환·복원과 장애 인수는 미검증이다.
+  신뢰 파일·운영 승인·배포 구성을 생성하지 않는다.
 
 오프라인 회귀는 저장소 루트에서 다음 명령으로 실행한다.
 
