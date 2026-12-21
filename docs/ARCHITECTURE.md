@@ -100,3 +100,7 @@ AI News Explainer (later): optional external ModelOps Gateway API
 
 [운영 전환 및 장애 대조](MD08C5F5D_OPERATIONS.md). 기존 합성 실행기와 별도 PID1을 사용한다.
 운영 진입은 HOLD 상태다. 배포·인증서·Owner 승인 원장·운영 DB 연결 정보는 저장소에 넣지 않는다.
+
+F5D-R2에서 신규 실행과 기존 Pending의 회수 권한을 분리했다. 회수 권한은 공용 잠금 내부에서
+동일 실행의 검토값·소진 기록·Pending이 일치할 때만 유효하다. 임시 자격은 호스트 원장에
+소유권을 먼저 기록한 뒤 공개한다. Supervisor, PID1과 두 Relay는 같은 단조 시계 종료 시각을 쓴다.

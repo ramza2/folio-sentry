@@ -1,5 +1,6 @@
 """One reviewed window per execution. No automatic replay or pending clearance."""
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timezone
 import fcntl
@@ -162,7 +163,8 @@ class Host(Protocol):
     def snapshot(self): ...
     def md06_idle(self): ...
     def verify_owner_and_release(self, run): ...
-    def lease(self, run): ...
+    def prepare(self, run, deadline): ...
+    def lease(self, run, deadline): ...
     def create_stopped(self, run, deadline): ...
     def inspect(self, cid): ...
     def verify_policy(self, run, obj): ...
@@ -199,11 +201,45 @@ def reconcile(run, facts, started):
     return "COMMITTED"
 
 
+# Only recovery under the registry and launcher locks can bind this context.
+# Never change execution/transition constants. No context propagation to a worker.
+_recovery = ContextVar("f5d_recovery", default=None)
+
+
+def recovering(*, site=None, run=None, cid=None):
+    binding = _recovery.get()
+    if binding is None:
+        return False
+    machine, target, saved = binding
+    return ((site is None or machine is site) and (run is None or target == run)
+            and (cid is None or (hex64(cid) and cid == saved)))
+
+
+def _recover_locked(root, host, run):
+    require(not recovering() and host.site.root == root and
+            host.site.review["owner_sha256"] == run.uid, "RECOVERY_BINDING")
+    for name in ("pending.json", run.approval, run.attempt):
+        require(read(root/name) == run.encode(), "RECOVERY_RECORD")
+    # A damaged CID forbids removal, but must not prevent exact SQL revocation.
+    path = root/(run.uid+".cid")
+    try:
+        cid = read(path).decode("ascii")
+    except (OSError, UnicodeError, Hold):
+        cid = None
+    if not hex64(cid):
+        cid = None
+    token = _recovery.set((host.site, run, cid))
+    try:
+        return _finish(root, host, run, True)
+    finally:
+        _recovery.reset(token)
+
+
 def _contain(root, host, run):
     pending = root / "pending.json"
-    require(ENABLED and read(root / run.approval) == run.encode() and
+    require((ENABLED or recovering(run=run)) and read(root / run.approval) == run.encode() and
             read(root / run.attempt) == run.encode(), "SPENT")
-    require(ENABLED and read(pending) == run.encode(), "PENDING")
+    require((ENABLED or recovering(run=run)) and read(pending) == run.encode(), "PENDING")
     identity = pending.lstat()
     prefix = root / run.uid
     cid_file = prefix.with_suffix(".cid")
@@ -245,7 +281,7 @@ def _finish(root, host, run, recovery):
 
 
 def _supervise(root, host, run):
-    require(ENABLED, "F5D_OFF")
+    require(ENABLED and not recovering(), "F5D_OFF")
     run.validate()
     deadline = time.monotonic() + 90
     require(not os.path.lexists(root / "pending.json"), "PENDING")
@@ -253,11 +289,16 @@ def _supervise(root, host, run):
         raise FileExistsError("ALREADY_SPENT")
     require(host.verify_owner_and_release(run), "UNREVIEWED")
     watchdog(host, run, deadline)
+    # Before any spend, credential, Docker create or pending. Capture failures
+    # leave neither a consumed authorization nor a pending with no baseline.
+    host.prepare(run, deadline)
+    require(time.monotonic() < deadline and 0 < run.expiry - time.time() <= 600, "EXPIRED")
     once(root / run.approval, run.encode())
     once(root / run.attempt, run.encode())
     once(root / "pending.json", run.encode())
     try:
-        require(host.lease(run), "CREDENTIALS")
+        require(host.lease(run, deadline), "CREDENTIALS")
+        require(time.monotonic() < deadline and time.time() < run.expiry, "EXPIRED")
         cid = host.create_stopped(run, deadline)
         require(hex64(cid), "CID")
         obj = host.inspect(cid)
@@ -275,9 +316,12 @@ def _supervise(root, host, run):
         host.start(cid)
         while True:
             watchdog(host, run, deadline)
-            status = host.poll(cid, timeout=1)
+            remaining = deadline - time.monotonic()
+            require(remaining > 0, "EXPIRED")
+            status = host.poll(cid, timeout=min(1, remaining))
             if status is not None:
                 require(type(status) is int and status == 0, "WORKER")
+                require(time.monotonic() < deadline, "EXPIRED")
                 break
     except BaseException:
         # Contain immediately, but never adjudicate an exceptional exit automatically.
@@ -287,7 +331,7 @@ def _supervise(root, host, run):
 
 
 def supervise(host: Host, run: Run, *, recover=False):
-    require(ENABLED and type(recover) is bool, "F5D_OFF")
+    require(type(recover) is bool and (ENABLED or recover) and not recovering(), "F5D_OFF")
     from .md08_f5d_host import SupervisorHost
     from .md08_f5d_site import MiniPC
     require(type(host) is SupervisorHost and type(host.site) is MiniPC, "SITE")
@@ -296,5 +340,6 @@ def supervise(host: Host, run: Run, *, recover=False):
     run.validate()
     with locked(root), locked(state / "folio-sentry/md08-progress"):
         if recover:
-            return _finish(root, host, run, True)
+            host.site.verify_recovery_pin(run)
+            return _recover_locked(root, host, run)
         return _supervise(root, host, run)

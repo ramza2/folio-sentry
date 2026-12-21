@@ -46,6 +46,7 @@ class SupervisorHost:
         self.listeners = []
         self.stack = ExitStack()
         self.futures = []
+        self.deadline = None
 
     def verify_owner_and_release(self, run):
         from .md08_f5d_transition import TRANSITION_ENABLED
@@ -73,10 +74,15 @@ class SupervisorHost:
     def md06_idle(self):
         return self.site.priority_clear()
 
-    def lease(self, run):
-        require(ops.ENABLED, "F5D_OFF")
-        self.run = run
+    def prepare(self, run, deadline):
+        require(ops.ENABLED and not ops.recovering(), "F5D_OFF")
         self.site.capture(run)
+        ops.watchdog(self, run, deadline)
+
+    def lease(self, run, deadline):
+        require(ops.ENABLED and not ops.recovering(), "F5D_OFF")
+        self.run = run
+        self.deadline = deadline
         secret = secrets.token_urlsafe(36).encode()
         directory = self.site.stage_private_tmpfs(run, secret)
         with self.site.local_admin() as db:
@@ -84,14 +90,17 @@ class SupervisorHost:
                 _admin(db)
                 self.site.check_loaded(db)
                 require(self.site.catalog_digest(db) == self.site.review["acl_digest"], "ACL_DRIFT")
+                ops.watchdog(self, run, deadline)
                 lease(db, run, secret)
-        deadline = time.monotonic() + 90
+        require(time.monotonic() < deadline, "EXPIRED")
         pool = ThreadPoolExecutor(max_workers=2)
-        relays = [self.stack.enter_context(FixedRelay(directory, name, addr, deadline))
-                  for name, addr in ((DB, self.site.db_ip), (HTTPS, self.site.kis_ip))]
         self.stack.callback(pool.shutdown, wait=False, cancel_futures=True)
-        self.listeners = relays
-        self.futures = [pool.submit(relay.serve_one) for relay in relays]
+        for name, addr in ((DB, self.site.db_ip), (HTTPS, self.site.kis_ip)):
+            relay = self.stack.enter_context(FixedRelay(directory, name, addr, deadline))
+            self.listeners.append(relay)
+            self.site.record_socket(run, relay.path)
+        for relay in self.listeners:
+            self.futures.append(pool.submit(relay.serve_one))
         return True
 
     def create_stopped(self, run, deadline):
@@ -116,7 +125,9 @@ class SupervisorHost:
         if type(status) is int and status == 0:
             require(len(self.futures) == 2, "RELAYS")
             for future in self.futures:
-                future.result(timeout=3)
+                remaining = timeout if self.deadline is None else self.deadline - time.monotonic()
+                require(remaining > 0, "EXPIRED")
+                future.result(timeout=min(3, remaining))
             from .md08_f5d_evidence import encode
             run = self.run
             obj = self.inspect(cid)
@@ -125,6 +136,7 @@ class SupervisorHost:
             require(state["Status"] == "exited" and type(state["ExitCode"]) is int
                     and state["ExitCode"] == 0 and state["OOMKilled"] is False and state["Error"] == "",
                     "EXIT_CHANGED")
+            require(self.deadline is None or time.monotonic() < self.deadline, "EXPIRED")
             ops.once(self.site.root/(run.uid+".terminal"),
                      encode([run.uid, cid, "EXIT_0", "RELAYS_OK"]))
         return status

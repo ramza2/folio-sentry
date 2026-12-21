@@ -100,6 +100,12 @@ class MiniPC(DockerSite):
         require(encode(review) == data and review["purpose"] == "MD08_F5D_ONE_WINDOW", "REVIEW")
         return review
 
+    def verify_recovery_pin(self, run):
+        # Revalidate under both locks. No new owner issuance, grant or worker.
+        require(self.review_sha == trusted_pin() and self.review == self.load_review()
+                and self.review["approval"] == run.approval
+                and self.review["owner_sha256"] == run.uid, "RECOVERY_PIN")
+
     def owner_record(self, approval):
         require(trusted_pin() == self.review_sha and self.load_review() == self.review and approval == self.review["approval"],
                 "REVIEW_CHANGED")
@@ -125,7 +131,7 @@ class MiniPC(DockerSite):
 
     @contextmanager
     def local_admin(self):
-        require(ops.ENABLED or tx.TRANSITION_ENABLED, "OFF")
+        require(ops.ENABLED or tx.TRANSITION_ENABLED or ops.recovering(site=self), "OFF")
         import psycopg
         # Only a separately provisioned local socket. No TCP, dotenv or password fallback.
         require(not any(k.startswith("PG") for k in os.environ), "PG_ENV")
@@ -192,7 +198,10 @@ class MiniPC(DockerSite):
         require(sample["state"] == self.review["state_digest"] and
                 fingerprint(sample["rows"]) == self.review["rows_digest"] and
                 len(sample["ledger"]["times"]) < 40, "REVIEW_STATE")
-        ops.once(self.root/(run.uid+".before"), encode(sample))
+        path = self.root/(run.uid+".before")
+        payload = encode(sample)
+        ops.once(path, payload)
+        require(ops.read(path, limit=32768) == payload, "BASELINE_READBACK")
 
     def create_worker(self, run, deadline):
         self.deadline = deadline
@@ -322,7 +331,7 @@ def verify_peer(address, source, ca, leaf):
 
 def supervise_reviewed(review_sha, *, recover=False):
     """Exact reviewed document, or the retained pending document for recovery."""
-    require(ops.ENABLED, "F5D_OFF")
+    require(type(recover) is bool and (ops.ENABLED or recover), "F5D_OFF")
     from .md08_f5d_host import SupervisorHost
     site = MiniPC(review_sha)
     raw = (ops.read(site.root/"pending.json") if recover
@@ -357,9 +366,22 @@ class MaintenanceSite(tx.ConfigFiles):
 
     def quiet(self):
         from .md08_f5d_host import system_schedule
-        ops.quiet(*system_schedule(), time.time())
-        return (self.machine.priority_clear() and self.review["expires"] > time.time()
-                and self.machine.review_sha == trusted_pin())
+        units, jobs = system_schedule()
+        require(self.machine.priority_clear() and self.machine.review_sha == trusted_pin()
+                and self.machine.load_review() == self.machine.review, "MAINTENANCE_DRIFT")
+        now = time.time()
+        ops.quiet(units, jobs, now)
+        return type(self.review["expires"]) is int and self.review["expires"] > now
+
+    def _guard_change(self, expected):
+        require(getattr(self, "_active", False) and tx.TRANSITION_ENABLED, "NO_MAINTENANCE")
+        require(not os.path.lexists(self.machine.root/"pending.json"), "PENDING")
+        require(self.quiet(), "NOT_QUIET")
+        super()._guard_change(expected)
+
+    def compare_replace_reload(self, old, new):
+        require(getattr(self, "_active", False) and new == self._target, "TRANSITION_TARGET")
+        return super().compare_replace_reload(old, new)
 
     @contextmanager
     def maintenance(self, plan, reverse):
@@ -380,7 +402,13 @@ class MaintenanceSite(tx.ConfigFiles):
             require(self.quiet(), "PRIORITY")
             self.transition_started = time.time()
             ops.once(root/("transition-"+self.machine.review_sha), action.encode())
-            yield
+            self._target = plan.before if reverse else plan.candidate()
+            self._active = True
+            try:
+                yield
+            finally:
+                self._active = False
+                self._target = None
 
     def verify_certificate_and_source(self, plan):
         raw = pinned(self.machine.config/"server.crt", plan.certificate_digest)
@@ -392,9 +420,10 @@ class MaintenanceSite(tx.ConfigFiles):
             return sock.getsockname()[0] == plan.source == self.machine.review["source"]
 
     def reload_pg(self):
-        require(tx.TRANSITION_ENABLED, "TRANSITION_OFF")
+        require(tx.TRANSITION_ENABLED and getattr(self, "_active", False), "TRANSITION_OFF")
         with self.local_admin() as db:
             before = db.execute("SELECT pg_conf_load_time()").fetchone()[0]
+            self._guard_change(self._target)
             require(db.execute("SELECT pg_reload_conf()").fetchone() == (True,), "RELOAD")
             deadline = time.monotonic()+5
             while time.monotonic() < deadline:

@@ -121,6 +121,10 @@ def rollback_config_only(site: Site, plan: Plan):
         # HBA is swapped first in either direction. Accept only exact reviewed pairs.
         variants = (target, Config(target.hba, plan.before.tls), Config(plan.before.hba, target.tls))
         matches = [config for config in variants if site.config_matches(config) is True]
+        # An interrupted reverse operation may have restored both files but
+        # never reached reload. A fresh rollback authorization is still required.
+        if not matches and site.config_matches(plan.before) is True:
+            matches.append(plan.before)
         require(len(matches) == 1, "CONFIG_DRIFT")
         require(site.compare_replace_reload(matches[0], plan.before), "TLS_REVERT")
         require(site.probe_new_connections(plan.before), "ROLLBACK_PROBE")
@@ -146,7 +150,8 @@ def lease(db, run, password):
 
 
 def revoke(db, run):
-    require(TRANSITION_ENABLED, "TRANSITION_OFF")
+    from .md08_f5d_ops import recovering
+    require(recovering(run=run) if recovering() else TRANSITION_ENABLED, "TRANSITION_OFF")
     with db.transaction():
         _admin(db)
         rows = db.execute("""SELECT approval_id,job_id::text,attempt_id::text,instrument_key,
@@ -198,7 +203,10 @@ class ConfigFiles:
         return (self.hba != self.fragment and self._read(self.hba)[0] == config.hba
                 and self._read(self.fragment)[0] == config.tls)
 
-    def _swap(self, path, old, new):
+    def _guard_change(self, expected):
+        require(TRANSITION_ENABLED and self.config_matches(expected), "CONFIG_DRIFT")
+
+    def _swap(self, path, old, new, expected):
         import os
         import tempfile
         from pathlib import Path
@@ -212,6 +220,7 @@ class ConfigFiles:
         try:
             require(os.write(fd, new) == len(new), "CONFIG_WRITE")
             os.fsync(fd)
+            self._guard_change(expected)
             current, info = self._read(path)
             require(current == old and os.path.samestat(info, before)
                     and os.path.samestat(identity, tmp.lstat()), "CONFIG_RACE")
@@ -224,6 +233,7 @@ class ConfigFiles:
 
     def compare_replace_reload(self, old, new):
         require(TRANSITION_ENABLED and self.config_matches(old), "CONFIG_DRIFT")
-        self._swap(self.hba, old.hba, new.hba)
-        self._swap(self.fragment, old.tls, new.tls)
-        return self.config_matches(new) and self.reload() is True
+        self._swap(self.hba, old.hba, new.hba, old)
+        self._swap(self.fragment, old.tls, new.tls, Config(new.hba, old.tls))
+        self._guard_change(new)
+        return self.reload() is True

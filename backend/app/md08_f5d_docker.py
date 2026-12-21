@@ -1,6 +1,7 @@
 """Local Docker transport for a separately provisioned F5D worker image."""
 import json
 import os
+import stat
 import subprocess
 import time
 
@@ -9,7 +10,24 @@ from .md08_f5d_transition import require
 
 
 def command(*args):
-    require(ops.ENABLED, "F5D_OFF")
+    require(ops.ENABLED and not ops.recovering(), "F5D_OFF")
+    return _local(*args)
+
+
+def _local(*args, recovery_site=None, run=None, cid=None):
+    if ops.recovering():
+        require(recovery_site is not None and ops.recovering(site=recovery_site, run=run, cid=cid),
+                "RECOVERY_TARGET")
+        if run is None:
+            require(ops.hex64(cid) and args in (("ps", "-aq", "--no-trunc"),
+                    ("inspect", "--type=container", cid)), "RECOVERY_INSPECT")
+        elif cid is None:
+            require(args == ("ps", "-aq", "--no-trunc", "--filter",
+                             "label=folio.md08.f5d="+run.uid), "RECOVERY_LIST")
+        else:
+            require(args == ("rm", "--force", cid), "RECOVERY_REMOVE")
+    else:
+        require(ops.ENABLED and recovery_site is None, "F5D_OFF")
     result = subprocess.run(["/usr/bin/docker", "--host", "unix:///var/run/docker.sock", *args],
                             timeout=4, capture_output=True, text=True, env={"LC_ALL": "C",
                             "PATH": "/usr/bin:/bin", "HOME": "/nonexistent"})
@@ -63,18 +81,28 @@ class DockerSite:
         return command(*create_args(run, self.worker_plan(run), self.directory(run),
                                     ENV_HOST_DEADLINE_MONOTONIC, deadline))
 
+    def _cleanup_transport(self, *, run=None, cid=None):
+        if not ops.recovering():
+            return command
+        require(ops.recovering(site=self, run=run, cid=cid), "RECOVERY_TARGET")
+
+        def cleanup_only(*args):
+            return _local(*args, recovery_site=self, run=run, cid=cid)
+        return cleanup_only
+
     def inspect_full_id(self, cid):
         require(ops.hex64(cid), "CID")
-        ids = command("ps", "-aq", "--no-trunc").splitlines()
+        execute = self._cleanup_transport(cid=cid)
+        ids = execute("ps", "-aq", "--no-trunc").splitlines()
         require(all(map(ops.hex64, ids)), "LIST")
         if cid not in ids:
             return None
-        obj, = json.loads(command("inspect", "--type=container", cid))
+        obj, = json.loads(execute("inspect", "--type=container", cid))
         require(obj["Id"] == cid, "CID")
         return obj
 
     def absent(self, run):
-        return not command("ps", "-aq", "--no-trunc", "--filter", "label=folio.md08.f5d="+run.uid)
+        return not self._cleanup_transport(run=run)("ps", "-aq", "--no-trunc", "--filter", "label=folio.md08.f5d="+run.uid)
 
     def start_exact(self, cid):
         require(ops.hex64(cid), "CID")
@@ -90,7 +118,7 @@ class DockerSite:
 
     def kill_remove_full_id(self, run, cid):
         ops.owned(run, cid, self.inspect_full_id(cid))
-        command("rm", "--force", cid)
+        self._cleanup_transport(run=run, cid=cid)("rm", "--force", cid)
         require(self.inspect_full_id(cid) is None, "REMOVE")
 
     def directory(self, run):
@@ -105,14 +133,79 @@ class DockerSite:
                 subprocess.run(["/usr/bin/findmnt", "-n", "-o", "FSTYPE", "-T", str(root.parent)],
                                check=True, timeout=2, text=True, capture_output=True).stdout.strip()
                 == "tmpfs", "TMPFS")
-        root.mkdir(mode=0o700)
-        ops.once(root / "run.json", run.encode())
-        ops.once(root / "writer.secret", secret)
         ca = self.reviewed_ca(run)
         require(ops.digest(ca) == self.ca_sha256, "CA")
-        ops.once(root / "server-ca.crt", ca)
-        self.pin_resources(run, root)
+        return self._stage(run, root, secret, ca)
+
+    def _record(self, run, name):
+        return self.root / (run.uid+".tmpfs-"+name)
+
+    def _stage(self, run, root, secret, ca):
+        require(ops.ENABLED and not ops.recovering(), "F5D_OFF")
+        root.mkdir(mode=0o700)
+        directory = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(directory)
+            ops.private(info, True)
+            ops.once(self._record(run, "root"), stamp(run, ".", info))
+            for name, data in (("run.json", run.encode()), ("server-ca.crt", ca),
+                               ("writer.secret", secret)):
+                # An interrupted write has no pathname. Publish an already
+                # journaled inode using linkat without replacing any entry.
+                fd = os.open(".", os.O_WRONLY | os.O_TMPFILE, 0o600, dir_fd=directory)
+                try:
+                    require(os.write(fd, data) == len(data), "SHORT_WRITE")
+                    os.fsync(fd)
+                    ops.once(self._record(run, name), stamp(run, name, os.fstat(fd), data))
+                    os.link("/proc/self/fd/"+str(fd), name, dst_dir_fd=directory,
+                            follow_symlinks=True)
+                    os.fsync(directory)
+                finally:
+                    os.close(fd)
+            require(os.path.samestat(info, root.lstat()), "RESOURCE_DRIFT")
+        finally:
+            os.close(directory)
         return root
+
+    def record_socket(self, run, path):
+        require(ops.ENABLED and path.parent == self.directory(run) and
+                path.name in SOCKETS, "RELAY_PATH")
+        info = path.lstat()
+        socket_owner(info)
+        ops.once(self._record(run, path.name), stamp(run, path.name, info))
+
+    def _clear_staged(self, run, root, info):
+        require(ops.read(self._record(run, "root")) == stamp(run, ".", info), "ROOT_OWNER")
+        directory = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            require(os.path.samestat(info, os.fstat(directory)), "ROOT_DRIFT")
+            entries = os.listdir(directory)
+            require(set(entries) <= SOCKETS | {"writer.secret", "run.json", "server-ca.crt"},
+                    "UNKNOWN_RESOURCE")
+            def verify(name):
+                item = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                if name in SOCKETS:
+                    socket_owner(item)
+                    data = None
+                else:
+                    ops.private(item)
+                    data = ops.read(root/name, limit=65536)
+                require(ops.read(self._record(run, name)) == stamp(run, name, item, data),
+                        "RESOURCE_REPLACED")
+                return item
+
+            verified = {name: verify(name) for name in entries}
+            for name in sorted(entries, key=lambda n: n != "writer.secret"):
+                require(os.path.samestat(info, root.lstat()) and
+                        os.path.samestat(verified[name], verify(name)), "RESOURCE_DRIFT")
+                os.unlink(name, dir_fd=directory)
+            os.fsync(directory)
+            require(os.path.samestat(info, root.lstat()), "ROOT_DRIFT")
+            root.rmdir()
+            ops.sync(root.parent)
+            return True
+        finally:
+            os.close(directory)
 
     def pin_resources(self, run, root):
         require(ops.ENABLED, "F5D_OFF")
@@ -124,13 +217,16 @@ class DockerSite:
         ops.once(root/"manifest", json.dumps(manifest, sort_keys=True).encode())
 
     def clear_verified_tmpfs(self, run):
-        require(ops.ENABLED, "F5D_OFF")
+        require((ops.ENABLED and not ops.recovering()) or ops.recovering(site=self, run=run), "F5D_OFF")
         root = self.directory(run)
         if not os.path.lexists(root):
             return True
         require(root.resolve(strict=True) == root and self.absent(run), "RESOURCE")
         info = root.lstat()
         ops.private(info, True)
+        if hasattr(self, "root") and os.path.lexists(self._record(run, "root")):
+            return self._clear_staged(run, root, info)
+        # Legacy R1 directories require their complete original manifest.
         require(ops.read(root/"run.json") == run.encode(), "OWNER")
         manifest = json.loads(ops.read(root/"manifest"))
         require(manifest["binding"] == run.uid and manifest["."] == [info.st_dev, info.st_ino],
@@ -154,3 +250,19 @@ class DockerSite:
         root.rmdir()
         ops.sync(root.parent)
         return True
+
+
+SOCKETS = {"kis.sock", ".s.PGSQL.5432"}
+
+
+def socket_owner(info):
+    require(info.st_mode == stat.S_IFSOCK | 0o600 and info.st_uid == os.geteuid()
+            and info.st_nlink == 1, "RELAY_OWNER")
+
+
+def stamp(run, name, info, data=None):
+    # Socket ctime distinguishes inode reuse. Directory ctime changes on unlink.
+    value = info.st_ctime_ns if name in SOCKETS else None
+    if data is not None:
+        value = ops.digest(data)
+    return json.dumps([run.uid, name, info.st_dev, info.st_ino, value]).encode()
