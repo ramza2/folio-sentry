@@ -85,7 +85,8 @@ def _digest(data):
 
 
 def _canonical(value):
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True, allow_nan=False).encode()
 
 
 def _hex(value):
@@ -222,9 +223,14 @@ def mount_review(data):
     _keys(meta, ("Name", "Driver", "Scope", "HasOptions", "Project", "Volume", "Mountpoint"))
     origin = prep.verify_pgdata_volume(old, meta, str(_path(data["docker_root"])))
     require(origin == prep.verify_pgdata_volume(new, meta, data["docker_root"]), "PGDATA_ORIGIN")
-    require(len(before) == 2 and any(m["Type"] == "bind" and m["RW"] is False
-            and m["Destination"] == "/run/secrets/folio_db_password" for m in before),
+    secrets = [m for m in before if m["Destination"] == "/run/secrets/folio_db_password"]
+    require(len(before) == 2 and len(secrets) == 1
+            and secrets[0]["Type"] == "bind" and secrets[0]["RW"] is False,
             "BASELINE_MOUNTS")
+    # Unchanged but contradictory metadata is not a safe baseline. Docker
+    # may omit Mode or report empty; explicit Mode must be exactly RO.
+    # Existing exact delta comparison also binds this record in the candidate.
+    require(secrets[0].get("Mode", "") in ("", "ro"), "BASELINE_SECRET_MODE")
     proposed = list(prep.layout())
     targets = {m["Destination"] for m in proposed}
     legacy = [m for m in after if m["Destination"] not in targets]
@@ -432,7 +438,14 @@ def _json(raw):
         return result
     def invalid(_):
         raise tx.Hold("JSON_NONFINITE")
-    return json.loads(raw.decode("utf-8"), object_pairs_hook=pairs, parse_constant=invalid)
+    def finite(value):
+        number = float(value)
+        # parse_constant does not catch valid JSON exponents that overflow
+        # IEEE-754 (e.g. 1e309), including inside nested Compose fields.
+        require(math.isfinite(number), "JSON_NONFINITE")
+        return number
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=pairs,
+                      parse_constant=invalid, parse_float=finite)
 
 
 def main(argv=None):
@@ -448,7 +461,7 @@ def main(argv=None):
             output = {"mount-review": mount_review, "config-review": config_review,
                       "recovery-review": recovery_review, "candidate-bundle": candidate_bundle,
                       "compose-review": compose_review, "probe-review": probe_review}[args.mode](_json(raw))
-        print(json.dumps(output, sort_keys=True, indent=2))
+        print(json.dumps(output, sort_keys=True, indent=2, allow_nan=False))
     except tx.Hold as exc:
         code = str(exc)
         print(json.dumps(dict(_hold(), status="INPUT_HOLD",
