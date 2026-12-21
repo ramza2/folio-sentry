@@ -98,3 +98,31 @@ PREFLIGHT 통과 후 부분 교체이면 설정 전용 원복을 검토한다. �
 reload 및 새 연결이 확인되기 전에는 종결하지 않는다. 미상 조합은 HOLD다. 원복마다 별도
 검토와 승인이 필요하다. ACL 변경과 원복은 기존 F5D 함수를 사용한다. 새 승인이나 자동
 재실행은 없다. 전환 원복과 최초 디렉터리·Compose 구성의 원복은 별도 범위다.
+
+## F5F-R2 (D02-R1) 기존 데이터 볼륨 검증
+
+compose.production.yml 및 scripts/deploy.sh의 운영 프로젝트 계약에 따라 named volume은
+기존 foliosentry-prod_pgdata 하나만 인정한다. 대상은 /var/lib/postgresql/data, RW true,
+Driver local이다. 나머지 named volume은 RO·RW와 무관하게 거부한다. 데이터 볼륨에
+중첩된 대상, 원본과 상하위 원본을 다시 마운트하는 경우, 명시적 volume subpath 및
+별도 driver 옵션도 거부한다.
+
+inspect_database에서 같은 로컬 Docker 소켓으로 고정 이름에 대한 volume inspect와
+DockerRootDir 조회를 수행한다. 실제 daemon Mountpoint, container Source, root 아래
+volumes/foliosentry-prod_pgdata/_data가 일치해야 한다. driver local, scope local,
+Compose 프로젝트 foliosentry-prod/볼륨 pgdata 라벨, 옵션 없음이 전부 필요하다.
+local driver의 bind·NFS 등의 옵션을 허용하지 않으며 옵션 내용(비밀 포함 가능)은
+출력하거나 수집하지 않고 존재 여부만 검사한다.
+
+호스트의 읽기 전용 /proc/self/mountinfo에서 장치·마운트 root와 경로를 대조해
+bind 별칭 및 PGDATA 하위의 추가 마운트를 검사한다. 접근 가능한 경우 inode·상하위
+경로도 교차 검증한다. 기본 local 볼륨의 Docker root 전용 디렉터리에는 ramza의
+접근 권한이 없을 수 있으므로, 위 검증을 통과한 경우에만 데이터 디렉터리 내부를
+읽지 않고 인정한다. 비표준 root/driver/옵션, 해석 불가능하거나 중복된 실제 경로 및
+구성 불일치는 HOLD다. Docker daemon의 내부 namespace에 대한 이 검사 범위는
+daemon 메타데이터에 의존하며, 호스트 mountinfo는 현재 검사자 namespace를 관측한다.
+실제 MiniPC의 기본 볼륨 메타데이터와 경로는 기존 준비 단계에서 확인해야 한다.
+
+F5F-R1 127개 PASS 및 기존 HOLD 이력을 유지한다. 합성 metadata/inode/mountinfo
+회귀 테스트는 Docker daemon 및 PGDATA를 실제 접근하거나 생성·삭제하지 않는다.
+Docker 볼륨·Compose·운영 상태·활성화 및 승인 변경은 없다.

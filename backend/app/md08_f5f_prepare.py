@@ -1,5 +1,6 @@
 """MiniPC preparation. Pure plans and local observations only. No apply CLI."""
 from pathlib import Path
+import json
 from importlib.metadata import version
 import os
 import re
@@ -21,6 +22,8 @@ HBA = CONFIG / "pg_hba.conf"
 TLS = CONFIG / "md08-tls.conf"
 CERTS = Path("/run/folio-sentry/pg-certs")
 DB_IMAGE = "sha256:526f86d93c6ea08fd3f1fe5605650cacc781b2c6013169a0ad8f42c7d3d84f32"
+PGDATA_NAME = "foliosentry-prod_pgdata"
+PGDATA_TARGET = "/var/lib/postgresql/data"
 MOUNTS = ((SOCKET, "/var/run/postgresql"), (CONFIG, str(CONFIG)), (CERTS, "/run/md08-tls"))
 GAPS = ("SYSTEM_PYTHON_PSYCOPG SYSTEM_PYTHON_SQLALCHEMY MD06_PROJECTION_DIR "
         "REVIEW_ANCHOR REVIEW_DIR REVIEW_METADATA EVIDENCE_METADATA PROBE_RECEIPT_METADATA "
@@ -66,6 +69,10 @@ def docker_map(obj, cid, address):
                    overlap(dst, target) or overlap(src, source) or overlap(real, source)]
         require(len(matches) == 1 and
                 all(matches[0].get(k) == v for k, v in expected.items()), "DIRECTORY_BIND")
+    # Synthetic layout fixtures may omit PGDATA, but no supplied named
+    # volume may be foreign. The live inspection requires exactly one.
+    if any(m.get("Type") == "volume" for m in obj["Mounts"]):
+        pgdata_mount(obj["Mounts"])
     return fingerprint([cid, address, obj["Mounts"]])
 
 
@@ -188,28 +195,156 @@ def prerequisites(machine, run):
     ops.quiet(units, jobs, time.time())
 
 
+def _mount_path(value):
+    require(isinstance(value, str) and value.startswith("/")
+            and str(Path(value)) == value and ".." not in Path(value).parts,
+            "VOLUME_PATH")
+    return Path(value)
+
+
+def _overlap(a, b):
+    return a == b or a in b.parents or b in a.parents
+
+
+def pgdata_mount(mounts):
+    """The deployed Compose contract has exactly one named volume."""
+    require(all(m.get("Type") in ("bind", "volume") for m in mounts), "MOUNT_TYPE")
+    volumes = [m for m in mounts if m.get("Type") == "volume"]
+    require(len(volumes) == 1, "PGDATA_VOLUME_COUNT")
+    volume = volumes[0]
+    require(volume.get("Name") == PGDATA_NAME and volume.get("Driver") == "local"
+            and volume.get("Destination") == PGDATA_TARGET and volume.get("RW") is True
+            and volume.get("Mode", "") in ("", "rw")
+            and not volume.get("SubPath") and not volume.get("Subpath"), "PGDATA_MOUNT")
+    source = _mount_path(volume.get("Source"))
+    for other in mounts:
+        if other is volume:
+            continue
+        require(not _overlap(_mount_path(other.get("Destination")), Path(PGDATA_TARGET))
+                and not _overlap(_mount_path(other.get("Source")), source)
+                and not _overlap(_mount_path(other.get("Source")).resolve(), source.resolve()),
+                "PGDATA_OVERLAP")
+    return volume
+
+
+def verify_pgdata_volume(mount, metadata, root):
+    """Default local volume only. No raw options or volume credentials are read."""
+    root = _mount_path(root)
+    require(root.resolve() == root and root != Path("/"), "DOCKER_ROOT")
+    expected = root/"volumes"/PGDATA_NAME/"_data"
+    require(metadata.get("Name") == PGDATA_NAME and metadata.get("Driver") == "local"
+            and metadata.get("Scope") == "local" and metadata.get("HasOptions") is False
+            and metadata.get("Project") == "foliosentry-prod"
+            and metadata.get("Volume") == "pgdata", "PGDATA_VOLUME_METADATA")
+    require(_mount_path(metadata.get("Mountpoint")) == expected
+            and _mount_path(mount.get("Source")) == expected
+            and expected.resolve() == expected, "PGDATA_ORIGIN")
+    return expected
+
+
+def _mountinfo_path(raw):
+    # Kernel mountinfo escapes spaces, tabs, newlines and backslashes.
+    decoded = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), raw)
+    return _mount_path(decoded)
+
+
+def parse_mountinfo(raw):
+    """Resolve mount origins using visible host mountinfo without reading PGDATA."""
+    require(isinstance(raw, str) and 0 < len(raw) <= 1048576, "MOUNTINFO_SIZE")
+    entries = []
+    for line in raw.splitlines():
+        head, separator, tail = line.partition(" - ")
+        fields = head.split(" ")
+        require(bool(separator) and len(fields) >= 6 and len(tail.split()) >= 3
+                and bool(re.fullmatch(r"[0-9]+:[0-9]+", fields[2])), "MOUNTINFO_FORMAT")
+        entries.append((fields[2], _mountinfo_path(fields[3]), _mountinfo_path(fields[4])))
+    require(any(target == Path("/") for _, _, target in entries), "MOUNTINFO_ROOT")
+    return entries
+
+
+def mount_origin(path, entries):
+    candidates = [(dev, root, target) for dev, root, target in entries
+                  if target == path or target in path.parents]
+    require(bool(candidates), "MOUNTINFO_ORIGIN")
+    longest = max(len(target.parts) for _, _, target in candidates)
+    selected = [entry for entry in candidates if len(entry[2].parts) == longest]
+    require(len(selected) == 1, "MOUNTINFO_AMBIGUOUS")
+    dev, root, target = selected[0]
+    return dev, root/path.relative_to(target)
+
+
+def verify_volume_origin(mounts, origin, entries):
+    """Catch visible bind aliases, including roots hidden by Docker directory modes."""
+    require(not any(origin == target or origin in target.parents
+                    for _, _, target in entries), "PGDATA_OVERSHADOWED")
+    volume_dev, volume_path = mount_origin(origin, entries)
+    for mount in mounts:
+        if mount["Type"] == "volume":
+            continue  # exactly one validated default-local PGDATA, never another volume
+        source = _mount_path(mount["Source"]).resolve(strict=True)
+        dev, path = mount_origin(source, entries)
+        require(dev != volume_dev or not _overlap(path, volume_path), "PGDATA_HOST_ALIAS")
+    # A protected source nested under the Docker origin is unsafe even if its
+    # current mount hides the original filesystem directory.
+    require(all(not _overlap(src, origin) for src, _ in MOUNTS), "PGDATA_MANAGED_OVERLAP")
+
+
+def _docker_json(*args):
+    require((ops.ENABLED or tx.TRANSITION_ENABLED) and not ops.recovering(), "OFF")
+    out = subprocess.run(["/usr/bin/docker", "--host", "unix:///var/run/docker.sock", *args],
+                         env={"LC_ALL": "C", "HOME": "/nonexistent", "DOCKER_CONFIG": "/nonexistent"},
+                         stdin=subprocess.DEVNULL, timeout=4, capture_output=True, check=True)
+    require(len(out.stdout) <= 65536, "INSPECT_SIZE")
+    return json.loads(out.stdout)
+
+
 def inspect_database(machine):
-    """Fetch only selected metadata from the local engine. Never exec into the DB."""
+    """Local, read-only container and volume metadata; no DB files or secrets."""
     require((ops.ENABLED or tx.TRANSITION_ENABLED) and not ops.recovering(), "OFF")
     cid = machine.review["db_cid"]
     require(ops.hex64(cid), "DB_CID")
     fmt = ('{"Id":{{json .Id}},"Image":{{json .Image}},"Config":{"Labels":{{json .Config.Labels}}},'
            '"State":{"Running":{{json .State.Running}},"Health":{"Status":{{json .State.Health.Status}}}},'
-           '"NetworkSettings":{"Networks":{{json .NetworkSettings.Networks}}},"Mounts":{{json .Mounts}}}')
-    import json
-    out = subprocess.run(["/usr/bin/docker", "--host", "unix:///var/run/docker.sock",
-                          "inspect", "--type=container", "--format", fmt, cid],
-                         env={"LC_ALL": "C", "HOME": "/nonexistent", "DOCKER_CONFIG": "/nonexistent"},
-                         stdin=subprocess.DEVNULL, timeout=4, capture_output=True, check=True)
-    require(len(out.stdout) <= 65536, "INSPECT_SIZE")
-    obj = json.loads(out.stdout)
+           '"NetworkSettings":{"Networks":{{json .NetworkSettings.Networks}}},"Mounts":{{json .Mounts}},'
+           '"ExplicitMounts":{{json .HostConfig.Mounts}}}')
+    obj = _docker_json("inspect", "--type=container", "--format", fmt, cid)
     result = docker_map(obj, cid, machine.db_ip)
-    verify_host_bind_identity(obj["Mounts"])
-    return result
+    mount = pgdata_mount(obj["Mounts"])
+    # Reject volume subpaths and alternate explicit mount targets.
+    explicit = obj["ExplicitMounts"]
+    require(explicit is None or type(explicit) is list, "MOUNT_OPTIONS")
+    volume_specs = [item for item in explicit or [] if item.get("Type") == "volume"]
+    require(len(volume_specs) <= 1, "PGDATA_EXPLICIT_COUNT")
+    for item in volume_specs:
+        raw_options = item.get("VolumeOptions")
+        require(raw_options is None or type(raw_options) is dict, "PGDATA_EXPLICIT_OPTIONS")
+        options = raw_options or {}
+        require(item.get("Source") == PGDATA_NAME and item.get("Target") == PGDATA_TARGET
+                and item.get("ReadOnly", False) is False
+                and set(options) <= {"NoCopy", "Subpath", "Labels", "DriverConfig"}
+                and options.get("NoCopy", False) is False
+                and options.get("Subpath", "") == ""
+                and options.get("Labels") in (None, {})
+                and options.get("DriverConfig") is None, "PGDATA_EXPLICIT_OPTIONS")
+    # Only query the fixed known name. Project/volume labels are selected, and
+    # arbitrary driver options are reduced to a boolean (may contain secrets).
+    volfmt = ('{"Name":{{json .Name}},"Driver":{{json .Driver}},"Scope":{{json .Scope}},'
+              '"Mountpoint":{{json .Mountpoint}},"HasOptions":{{if .Options}}true{{else}}false{{end}},'
+              '"Project":{{json (index .Labels "com.docker.compose.project")}},'
+              '"Volume":{{json (index .Labels "com.docker.compose.volume")}}}')
+    metadata = _docker_json("volume", "inspect", "--format", volfmt, PGDATA_NAME)
+    root = _docker_json("info", "--format", "{{json .DockerRootDir}}")
+    origin = verify_pgdata_volume(mount, metadata, root)
+    with open("/proc/self/mountinfo", "rt", encoding="utf-8") as stream:
+        entries = parse_mountinfo(stream.read(1048577))
+    verify_volume_origin(obj["Mounts"], origin, entries)
+    verify_host_bind_identity(obj["Mounts"], verified_volume=origin)
+    dev, path = mount_origin(origin, entries)
+    return fingerprint([result, metadata, root, dev, str(path)])
 
 
-def verify_host_bind_identity(mounts):
-    """Detect resolved and same-inode parent/child aliases of managed binds."""
+def verify_host_bind_identity(mounts, *, verified_volume=None):
+    """Detect resolved and same-inode parent/child aliases of managed sources."""
     def ancestry(path):
         return tuple((st.st_dev, st.st_ino) for st in
                      (p.stat() for p in (path, *path.parents)))
@@ -218,13 +353,34 @@ def verify_host_bind_identity(mounts):
         require(src.resolve(strict=True) == src and src.is_dir(), "HOST_BIND_SOURCE")
         protected[str(src)] = ancestry(src)
     require(len({chain[0] for chain in protected.values()}) == len(MOUNTS), "HOST_BIND_ALIAS")
+    volume_chain = None
+    if verified_volume is not None:
+        # If the root-only directory is visible, corroborate mountinfo with
+        # inode ancestry. PermissionError does not require chmod or sudo.
+        try:
+            volume_chain = ancestry(verified_volume)
+        except PermissionError:
+            pass
     for mount in mounts:
-        if mount["Type"] != "bind":
-            continue
-        source = mount["Source"]
-        if source in protected:
-            continue  # docker_map already established exactly one matching target.
-        chain = ancestry(Path(source).resolve(strict=True))
+        if mount["Type"] == "volume":
+            require(verified_volume is not None and mount.get("Name") == PGDATA_NAME
+                    and mount.get("Destination") == PGDATA_TARGET
+                    and mount.get("Source") == str(verified_volume)
+                    and mount.get("RW") is True and mount.get("Driver") == "local", "UNVERIFIED_VOLUME")
+            # Root-owned Docker data is normally not traversable by ramza.
+            # Its origin was checked by the daemon contract and mountinfo.
+            if volume_chain is None:
+                continue
+            chain = volume_chain
+        else:
+            require(mount["Type"] == "bind", "MOUNT_TYPE")
+            source = mount["Source"]
+            chain = protected.get(source) or ancestry(Path(source).resolve(strict=True))
+            if volume_chain is not None:
+                require(chain[0] not in volume_chain and volume_chain[0] not in chain,
+                        "PGDATA_INODE_ALIAS")
+            if source in protected:
+                continue  # docker_map already established exactly one matching target.
         require(all(chain[0] not in other and other[0] not in chain
                     for other in protected.values()), "HOST_BIND_ALIAS")
 

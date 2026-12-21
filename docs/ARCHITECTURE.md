@@ -116,3 +116,7 @@ F5F-R1은 서비스 연결 영수증과 실행별 Writer 검사를 분리한다.
 커밋되어야 Writer 검사에 진입하며 실패는 기존 Pending 회수 경로로 전달한다.
 검토된 HBA/TLS 파일 쌍·ACL의 종류별 원복 조건을 승인 소비 전에 대조하고
 독립 검사 결과를 HBA/TLS 내용과 실제 reload 세대·검토 challenge에 결합한다.
+
+F5F-R2는 DB의 기존 Compose 데이터 볼륨 foliosentry-prod_pgdata를 기본 local driver,
+옵션 없음 및 정확한 Docker root/원본/대상으로 제한한다. 그 밖의 named volume이나
+관리 경로의 RW 별칭을 차단하고 root 전용 데이터 볼륨은 읽지 않는다.
