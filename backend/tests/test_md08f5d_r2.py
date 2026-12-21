@@ -213,12 +213,44 @@ class FailureTests(unittest.TestCase):
         self.assertEqual(list(self.root.iterdir()),[path])
         self.assertEqual(o.read(path),b"partial")
 
+    def test_writer_failure_contains_before_any_relay_or_worker(self):
+        self.machine.db_ip, self.machine.kis_ip = "192.0.2.1", "192.0.2.2"
+        self.machine.stage_private_tmpfs = Mock(return_value=self.directory)
+        self.machine.review["acl_digest"] = "d"*64
+        self.machine.catalog_digest = Mock(return_value="d"*64)
+        self.machine.check_loaded = Mock()
+        self.machine.create_worker = Mock()
+        self.machine.clear_verified_tmpfs = Mock(return_value=True)
+        leased = []
+        def fail_probe(*args):
+            self.assertEqual(leased,[self.r])
+            self.assertEqual(o.read(self.pending),self.r.encode())
+            raise tx.Hold("WRITER_TLS")
+        self.machine.verify_writer = Mock(side_effect=fail_probe)
+        with patch.object(o,"ENABLED",True),patch.object(tx,"TRANSITION_ENABLED",True), \
+                patch.object(host,"lease",side_effect=lambda db,run,secret:leased.append(run)), \
+                patch.object(host,"FixedRelay") as relay, self.assertRaisesRegex(tx.Hold,"WRITER_TLS"):
+            o._supervise(self.root,self.h,self.r)
+        relay.assert_not_called()
+        self.machine.create_worker.assert_not_called()
+        self.machine.start_exact.assert_not_called()
+        self.machine.clear_verified_tmpfs.assert_called_once_with(self.r)
+        self.assertIn("ALTER ROLE folio_md08_writer NOLOGIN PASSWORD NULL",
+                      [c.args[0] for c in self.db.execute.call_args_list])
+        self.assertEqual(o.read(self.root/self.r.approval),self.r.encode())
+        self.assertEqual(o.read(self.root/self.r.attempt),self.r.encode())
+        self.assertEqual(o.read(self.pending),self.r.encode())
+        with patch.object(o,"ENABLED",True),self.assertRaisesRegex(tx.Hold,"PENDING"):
+            o._supervise(self.root,self.h,self.r)
+        self.machine.verify_writer.assert_called_once()
+
     def test_shared_deadline_and_no_reset(self):
         self.machine.db_ip, self.machine.kis_ip = "192.0.2.1", "192.0.2.2"
         self.machine.stage_private_tmpfs = Mock(return_value=self.directory)
         self.machine.review["acl_digest"] = "d"*64
         self.machine.catalog_digest = Mock(return_value="d"*64)
         self.machine.check_loaded = Mock()
+        self.machine.verify_writer = Mock(return_value=True)
         self.machine.record_socket = Mock()
         deadline = time.monotonic()+13
         with patch.object(o,"ENABLED",True),patch.object(host,"lease"), \

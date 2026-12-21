@@ -104,3 +104,19 @@ AI News Explainer (later): optional external ModelOps Gateway API
 F5D-R2에서 신규 실행과 기존 Pending의 회수 권한을 분리했다. 회수 권한은 공용 잠금 내부에서
 동일 실행의 검토값·소진 기록·Pending이 일치할 때만 유효하다. 임시 자격은 호스트 원장에
 소유권을 먼저 기록한 뒤 공개한다. Supervisor, PID1과 두 Relay는 같은 단조 시계 종료 시각을 쓴다.
+
+### MD08C5-F5F MiniPC 전환 준비
+
+[F5E 증적과 준비 계약](MD08C5F5F_PREPARATION.md). 관리자 소켓은 DB 전용 디렉터리로
+분리하고 원본 데이터 볼륨과 분리된 설정 디렉터리를 사용한다. DB가 읽은 설정 두 개의
+해시를 교체 직전마다 대조한다. 신규 연결의 PID와 시작 시각은 동일 클러스터에서 독립
+검사한다. 기존 운영 경로와 활성화 상수는 OFF로 유지한다.
+
+F5F-R1은 서비스 연결 영수증과 실행별 Writer 검사를 분리한다. 승인 소비 후 자격이
+커밋되어야 Writer 검사에 진입하며 실패는 기존 Pending 회수 경로로 전달한다.
+검토된 HBA/TLS 파일 쌍·ACL의 종류별 원복 조건을 승인 소비 전에 대조하고
+독립 검사 결과를 HBA/TLS 내용과 실제 reload 세대·검토 challenge에 결합한다.
+
+F5F-R2는 DB의 기존 Compose 데이터 볼륨 foliosentry-prod_pgdata를 기본 local driver,
+옵션 없음 및 정확한 Docker root/원본/대상으로 제한한다. 그 밖의 named volume이나
+관리 경로의 RW 별칭을 차단하고 root 전용 데이터 볼륨은 읽지 않는다.

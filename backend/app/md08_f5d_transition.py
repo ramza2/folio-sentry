@@ -62,7 +62,8 @@ class Plan:
 class Site(Protocol):
     """Trusted host boundary. CAS both files under maintenance lock; fsync then reload."""
     def config_matches(self, config): ...
-    def maintenance(self, plan, reverse): ...
+    def guard_acl(self, config): ...
+    def maintenance(self, plan, reverse, *, config_only=False): ...
     def quiet(self): ...
     def verify_certificate_and_source(self, plan): ...
     def compare_replace_reload(self, old, new): ...
@@ -96,7 +97,11 @@ def transition(site: Site, plan: Plan, *, reverse=False):
             _admin(db)
             require(site.quiet(), "NOT_QUIET")
             if reverse:
+                db.execute(REVOKE_GUARD)
                 require(site.catalog_digest(db) == plan.acl_digest, "ACL_DRIFT")
+            else:
+                db.execute(PREFLIGHT)
+            site.guard_acl(target)
             for statement in REMOVE if reverse else INSTALL:
                 db.execute(statement)
             db.execute(PREFLIGHT if reverse else REVOKE_GUARD)
@@ -112,7 +117,7 @@ def rollback_config_only(site: Site, plan: Plan):
     """TLS applied but ACL install did not commit, or ACL rollback already committed."""
     require(TRANSITION_ENABLED, "TRANSITION_OFF")
     target = plan.candidate()
-    with site.maintenance(plan, True):
+    with site.maintenance(plan, True, config_only=True):
         require(site.quiet(), "NOT_QUIET")
         with site.local_admin() as db, db.transaction():
             _admin(db)

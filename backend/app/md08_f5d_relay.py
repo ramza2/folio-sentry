@@ -22,9 +22,12 @@ HTTPS = "kis.sock"
 
 class FixedRelay(SyntheticUnixRelay):
     """Reuse only bounded pump, peer credentials, inode checks and teardown."""
-    def __init__(self, directory, name, address, deadline):
+    def __init__(self, directory, name, address, deadline, *, source=None):
+        self.source = None
         if name == DB:
             self.target = (private_address(address), 5432)
+            require(isinstance(source, str) and source != address, "SOURCE")
+            self.source = private_address(source)
         else:
             ip = IPv4Address(address)
             require(name == HTTPS and ip.is_global and not ip.is_multicast, "KIS_TARGET")
@@ -42,6 +45,9 @@ class FixedRelay(SyntheticUnixRelay):
     def _validate_upstream(self, upstream):
         require(upstream.family == socket.AF_INET and upstream.getpeername() == self.target, "PEER")
 
+        if self.source is not None:
+            require(upstream.getsockname()[0] == self.source, "RELAY_SOURCE")
+
     def serve_one(self):
         require(ops.ENABLED, "F5D_OFF")
 
@@ -49,7 +55,10 @@ class FixedRelay(SyntheticUnixRelay):
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             try:
                 sock.settimeout(min(3, _remaining(deadline)))
+                if self.source is not None:
+                    sock.bind((self.source, 0))
                 sock.connect(self.target)
+                self._validate_upstream(sock)
                 return sock
             except BaseException:
                 sock.close()

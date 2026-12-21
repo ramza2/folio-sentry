@@ -92,11 +92,17 @@ class SupervisorHost:
                 require(self.site.catalog_digest(db) == self.site.review["acl_digest"], "ACL_DRIFT")
                 ops.watchdog(self, run, deadline)
                 lease(db, run, secret)
+        # SQL lease must commit before any positive Writer connection. A failure
+        # propagates into Supervisor._contain, before Docker or either relay.
+        require(self.site.verify_writer(run, directory, secret, deadline,
+                    lambda: ops.watchdog(self, run, deadline)) is True, "WRITER_PROBE")
         require(time.monotonic() < deadline, "EXPIRED")
         pool = ThreadPoolExecutor(max_workers=2)
         self.stack.callback(pool.shutdown, wait=False, cancel_futures=True)
         for name, addr in ((DB, self.site.db_ip), (HTTPS, self.site.kis_ip)):
-            relay = self.stack.enter_context(FixedRelay(directory, name, addr, deadline))
+            relay = self.stack.enter_context(FixedRelay(
+                directory, name, addr, deadline,
+                source=self.site.review.get("source") if name == DB else None))
             self.listeners.append(relay)
             self.site.record_socket(run, relay.path)
         for relay in self.listeners:
