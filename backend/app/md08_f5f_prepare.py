@@ -1,4 +1,5 @@
 """MiniPC preparation. Pure plans and local observations only. No apply CLI."""
+from dataclasses import dataclass
 from pathlib import Path
 import json
 from importlib.metadata import version
@@ -76,8 +77,37 @@ def _db_exec_metadata(cid, *args):
     return p.stdout.decode("ascii")
 
 
-def database_uid(machine, policy):
-    """Corroborate the actual postmaster PID, host UID and namespace mapping."""
+@dataclass(frozen=True)
+class DatabaseGeneration:
+    cid: str
+    image: str
+    pid: int
+    started: str
+    process_start: str
+    host: tuple
+    inside: tuple
+    uidmap: str
+    gidmap: str
+    uid: int
+
+
+@dataclass(frozen=True)
+class ConfigObservation:
+    policy: object
+    generation: DatabaseGeneration
+    volume: str
+    config: tx.Config
+    files: tuple
+
+    @property
+    def binding(self):
+        # Content/inodes can change only at the reviewed CAS boundary; the
+        # database process, mount identity and access policy must not change.
+        return self.policy, self.generation, self.volume
+
+
+def database_generation(machine, policy):
+    """Corroborate and retain the exact postmaster process/namespace generation."""
     from .md08_f5i_access import proc_status, corroborate_uid
     require((ops.ENABLED or tx.TRANSITION_ENABLED) and not ops.recovering(), "OFF")
     cid = machine.review["db_cid"]
@@ -104,29 +134,59 @@ def database_uid(machine, policy):
             and proc_status(_proc_read(prefix+"status")) == host
             and _proc_read(prefix+"uid_map") == uidmap and _proc_read(prefix+"gid_map") == gidmap,
             "DB_PID_DRIFT")
-    return result
+    return DatabaseGeneration(cid, first["image"], pid, first["started"], start,
+                              host, inside, uidmap, gidmap, result)
 
 
-def verify_config_access(machine, *, key=False, inflight=None):
+def sql_postmaster_generation(db, cluster):
+    row = db.execute("""SELECT system_identifier::text,
+        extract(epoch FROM pg_postmaster_start_time())::text
+        FROM pg_control_system()""").fetchone()
+    require(type(row) is tuple and len(row) == 2 and row[0] == cluster
+            and isinstance(row[1], str) and re.fullmatch(r"[1-9][0-9]{0,19}\.[0-9]{6}", row[1])
+            is not None, "DB_SQL_GENERATION")
+    return row
+
+
+def verify_config_access(machine, *, key=False, inflight=None, expected=None):
     """Before approval and every mutation, in addition to the live mount guard."""
-    from .md08_f5i_access import directory_fd, parent_matches, read_file, CONFIG_NAMES
+    from .md08_f5i_access import (directory_fd, parent_matches, read_file,
+                                  file_identity, CONFIG_NAMES)
     policy = config_access_policy(machine)
     # Do not replace or skip the existing PGDATA / RO / daemon checks.
     volume = inspect_database(machine)
-    uid = database_uid(machine, policy)
-    with directory_fd(CONFIG, policy) as fd:
-        # Exact set only. Any abandoned temp/foreign file requires reconciliation.
-        expected = set(CONFIG_NAMES)
-        if inflight is not None:
-            require(type(inflight) is str and re.fullmatch(r"\.md08-[0-9a-f]{32}", inflight) is not None,
-                    "CONFIG_TEMP_NAME")
-            expected.add(inflight)
-        require(set(os.listdir(fd)) == expected, "CONFIG_DIRECTORY_SET")
-        for name in sorted(expected):
-            raw, _ = read_file(fd, name, policy)
-            if name == "postgresql.conf":
-                require(raw == startup_wrapper(), "STARTUP_WRAPPER_DRIFT")
-        parent_matches(CONFIG, fd, policy)
+    generation = database_generation(machine, policy)
+    names = set(CONFIG_NAMES)
+    if inflight is not None:
+        require(type(inflight) is str and re.fullmatch(r"\.md08-[0-9a-f]{32}", inflight) is not None,
+                "CONFIG_TEMP_NAME")
+        names.add(inflight)
+
+    def snapshot():
+        # Exact set and exact bytes, not just the ACL on each inode.
+        files = {}
+        with directory_fd(CONFIG, policy) as fd:
+            require(set(os.listdir(fd)) == names, "CONFIG_DIRECTORY_SET")
+            for name in sorted(names):
+                raw, info = read_file(fd, name, policy)
+                files[name] = raw, file_identity(info)
+            require(files["postgresql.conf"][0] == startup_wrapper(), "STARTUP_WRAPPER_DRIFT")
+            parent_matches(CONFIG, fd, policy)
+            require(set(os.listdir(fd)) == names, "CONFIG_DIRECTORY_SET")
+            # Recheck every entry after the last read (not only its own read).
+            for name, (_, identity) in files.items():
+                require(file_identity(os.stat(name, dir_fd=fd, follow_symlinks=False)) == identity,
+                        "CONFIG_RACE")
+            directory = file_identity(os.fstat(fd))
+            parent_matches(CONFIG, fd, policy)
+        config = tx.Config(files[HBA.name][0], files[TLS.name][0])
+        if expected is not None:
+            require(config == expected, "CONFIG_PAIR_DRIFT")
+        identities = (directory, tuple((name, ops.digest(raw), identity)
+                                       for name, (raw, identity) in files.items()))
+        return config, identities
+
+    observed = snapshot()
     if key:
         # Stat only, inside the verified DB. No key bytes, no ACL change.
         result = _db_exec_metadata(machine.review["db_cid"], "stat", "-c", "%u:%a:%f:%h:%s",
@@ -134,11 +194,15 @@ def verify_config_access(machine, *, key=False, inflight=None):
         require(re.fullmatch(r"[0-9]+:[0-7]+:[0-9a-fA-F]+:[0-9]+:[0-9]+", result) is not None,
                 "DB_KEY_METADATA")
         owner, mode, kind, links, size = result.split(":")
-        require(int(owner) == uid and int(mode, 8) == 0o600
+        require(int(owner) == generation.uid and int(mode, 8) == 0o600
                 and int(kind, 16) == stat.S_IFREG | 0o600 and int(links) == 1
                 and 0 < int(size) <= 65536, "DB_KEY_METADATA")
     require(inspect_database(machine) == volume, "CONFIG_MOUNT_DRIFT")
-    return policy
+    require(snapshot() == observed, "CONFIG_OBSERVATION_DRIFT")
+    # The same CID/volume can survive a restart. Re-observe the actual
+    # process after the slow ACL/key/mount checks, not only before them.
+    require(database_generation(machine, policy) == generation, "DB_GENERATION_DRIFT")
+    return ConfigObservation(policy, generation, volume, *observed)
 
 
 def docker_map(obj, cid, address):

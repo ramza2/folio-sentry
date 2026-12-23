@@ -212,3 +212,26 @@ PASS 및 24 GAP/9 UNTESTED와 F5I 18 metadata GAP는 *이력*으로 유지한다
   로컬 single-UID sandbox에서는 ACL system call을 합성해 실패/경합/왕복을 검사하며,
   Hosted Linux의 별도 kernel ACL 시험에서 실제 xattr round-trip을 요구한다.
   kernel ACL PASS도 MiniPC의 actual PostgreSQL read access 증명은 아니다.
+
+### F5I-R1-R1 — 승인 소비 직전 설정 및 DB 시작 세대 결합
+
+- PR #111의 F5D-R2 185건, F5I-R1 집중 280건 및 Hosted CI 1,725건 PASS와
+  기존 PASS/HOLD 기록은 이전 HEAD `2eded572c1a7b64350086f89a62e34b1dd5f3eb4`의
+  증적으로 유지한다. 신규 회귀 결과는 별도 기록이며 기존 HOLD를 해제하지 않는다.
+- D01: exact ACL에서 끝나지 않고 관리 디렉터리/파일 inode 관측, HBA·TLS 원본 bytes,
+  고정 래퍼와 임시 파일 집합을 두 차례 대조한다. 승인 소비 직전 최종 관측을
+  초기 관측과 비교하고, 같은 DB advisory transaction 안에서 호스트 설정 쌍,
+  PostgreSQL 매핑 bytes 및 install/rollback/config-only ACL 전제조건을 재검사한다.
+  불일치하면 승인 기록을 생성하지 않는다.
+- D02: CID/이미지, Docker PID/StartedAt, 호스트 process start, 실제 host/container
+  UID/GID 및 namespace map을 불변 관측으로 결합한다. 느린 ACL·key metadata·mount
+  검사 뒤에도 시작 세대를 재확인하며, maintenance 전 구간에서 같은 DB 세대와
+  mount/access 결합을 유지한다. 관리 소켓 SQL의 cluster와
+  `pg_postmaster_start_time()`도 동일하게 pin한다. ACL SQL 및 reload는 실제 변경
+  connection에서 다시 확인하며 파일 교체, reload 완료, 독립 접속 영수증 전후의
+  세대 변경은 HOLD다. 같은 CID의 재시작도 새로운 검토가 필요하다.
+- 기존 lock/CAS/600초 guard 및 PGDATA 보호를 그대로 사용하며, 독립 복구 시
+  키 metadata 검사 예외도 그대로 유지한다. 검사는 신뢰된 호스트와 협조적 lock
+  계약의 순차적 fail-closed 경계이며 임의 root/daemon 변경에 대한 원자성을
+  보장하지 않는다. MiniPC 실측·DB 적용·인증서 발급·운영 승인·MD08 활성화는
+  별도 승인 전까지 금지/미검증이다.

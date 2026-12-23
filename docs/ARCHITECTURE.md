@@ -145,3 +145,9 @@ group/other 권한은 0; DB UID에 읽기/디렉터리 traverse만 허용하고 
 root-pinned review + 실 postmaster namespace/PID + ACL/원본 bytes/PGDATA guard를
 적용·원복 전마다 확인하고 새 inode에 ACL/fsync/CAS/rename/readback을 적용한다.
 개인키·증적은 0600 유지, 실제 준비/활성화와 초기 ACL 설치는 별도 승인 전 HOLD.
+
+F5I-R1-R1은 승인 소비 직전 ACL/파일 내용/DB 매핑 및 ACL 원복 전제조건을 재대조한다.
+CID가 유지된 재시작도 구별하는 Docker PID/StartedAt, 호스트 process start/namespace
+관측과 SQL cluster/postmaster start를 maintenance 전 구간에 결합한다. 실제 파일
+교체·ACL SQL·reload·독립 접속 영수증 경계의 드리프트는 HOLD로 처리한다.
+기존 운영 OFF, 600초/MD06 guard, RO/PGDATA 및 기존 증적 보존 정책은 유지한다.

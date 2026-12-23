@@ -268,18 +268,108 @@ def test_uid_map_bad(mapping):
         access.mapped_id(mapping,70)
 
 
+def generation(**changes):
+    from dataclasses import replace
+    return replace(prep.DatabaseGeneration("a"*64,prep.DB_IMAGE,123,"start","111",
+                   ("host",),("inside",),"uidmap","gidmap",70), **changes)
+
+
+@pytest.mark.parametrize("changes", [
+    {"pid":124}, {"started":"restarted"}, {"process_start":"222"},
+    {"gidmap":"changed"}, {"host":("new",)}, {"inside":("new",)},
+])
+def test_generation_change_after_mount_check(staged, monkeypatch, changes):
+    machine = SimpleNamespace(review={"config_access":POLICY.record(),"db_cid":"a"*64})
+    monkeypatch.setattr(prep,"inspect_database",Mock(return_value="same"))
+    monkeypatch.setattr(prep,"database_generation",
+                        Mock(side_effect=[generation(),generation(**changes)]))
+    with pytest.raises(tx.Hold,match="DB_GENERATION_DRIFT"):
+        prep.verify_config_access(machine)
+
+
+@pytest.mark.parametrize("name", ["pg_hba.conf","md08-tls.conf"])
+def test_pair_change_while_key_metadata_checked(staged, monkeypatch, name):
+    machine = SimpleNamespace(review={"config_access":POLICY.record(),"db_cid":"a"*64})
+    monkeypatch.setattr(prep,"inspect_database",Mock(return_value="same"))
+    monkeypatch.setattr(prep,"database_generation",Mock(return_value=generation()))
+    def change(*args):
+        (staged/name).write_bytes(b"altered bytes still same ACL\n")
+        return "70:600:8180:1:500"
+    monkeypatch.setattr(prep,"_db_exec_metadata",change)
+    with pytest.raises(tx.Hold,match="CONFIG_PAIR_DRIFT"):
+        prep.verify_config_access(machine,key=True,expected=OLD)
+
+
+def test_unchanged_uid_and_acl_wrong_pair_refused(staged, monkeypatch):
+    machine = SimpleNamespace(review={"config_access":POLICY.record(),"db_cid":"a"*64})
+    monkeypatch.setattr(prep,"inspect_database",Mock(return_value="same"))
+    monkeypatch.setattr(prep,"database_generation",Mock(return_value=generation()))
+    with pytest.raises(tx.Hold,match="CONFIG_PAIR_DRIFT"):
+        prep.verify_config_access(machine,expected=NEW)
+    observation = prep.verify_config_access(machine,expected=OLD)
+    assert observation.config == OLD and observation.policy == POLICY
+    assert observation.generation == generation()
+
+
+@pytest.mark.parametrize("row", [None, ("other","1800000000.000001"),
+    ("12345","NaN"), ("12345","0.000000"), ("12345","1800000000"),
+    ("12345",1800000000.0), ("12345","1800000000.000001","extra")])
+def test_sql_postmaster_generation_rejects_unbound_or_invalid(row):
+    db = Mock()
+    db.execute.return_value.fetchone.return_value = row
+    with pytest.raises(tx.Hold,match="DB_SQL_GENERATION"):
+        prep.sql_postmaster_generation(db,"12345")
+
+
+def test_sql_postmaster_generation_binds_cluster_and_precise_timestamp():
+    db = Mock()
+    row = ("12345","1800000000.000001")
+    db.execute.return_value.fetchone.return_value = row
+    assert prep.sql_postmaster_generation(db,"12345") == row
+    sql = db.execute.call_args.args[0]
+    assert "pg_postmaster_start_time()" in sql and "pg_control_system()" in sql
+
+
+def test_same_cid_restart_blocks_managed_rename(staged, monkeypatch):
+    from app import md08_f5d_site as site
+    from contextlib import nullcontext
+    machine = SimpleNamespace(review={"config_access":POLICY.record(),"db_cid":"a"*64,
+        "cluster":"12345","transition":{"hba_path":str(prep.HBA),"tls_include":str(prep.TLS),
+                                       "action":"rollback"}},
+        root=staged.parent, local_admin=lambda:nullcontext(Mock()))
+    monkeypatch.setattr(tx,"TRANSITION_ENABLED",True)
+    monkeypatch.setattr(prep,"inspect_database",Mock(return_value="same"))
+    monkeypatch.setattr(prep,"database_generation",Mock(return_value=generation()))
+    monkeypatch.setattr(prep,"sql_postmaster_generation",Mock(return_value=("12345","1800000000.000001")))
+    monkeypatch.setattr(prep,"mapped_bytes",Mock())
+    helper = site.MaintenanceSite(machine)
+    helper._active = True
+    helper._target = NEW
+    helper._observation = prep.verify_config_access(machine,expected=OLD)
+    helper.access = helper._observation.policy
+    helper._sql_generation = ("12345","1800000000.000001")
+    helper.quiet = Mock(return_value=True)
+    inode = prep.HBA.stat().st_ino
+    prep.database_generation.return_value = generation(started="restarted")
+    with pytest.raises(tx.Hold,match="CONFIG_ACCESS_DRIFT"):
+        helper.compare_replace_reload(OLD,NEW)
+    assert prep.HBA.stat().st_ino == inode and helper.config_matches(OLD)
+    assert set(os.listdir(staged)) == access.CONFIG_NAMES
+    prep.mapped_bytes.assert_not_called()
+
+
 def test_live_guard_checks_drift_wrapper_key_mount(staged, monkeypatch):
     machine = SimpleNamespace(review={"config_access":POLICY.record(),"db_cid":"a"*64})
     monkeypatch.setattr(prep,"inspect_database",Mock(return_value="same"))
-    monkeypatch.setattr(prep,"database_uid",Mock(return_value=70))
+    monkeypatch.setattr(prep,"database_generation",Mock(return_value=generation()))
     meta = Mock(return_value="70:600:8180:1:500")
     monkeypatch.setattr(prep,"_db_exec_metadata",meta)
-    assert prep.verify_config_access(machine,key=True) == POLICY
+    assert prep.verify_config_access(machine,key=True).policy == POLICY
     assert meta.call_args.args[-1] == "/run/md08-tls/server.key"
     meta.return_value = "70:640:81a0:1:500"
     with pytest.raises(tx.Hold,match="DB_KEY_METADATA"):
         prep.verify_config_access(machine,key=True)
-    assert prep.verify_config_access(machine,key=False) == POLICY
+    assert prep.verify_config_access(machine,key=False).policy == POLICY
     (staged/"unknown").write_text("fixture")
     with pytest.raises(tx.Hold,match="CONFIG_DIRECTORY_SET"):
         prep.verify_config_access(machine)
@@ -331,13 +421,19 @@ def test_database_uid_identity_and_drift(monkeypatch):
     values = {"status":proc(70,70,"123 1"),"uid_map":"0 0 4294967295\n","gid_map":"0 0 4294967295\n"}
     monkeypatch.setattr(prep,"_proc_read",lambda path: values[path.split("/")[-1]])
     monkeypatch.setattr(prep,"_db_exec_metadata",Mock(return_value=proc(70,70,"1")))
-    assert prep.database_uid(machine,access.ConfigAccess(HOST,70)) == 70
+    observed = prep.database_generation(machine,access.ConfigAccess(HOST,70))
+    assert observed.uid == 70
+    assert (observed.cid,observed.image,observed.pid,observed.started,observed.process_start) == (
+        "a"*64,prep.DB_IMAGE,123,"synthetic","111")
+    assert observed.host == access.proc_status(values["status"])
+    assert observed.inside == access.proc_status(proc(70,70,"1"))
+    assert (observed.uidmap,observed.gidmap) == (values["uid_map"],values["gid_map"])
     prep._process_start.side_effect = ["111","222"]
     with pytest.raises(tx.Hold,match="DB_PID_DRIFT"):
-        prep.database_uid(machine,access.ConfigAccess(HOST,70))
+        prep.database_generation(machine,access.ConfigAccess(HOST,70))
     identity["privileged"] = True
     with pytest.raises(tx.Hold,match="DB_PID_IDENTITY"):
-        prep.database_uid(machine,access.ConfigAccess(HOST,70))
+        prep.database_generation(machine,access.ConfigAccess(HOST,70))
 
 
 def test_live_ro_mode_contradiction():
