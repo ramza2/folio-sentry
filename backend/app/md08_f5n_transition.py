@@ -1,0 +1,614 @@
+"""F5N DB-only maintenance. No owner approval, lease, token, worker or activation API.
+
+An independently provisioned root pin authorizes exactly one bounded transition
+and its conditional inverse. No entrypoint creates that authorization.
+"""
+from contextlib import contextmanager, ExitStack
+from dataclasses import dataclass
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import stat
+import subprocess
+import time
+
+from . import md08_f5d_ops as ops, md08_f5d_transition as tx
+from . import md08_f5d_site as site, md08_f5f_prepare as prep
+from .md08_f5d_evidence import encode, fingerprint
+from .md08_f5d_transition import require
+
+PURPOSE = "MD08_F5N_DB_TRANSITION_ONLY"
+ANCHOR = Path("/etc/folio-sentry/f5n-db-transition.sha256")
+REVIEW_DIR = Path("/home/ramza/.config/folio-sentry/f5n-db-transition")
+ATTEMPT = "f5n-db-transition.attempt.json"
+RESULT = "f5n-db-transition.result.json"
+FORWARD = "f5n-db-transition.forward.json"
+INVERSE = "f5n-db-transition.inverse.json"
+# These are independent from the runtime review / owner / approval file names.
+DIGESTS = frozenset(("evidence", "prior_r4_journal", "baseline_catalog", "installed_catalog",
+    "rollback_catalog", "baseline_hba", "baseline_tls", "candidate_hba", "candidate_tls",
+    "certificate", "ca_sha256", "leaf_sha256", "sql_generation", "load_generation",
+    "projection", "forward_challenge", "rollback_challenge", "db_cid", "mount_digest"))
+FIELDS = DIGESTS | {"purpose", "approval", "expires", "cluster", "db_ip", "source",
+                    "config_access", "clients", "allow_inverse", "production_admission"}
+
+
+def validate_review(review, now):
+    require(type(review) is dict and set(review) == FIELDS, "DB_REVIEW_SCHEMA")
+    require(review["purpose"] == PURPOSE and review["production_admission"] == "HOLD"
+            and review["allow_inverse"] is True, "DB_REVIEW_PURPOSE")
+    require(type(review["approval"]) is str and
+            re.fullmatch(r"F5N-DB-[0-9a-f]{32}", review["approval"]) is not None,
+            "DB_APPROVAL_ID")
+    require(type(review["expires"]) is int and 0 < review["expires"] - now <= 600,
+            "DB_REVIEW_EXPIRY")
+    require(all(ops.hex64(review[key]) for key in DIGESTS)
+            and review["forward_challenge"] != review["rollback_challenge"]
+            and review["baseline_catalog"] != review["installed_catalog"]
+            and review["rollback_catalog"] != review["installed_catalog"], "DB_REVIEW_PINS")
+    require(type(review["cluster"]) is str and
+            re.fullmatch(r"[1-9][0-9]{0,19}", review["cluster"]) is not None, "DB_CLUSTER")
+    require(tx.private_address(review["db_ip"]) == review["db_ip"]
+            and tx.private_address(review["source"]) == review["source"]
+            and review["source"] != review["db_ip"], "DB_ROUTE")
+    from .md08_f5i_access import ConfigAccess
+    policy = ConfigAccess.parse(review["config_access"])
+    require(policy.host_uid == 1000 and policy.db_host_uid == 70, "DB_UID_PROFILE")
+    require(type(review["clients"]) is dict and
+            set(review["clients"]) == {"backend", "md06", "backup"}, "DB_CLIENTS")
+    for spec in review["clients"].values():
+        require(type(spec) is dict and set(spec) == {"user", "address", "ssl"}
+                and spec["user"] == "folio" and type(spec["ssl"]) is bool
+                and spec["ssl"] is False, "DB_CLIENT_SCOPE")
+        # Existing plain TCP or a local Unix socket. Preserve this reviewed behavior.
+        require(spec["address"] is None or
+                tx.private_address(spec["address"]) == spec["address"], "DB_CLIENT_ADDRESS")
+    return review
+
+
+def plan_from_review(review, before):
+    plan = tx.Plan(before, review["source"], review["baseline_hba"],
+                   review["certificate"], review["installed_catalog"])
+    target = prep.bootstrap(plan)["after"]
+    require(ops.digest(before.tls) == review["baseline_tls"]
+            and ops.digest(target.hba) == review["candidate_hba"]
+            and ops.digest(target.tls) == review["candidate_tls"], "DB_CONFIG_PINS")
+    return plan
+
+
+def error_code(exc):
+    """Never emit SQL, arguments, stderr, DSN or the exception's raw message."""
+    sqlstate = getattr(exc, "sqlstate", None)
+    if type(sqlstate) is str and re.fullmatch(r"[0-9A-Z]{5}", sqlstate):
+        return "SQLSTATE_" + sqlstate
+    if isinstance(exc, tx.Hold) and len(exc.args) == 1 and type(exc.args[0]) is str:
+        code = exc.args[0]
+        if re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code):
+            return code
+    return "UNCLASSIFIED_FAILURE"
+
+
+def catalog_pin(db):
+    """Exact existing catalog contract, including the pre-install absent schema."""
+    try:
+        return site.catalog_digest(db)
+    except Exception as exc:
+        raise tx.Hold("CATALOG_" + error_code(exc)) from None
+
+
+
+def baseline_catalog_readonly(db):
+    """For a later read-only review: fixed local PG17 catalog, digest only.
+
+    The caller supplies an existing local admin connection. This never
+    creates a connection, approval, journal or transition resource.
+    """
+    _runtime_off()
+    try:
+        with db.transaction():
+            db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            db.execute("SET LOCAL statement_timeout='5s'")
+            db.execute("SET LOCAL search_path=pg_catalog,pg_temp")
+            db.execute(tx.IDENTITY)
+            db.execute(tx.PREFLIGHT)
+            return catalog_pin(db)
+    except Exception as exc:
+        raise tx.Hold(error_code(exc)) from None
+
+
+def _runtime_off():
+    # Legacy lease, supervisor and collector remain disabled; no flag is flipped.
+    require(ops.ENABLED is False and tx.TRANSITION_ENABLED is False
+            and not ops.recovering(), "RUNTIME_NOT_OFF")
+
+
+def _same_file(path, fd):
+    a, b = os.fstat(fd), path.lstat()
+    ops.private(a)
+    ops.private(b)
+    require(os.path.samestat(a, b) and path.resolve(strict=True) == path, "LOCK_DRIFT")
+
+
+@contextmanager
+def existing_locks(paths):
+    """Never create, replace or delete an operating lock; hold all through inverse."""
+    with ExitStack() as stack:
+        held = []
+        for path in paths:
+            require(path.parent.resolve(strict=True) == path.parent, "LOCK_PARENT")
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            stack.callback(os.close, fd)
+            _same_file(path, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _same_file(path, fd)
+            held.append((path, fd))
+        require(len({(os.fstat(fd).st_dev, os.fstat(fd).st_ino) for _, fd in held})
+                == len(held), "LOCK_ALIAS")
+        yield tuple(held)
+
+
+class TransitionMachine:
+    """Does not inherit MiniPC / DockerSite; no owner, runtime or KIS methods."""
+    def __init__(self, review_sha):
+        from .md08_path_contracts import host_layout
+        _runtime_off()
+        require(socket.gethostname().split(".")[0] == "ramzaminiserver"
+                and Path.home() == Path("/home/ramza") and os.geteuid() == 1000
+                and Path.home().stat().st_uid == 1000, "HOST")
+        self.review_sha = review_sha
+        self.config = REVIEW_DIR
+        self.root = Path.home()/".local/state/folio-sentry-md08-watchdog"
+        self.paths = host_layout()
+        self.review = self.load_review()
+        self.db_ip = self.review["db_ip"]
+        self.deadline = time.monotonic() + self.review["expires"] - time.time()
+        self.held = ()
+
+    def load_review(self):
+        require(ops.hex64(self.review_sha) and site._root_pin(ANCHOR) == self.review_sha,
+                "DB_TRUST_PIN")
+        data = site.pinned(self.config/"review.json", self.review_sha)
+        review = json.loads(data)
+        require(encode(review) == data, "DB_REVIEW_CANONICAL")
+        return validate_review(review, time.time())
+
+    def check_trust(self):
+        _runtime_off()
+        require(time.monotonic() < self.deadline and self.load_review() == self.review,
+                "DB_REVIEW_DRIFT")
+        site.pinned(self.config/"evidence.json", self.review["evidence"])
+
+    def reviewed_ca_for_probe(self):
+        return site.pinned(self.config/"server-ca.crt", self.review["ca_sha256"])
+
+    @contextmanager
+    def local_admin(self):
+        self.check_trust()
+        require(not any(k.startswith("PG") for k in os.environ), "PG_ENV")
+        import psycopg
+        with psycopg.connect(host=prep.admin_socket(), port=5432, user="folio", dbname="folio",
+                             passfile="/dev/null", connect_timeout=3, autocommit=True,
+                             options="-c statement_timeout=5000 -c lock_timeout=1000 "
+                                     "-c search_path=pg_catalog,pg_temp") as db:
+            db.execute(tx.IDENTITY)
+            require(db.execute("SELECT system_identifier::text FROM pg_control_system()").fetchone()
+                    == (self.review["cluster"],), "CLUSTER")
+            yield db
+
+    def quiet(self):
+        from .md08_f5d_host import system_schedule, SupervisorHost
+        self.check_trust()
+        require(len(self.held) == 3, "DB_LOCKS")
+        for path, fd in self.held:
+            _same_file(path, fd)
+        require(not os.path.lexists(self.root/"pending.json"), "PENDING")
+        require(SupervisorHost.snapshot(None) == self.review["projection"], "PROJECTION")
+        # Read-only list; never invoke the gated worker Docker transport.
+        for label in ("folio.md08.f5d", "foliosentry.md08c4b=oneshot"):
+            listed = subprocess.run(["/usr/bin/docker", "--host", "unix:///var/run/docker.sock",
+                "ps", "-aq", "--no-trunc", "--filter", "label="+label],
+                env={"LC_ALL": "C", "HOME": "/nonexistent", "DOCKER_CONFIG": "/nonexistent"},
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=4, check=True)
+            require(not listed.stdout.strip() and not listed.stderr, "DB_WORKER_RESIDUE")
+        units, jobs = system_schedule()
+        ops.quiet(units, jobs, time.time())
+        return True
+
+    @contextmanager
+    def locks(self):
+        for directory in (self.root, self.paths.md08_progress, self.paths.kis_shared):
+            require(directory.resolve(strict=True) == directory, "LOCK_DIRECTORY")
+            ops.private(directory.lstat(), True)
+        paths = (self.root/ops.LOCK, self.paths.md08_progress/ops.LOCK,
+                 self.paths.kis_shared/"md06-collector.lock")
+        with existing_locks(paths) as held:
+            self.held = held
+            try:
+                self.quiet()
+                yield
+            finally:
+                self.held = ()
+
+
+def _proof_path(review_sha, phase):
+    require(ops.hex64(review_sha) and phase in ("forward", "inverse"), "DB_PROBE_PHASE")
+    return Path("/run/folio-sentry")/(review_sha+".f5n-db-"+phase+".probe")
+
+
+def _root_probe(review_sha, phase):
+    path = _proof_path(review_sha, phase)
+    require(path.resolve(strict=True) == path, "DB_PROBE_ALIAS")
+    for parent in path.parents:
+        info = parent.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0
+                and not info.st_mode & 0o022, "DB_PROBE_PARENT")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
+                and not info.st_mode & 0o022 and 0 < info.st_size <= 8192, "DB_PROBE_OWNER")
+        raw = os.read(fd, 8193)
+        after, current = os.fstat(fd), path.lstat()
+        def signature(st):
+            return (st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid,
+                    st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        require(len(raw) == info.st_size and signature(after) == signature(info)
+                == signature(current), "DB_PROBE_RACE")
+        return json.loads(raw)
+    finally:
+        os.close(fd)
+
+
+def phase_review(review, phase):
+    require(phase in ("forward", "inverse"), "DB_PROBE_PHASE")
+    return {**review, "probe_challenge": review[
+        "forward_challenge" if phase == "forward" else "rollback_challenge"]}
+
+
+def independent_receipt(review, review_sha, phase, admin, connections, started):
+    """Root-side observer only. Supplied connections must be fresh read-only clients.
+
+    No connection creation, credential access, approval issuance or file publication.
+    The distinct root-owned receipt is provisioned by the independent operator.
+    """
+    _runtime_off()
+    require(os.geteuid() == 0 and ops.digest(encode(review)) == review_sha
+            and site._root_pin(ANCHOR) == review_sha, "DB_PROBE_TRUST")
+    validate_review(review, time.time())
+    admin.execute(tx.IDENTITY)
+    proof = prep._independent_checks(admin, connections, phase_review(review, phase),
+                                     started, phase == "forward")
+    return {**proof, "purpose": PURPOSE, "review_sha": review_sha, "phase": phase}
+
+
+def verify_receipt(proof, review, review_sha, phase, generation, hba, loaded, started, now):
+    require(proof.get("purpose") == PURPOSE and proof.get("review_sha") == review_sha
+            and proof.get("phase") == phase, "DB_PROBE_SCOPE")
+    prep.connection_receipt(proof, phase_review(review, phase), generation, hba,
+                            phase == "forward", loaded, now, transition_start=started)
+
+
+@dataclass(frozen=True)
+class Outcome:
+    status: str
+    stage: str
+    code: str
+    inverse: str
+
+
+class TransitionSite(tx.ConfigFiles):
+    def __init__(self, machine):
+        self.machine = machine
+        self.review = machine.review
+        super().__init__(prep.HBA, prep.TLS, self.reload_pg)
+        self.observation = None
+        self.sql_generation = None
+        self._phase = None
+        self._target = None
+        self.started = None
+        self.mutation_started = False
+        self._reserved = False
+
+    def quiet(self):
+        return self.machine.quiet()
+
+    @contextmanager
+    def local_admin(self):
+        with self.machine.local_admin() as db:
+            if self.sql_generation is not None:
+                self._generation(db)
+            yield db
+
+    def _generation(self, db):
+        require(self.sql_generation == prep.sql_postmaster_generation(db, self.review["cluster"]),
+                "DB_SQL_GENERATION_DRIFT")
+
+    def _phase_record(self, phase):
+        require(self._reserved and not os.path.lexists(self.machine.root/RESULT),
+                "DB_NOT_RESERVED")
+        require(ops.read(self.machine.root/ATTEMPT) == encode({"purpose": PURPOSE,
+            "review_sha": self.machine.review_sha, "approval": self.review["approval"],
+            "production_admission": "HOLD"}), "DB_ATTEMPT_DRIFT")
+        require(ops.read(self.machine.root/FORWARD) == encode({
+            "review_sha": self.machine.review_sha, "phase": "forward"}), "DB_FORWARD_DRIFT")
+        if phase == "inverse":
+            require(self.mutation_started is True and ops.read(self.machine.root/INVERSE) ==
+                    encode({"review_sha": self.machine.review_sha, "phase": "inverse"}),
+                    "DB_INVERSE_DRIFT")
+        else:
+            require(phase == "forward" and not os.path.lexists(self.machine.root/INVERSE),
+                    "DB_PHASE_DRIFT")
+
+    def _change_enabled(self):
+        self.machine.check_trust()
+        if self._phase not in ("forward", "inverse") or self.observation is None:
+            return False
+        self._phase_record(self._phase)
+        return True
+
+    def current(self):
+        return tx.Config(self._read(self.hba)[0], self._read(self.fragment)[0])
+
+    def _observe(self, **kwargs):
+        return prep.transition_config_access(self.machine, **kwargs)
+
+    def _guard_change(self, expected, *, db=None):
+        from contextlib import nullcontext
+        require(self._change_enabled() and self.quiet(), "DB_CHANGE_GUARD")
+        obs = self._observe(key=self._phase == "forward",
+                            inflight=getattr(self, "_inflight", None), expected=expected)
+        require(obs.binding == self.observation.binding, "DB_MOUNT_OR_PROCESS_DRIFT")
+        with (self.local_admin() if db is None else nullcontext(db)) as connection:
+            self._generation(connection)
+            prep.mapped_bytes(connection, expected)
+            require(prep.transition_database_generation(self.machine, self.access)
+                    == self.observation.generation, "DB_PROCESS_DRIFT")
+            require(self.quiet(), "DB_PRIORITY")
+            super()._guard_change(expected)
+            self._generation(connection)
+
+    def compare_replace_reload(self, old, new):
+        require(new == self._target and self._change_enabled(), "DB_TARGET")
+        return super().compare_replace_reload(old, new)
+
+    def reload_pg(self):
+        with self.local_admin() as db:
+            before = site.reload_epoch(db)
+            self._guard_change(self._target, db=db)
+            require(db.execute("SELECT pg_reload_conf()").fetchone() == (True,), "DB_RELOAD")
+            limit = time.monotonic() + 5
+            while time.monotonic() < limit:
+                if site.reload_epoch(db) > before:
+                    self._guard_change(self._target, db=db)
+                    return True
+                time.sleep(.1)
+        return False
+
+    def certificate_and_route(self, plan):
+        cert = site.pinned(self.machine.config/"server.crt", plan.certificate_digest)
+        with self.local_admin() as db:
+            prep.certificate(self.machine.reviewed_ca_for_probe(), cert, self.review["leaf_sha256"], db)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect((self.machine.db_ip, 5432))
+            require(sock.getsockname()[0] == plan.source, "DB_RELAY_ROUTE")
+
+    def precheck(self, reserve):
+        """All slow checks precede the one durable attempt reservation."""
+        prep.dedicated_environment()
+        require(self.quiet(), "DB_PRIORITY")
+        self.observation = self._observe(key=True)
+        self.access = self.observation.policy
+        require(self.observation.volume == self.review["mount_digest"], "DB_VOLUME_PIN")
+        plan = plan_from_review(self.review, self.observation.config)
+        self.certificate_and_route(plan)
+        for phase in ("forward", "inverse"):
+            require(not os.path.lexists(_proof_path(self.machine.review_sha, phase)),
+                    "DB_PROBE_REPLAY")
+        with self.local_admin() as db, db.transaction():
+            tx._admin(db)
+            self.sql_generation = prep.sql_postmaster_generation(db, self.review["cluster"])
+            require(fingerprint(self.sql_generation) == self.review["sql_generation"], "DB_START_PIN")
+            self._baseline(db, plan)
+            final = self._observe(key=True, expected=plan.before)
+            require(final == self.observation and self.quiet(), "DB_PRECHECK_DRIFT")
+            self._baseline(db, plan)
+            self._generation(db)
+            require(self.quiet() and self.config_matches(plan.before), "DB_FINAL_GUARD")
+            # Consume the DB-only review under the advisory lock and all
+            # host locks, not before the final checked SQL transaction.
+            reserve()
+            self._reserved = True
+        return plan
+
+    def _baseline(self, db, plan):
+        db.execute(tx.PREFLIGHT)
+        require(catalog_pin(db) == self.review["baseline_catalog"], "DB_BASELINE_CATALOG")
+        prep.mapped_bytes(db, plan.before)
+        require(self.config_matches(plan.before) and site.config_generation(db) ==
+                self.review["load_generation"], "DB_LOAD_PIN")
+        require(db.execute("SELECT current_setting('ssl'), NOT EXISTS("
+                           "SELECT FROM pg_hba_file_rules WHERE error IS NOT NULL), NOT EXISTS("
+                           "SELECT FROM pg_settings WHERE pending_restart)").fetchone()
+                == ("off", True, True), "DB_BASELINE_LOADED")
+
+    def begin(self, phase, target):
+        require((phase == "forward" and self._phase is None) or
+                (phase == "inverse" and self._phase == "forward"), "DB_PHASE")
+        self._phase_record(phase)
+        self._phase, self._target, self.started = phase, target, time.time()
+
+    def probes(self, config):
+        tls = self._phase == "forward"
+        with self.local_admin() as db:
+            self._guard_change(config, db=db)
+            state = db.execute("""SELECT current_setting('ssl')='on',
+                NOT EXISTS(SELECT FROM pg_settings WHERE pending_restart),
+                NOT EXISTS(SELECT FROM pg_hba_file_rules WHERE error IS NOT NULL),
+                current_setting('ssl')='off' OR
+                (current_setting('ssl_cert_file')='/run/md08-tls/server.crt'
+                 AND current_setting('ssl_key_file')='/run/md08-tls/server.key'
+                 AND current_setting('ssl_min_protocol_version') IN ('TLSv1.2','TLSv1.3'))""").fetchone()
+            require(state == (tls, True, True, True), "DB_RELOAD_STATE")
+            generation, hba, loaded = site.config_generation(db), site.hba_digest(db), site.reload_epoch(db)
+        if tls:
+            site._verify_peer(self.machine.db_ip, self.review["source"],
+                              self.machine.reviewed_ca_for_probe(), self.review["leaf_sha256"])
+        limit = time.monotonic() + 5
+        while True:
+            try:
+                proof = _root_probe(self.machine.review_sha, self._phase)
+                break
+            except FileNotFoundError:
+                require(time.monotonic() < limit, "DB_PROBE_MISSING")
+                time.sleep(.1)
+        verify_receipt(proof, self.review, self.machine.review_sha, self._phase,
+                       generation, hba, loaded, self.started, time.time())
+        with self.local_admin() as db:
+            self._guard_change(config, db=db)
+            require(site.config_generation(db) == generation and site.reload_epoch(db) == loaded,
+                    "DB_PROBE_DRIFT")
+        return generation, loaded
+
+    def install(self, plan):
+        target = plan.candidate()
+        require(self._reserved and self._phase is None and self.quiet(), "DB_NOT_RESERVED")
+        # Durable phase record precedes any potential config mutation.
+        ops.once(self.machine.root/FORWARD, encode({"review_sha": self.machine.review_sha,
+                                                  "phase": "forward"}))
+        self.begin("forward", target)
+        with self.local_admin() as db, db.transaction():
+            tx._admin(db)
+            self._baseline(db, plan)
+            self._guard_change(plan.before, db=db)
+        self.mutation_started = True
+        require(self.compare_replace_reload(plan.before, target), "DB_APPLY")
+        generation, reload_time = self.probes(target)
+        with self.local_admin() as db, db.transaction():
+            tx._admin(db)
+            db.execute(tx.PREFLIGHT)
+            require(catalog_pin(db) == self.review["baseline_catalog"], "DB_BASELINE_CATALOG")
+            self._guard_change(target, db=db)
+            loaded = site.config_generation(db)
+            require(loaded == generation and site.reload_epoch(db) == reload_time,
+                    "DB_PROBE_GENERATION_DRIFT")
+            for statement in tx.INSTALL:
+                db.execute(statement)
+            db.execute(tx.REVOKE_GUARD)
+            require(catalog_pin(db) == plan.acl_digest, "DB_INSTALLED_CATALOG")
+            self._guard_change(target, db=db)
+            require(site.config_generation(db) == loaded, "DB_LOAD_DRIFT")
+        # Confirm commit, no lease/login or approved window.
+        with self.local_admin() as db, db.transaction():
+            tx._admin(db)
+            db.execute(tx.REVOKE_GUARD)
+            require(catalog_pin(db) == plan.acl_digest, "DB_INSTALLED_CATALOG")
+            self._guard_change(target, db=db)
+            require(site.config_generation(db) == loaded, "DB_LOAD_DRIFT")
+
+    def inverse(self, plan):
+        """One conditional inverse, including ambiguous commit/readback failures.
+
+        Unknown ACL, bytes, generation, locks, timer or pending state => HOLD.
+        No DROP CASCADE, termination, restart, retry or fresh approval.
+        """
+        target = plan.candidate()
+        self.begin("inverse", plan.before)
+        current = self.current()
+        require(current in (plan.before, target, tx.Config(target.hba, plan.before.tls)),
+                "DB_INVERSE_PAIR")
+        with self.local_admin() as db, db.transaction():
+            tx._admin(db)
+            self._guard_change(current, db=db)
+            actual = catalog_pin(db)
+            if actual == self.review["baseline_catalog"] and current == plan.before:
+                db.execute(tx.PREFLIGHT)
+                if site.config_generation(db) == self.review["load_generation"]:
+                    # No config or ACL mutation observed; do not reload.
+                    return "NO_MUTATION_VERIFIED"
+            if actual == plan.acl_digest:
+                require(current == target, "DB_INVERSE_ACL_PAIR")
+                db.execute(tx.REVOKE_GUARD)
+                for statement in tx.REMOVE:
+                    db.execute(statement)
+                db.execute(tx.PREFLIGHT)
+                require(catalog_pin(db) == self.review["rollback_catalog"], "DB_INVERSE_CATALOG")
+                expected_final = self.review["rollback_catalog"]
+            else:
+                require(actual == self.review["baseline_catalog"], "DB_UNKNOWN_CATALOG")
+                db.execute(tx.PREFLIGHT)
+                expected_final = self.review["baseline_catalog"]
+            self._guard_change(current, db=db)
+        # Always reload, including exact original bytes after an interrupted swap.
+        require(self.compare_replace_reload(current, plan.before), "DB_INVERSE_CONFIG")
+        generation, loaded = self.probes(plan.before)
+        with self.local_admin() as db, db.transaction():
+            tx._admin(db)
+            self._guard_change(plan.before, db=db)
+            db.execute(tx.PREFLIGHT)
+            require(catalog_pin(db) == expected_final
+                    and site.config_generation(db) == generation and site.reload_epoch(db) == loaded,
+                    "DB_INVERSE_VERIFY")
+        return "VERIFIED"
+
+
+def execute_once(machine, boundary):
+    """Testable state machine; only apply_reviewed constructs the production boundary."""
+    with machine.locks():
+        require(not any(os.path.lexists(machine.root/name)
+                        for name in (ATTEMPT, RESULT, FORWARD, INVERSE)), "DB_TRANSITION_REPLAY")
+        reserved = False
+        def reserve():
+            nonlocal reserved
+            require(not reserved and machine.quiet(), "DB_RESERVATION")
+            # O_EXCL + fsync before the first possible DB/config mutation.
+            ops.once(machine.root/ATTEMPT, encode({"purpose": PURPOSE,
+                "review_sha": machine.review_sha, "approval": machine.review["approval"],
+                "production_admission": "HOLD"}))
+            reserved = True
+        try:
+            plan = boundary.precheck(reserve)
+            require(reserved, "DB_NOT_RESERVED")
+        except Exception as exc:
+            if not reserved:
+                raise
+            outcome = Outcome("HOLD", "PRECHECK", error_code(exc), "NOT_STARTED")
+            ops.once(machine.root/RESULT, encode({**outcome.__dict__, "purpose": PURPOSE,
+                "review_sha": machine.review_sha, "production_admission": "HOLD"}))
+            return outcome
+        try:
+            boundary.install(plan)
+        except Exception as exc:
+            code = error_code(exc)
+            if boundary.mutation_started is not True:
+                outcome = Outcome("HOLD", "FORWARD", code, "NOT_STARTED")
+            else:
+                try:
+                    require(machine.quiet(), "DB_PRIORITY")
+                    ops.once(machine.root/INVERSE, encode({"review_sha": machine.review_sha,
+                                                          "phase": "inverse"}))
+                    inverse = boundary.inverse(plan)
+                    require(inverse in ("VERIFIED", "NO_MUTATION_VERIFIED"), "DB_INVERSE_RESULT")
+                except Exception as inverse_error:
+                    outcome = Outcome("HOLD", "FORWARD", code, "HOLD_"+error_code(inverse_error))
+                else:
+                    outcome = Outcome("HOLD", "FORWARD", code, inverse)
+        else:
+            outcome = Outcome("PASS_DB_TRANSITION_ONLY", "POSTCHECK", "NONE", "NOT_REQUIRED")
+        finally:
+            boundary._phase = None
+        # If result publication fails, reservation still prevents any replay.
+        ops.once(machine.root/RESULT, encode({**outcome.__dict__,
+            "purpose": PURPOSE, "review_sha": machine.review_sha, "production_admission": "HOLD"}))
+        return outcome
+
+
+def apply_reviewed(review_sha):
+    """Explicit DB-only entrypoint; absent separate root pin is default HOLD."""
+    try:
+        machine = TransitionMachine(review_sha)
+        return execute_once(machine, TransitionSite(machine))
+    except Exception as exc:
+        raise tx.Hold(error_code(exc)) from None
