@@ -151,3 +151,12 @@ CID가 유지된 재시작도 구별하는 Docker PID/StartedAt, 호스트 proce
 관측과 SQL cluster/postmaster start를 maintenance 전 구간에 결합한다. 실제 파일
 교체·ACL SQL·reload·독립 접속 영수증 경계의 드리프트는 HOLD로 처리한다.
 기존 운영 OFF, 600초/MD06 guard, RO/PGDATA 및 기존 증적 보존 정책은 유지한다.
+
+### MD08C5-F5N-R1 DB 전환 전용 경로
+
+[F5N-R1 독립 전환 계약](MD08C5F5N_DB_TRANSITION.md)은 runtime 승인·Owner·lease
+경로와 분리된 root-pinned DB-only review, 기존 3개 lock, 600초 guard 및
+append-only 1회 시도/제한 원복을 결합한다. 기존 F5D/MD08 gate OFF 유지.
+미설치 restricted namespace에 안전한 catalog 조회를 제공하고 실제 독립
+baseline/installed/rollback pin 및 양방향 신규 접속 receipt를 요구한다.
+MiniPC 적용·승인 발급/소비·MD08 운영 진입은 별도이며 admission HOLD를 유지한다.
