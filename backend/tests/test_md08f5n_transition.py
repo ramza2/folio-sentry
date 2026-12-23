@@ -339,6 +339,13 @@ class MutationBoundaryTests(unittest.TestCase):
         self.b.probes=Mock(return_value=("loaded",NOW))
         self.b.current=Mock(return_value=self.t)
         self.b._baseline=Mock()
+        # This suite isolates mutation ordering; the R1-R1 suite exercises
+        # the exact durable ACL intent/XID/ownership implementation.
+        self.b.record_acl_intent=Mock()
+        self.b.record_acl_ready=Mock()
+        self.b.own_acl=Mock()
+        self.b.acl_intent={"generation":"loaded","reload":NOW,"hba":"h"}
+        self.b.acl_ready={"objects":"test"}
         self.b.machine.root=Path("/never-written")
         self.b._reserved=True
         self.b._phase_record=Mock()
@@ -347,6 +354,7 @@ class MutationBoundaryTests(unittest.TestCase):
         patch.object(tx,"_admin").start()
         patch.object(site,"config_generation",return_value="loaded").start()
         patch.object(site,"reload_epoch",return_value=NOW).start()
+        patch.object(site,"hba_digest",return_value="h").start()
         patch.object(ops,"once").start()
 
     def test_install_probes_before_acl(self):

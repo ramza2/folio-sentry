@@ -71,6 +71,12 @@ def _process_start(pid):
 # Only fixed Docker inspect/proc metadata operations may use this scope. It
 # does not enable legacy transition, lease, writer, worker or relay entrypoints.
 _METADATA_REVIEW = ContextVar("md08_db_metadata_review", default=False)
+_METADATA_TIMEOUT = ContextVar("md08_db_metadata_timeout", default=None)
+
+
+def _metadata_timeout(seconds):
+    bound = _METADATA_TIMEOUT.get()
+    return seconds if bound is None else bound(seconds)
 
 
 def _metadata_allowed():
@@ -82,9 +88,11 @@ def transition_config_access(machine, **kwargs):
     require(type(machine) is TransitionMachine, "TRANSITION_METADATA")
     machine.check_trust()
     token = _METADATA_REVIEW.set(True)
+    timeout_token = _METADATA_TIMEOUT.set(machine.io_timeout)
     try:
         return verify_config_access(machine, **kwargs)
     finally:
+        _METADATA_TIMEOUT.reset(timeout_token)
         _METADATA_REVIEW.reset(token)
 
 
@@ -93,9 +101,11 @@ def transition_database_generation(machine, policy):
     require(type(machine) is TransitionMachine, "TRANSITION_METADATA")
     machine.check_trust()
     token = _METADATA_REVIEW.set(True)
+    timeout_token = _METADATA_TIMEOUT.set(machine.io_timeout)
     try:
         return database_generation(machine, policy)
     finally:
+        _METADATA_TIMEOUT.reset(timeout_token)
         _METADATA_REVIEW.reset(token)
 
 
@@ -104,7 +114,7 @@ def _db_exec_metadata(cid, *args):
             and ops.hex64(cid), "OFF")
     p = subprocess.run(["/usr/bin/docker", "--host", "unix:///var/run/docker.sock", "exec", "--user", "postgres", cid, *args],
                        env={"LC_ALL": "C", "HOME": "/nonexistent", "DOCKER_CONFIG": "/nonexistent"},
-                       stdin=subprocess.DEVNULL, timeout=4, capture_output=True, check=True)
+                       stdin=subprocess.DEVNULL, timeout=_metadata_timeout(4), capture_output=True, check=True)
     require(0 < len(p.stdout) <= 32768, "DB_PROC_SIZE")
     return p.stdout.decode("ascii")
 
@@ -522,7 +532,7 @@ def _docker_json(*args):
     require(_metadata_allowed(), "OFF")
     out = subprocess.run(["/usr/bin/docker", "--host", "unix:///var/run/docker.sock", *args],
                          env={"LC_ALL": "C", "HOME": "/nonexistent", "DOCKER_CONFIG": "/nonexistent"},
-                         stdin=subprocess.DEVNULL, timeout=4, capture_output=True, check=True)
+                         stdin=subprocess.DEVNULL, timeout=_metadata_timeout(4), capture_output=True, check=True)
     require(len(out.stdout) <= 65536, "INSPECT_SIZE")
     return json.loads(out.stdout)
 

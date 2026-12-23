@@ -87,3 +87,45 @@ root 독립 검토 문서 및 receipt 발급/배치, wrong-source/Writer 및 기
 신규 연결의 실제 증명, 실제 전환과 제한적 원복은 별도 승인 범위이다.
 특히 forward/inverse probe producer는 실제 서비스 연결 방식을 사전 검토해야 한다.
 기존 F5M의 미검증 gate를 이 코드만으로 PASS 승격하지 않는다.
+
+## R1-R1 최종 안전조건 보완 (D01–D03)
+
+- **D01 — 공통 종료 기한 및 역방향 예비시간:** 기존 review 만료, 동일 linked
+  observation의 작성 시각 + 60초, 실측 timer/MD06 pressure - 600초 중 가장
+  이른 시각을 사용한다. 최초 관측의 monotonic bound도 유지하여 시계 되돌림,
+  재검사, phase 변경으로 기한을 늘리지 않는다. 예약 전에 forward 최소 20초,
+  inverse 25초가 모두 남아 있어야 하며 forward는 inverse 예비분을 사용하지
+  못한다. SQL 5초 step/commit 전 예산 확인, 기존 metadata/schedule/TLS
+  timeout의 남은 시간 제한, config rename 직전 기한 확인을 적용한다. inverse
+  phase 해제는 같은 시도에서 1회뿐이다. 만료·부족·unknown은 HOLD이다.
+  이는 실행 허가의 보수적 하한이지 실제 MiniPC에서 충분한 시간이 보장된다는
+  뜻이 아니다. 파일시스템 fsync, DB/커널 정지 또는 외부 장애의 실시간 종료
+  보장도 아니다. 실제 소요시간 검증은 별도 승인 전에 필요하며 부족하면
+  기존 안전조건을 연장하지 않는다.
+- **D02 — ACL 변경 소유권 증명:** HBA/TLS 변경 의도만으로 ACL 제거를 허용하지
+  않는다. advisory xact lock 안의 ACL 설치 직전 full xid8, review/CID,
+  postmaster, loaded config, reload epoch, HBA 및 catalog pin을
+  `f5n-db-transition.acl-intent.json`에 O_EXCL/fsync로 기록한다. COMMIT 전
+  고정 role/schema/table/function의 oid/xmin 및 intent digest를
+  `acl-ready.json`에 결합하고, COMMIT 후 fresh transaction에서 같은
+  객체/세대와 committed 상태를 확인한 뒤 `acl-commit.json`을 남긴다
+  (모든 파일명은 동일 `f5n-db-transition.` prefix).
+  Commit 응답이 불명확해도 exact ready + committed XID + 객체와 세대 동일성이
+  있어야 ACL 제한적 역순 삭제를 1회 기록/실행한다. baseline catalog는
+  무설치 intent 또는 exact aborted XID에서만 config-only 허용한다.
+  외부의 동일 catalog, unknown/in-progress XID, marker drift, 부분 증적은 HOLD.
+  PostgreSQL의 xid 상태 및 catalog tuple xmin 검사는 PG17 실환경에서 별도
+  확인해야 한다. 모든 기록은 신규 attempt 전용이며 기존 기록은 보존한다.
+- **D03 — 과거 저널 실체 결합:** 과거 R4 저널 SHA를 형식만 확인하지 않고,
+  원래 F5M 규약의 21개 파일 + observation-prior 2개 파일, directory와 파일
+  inode metadata, canonical JSON 및 SHA-256을 read-only (NOFOLLOW/NOATIME)
+  재계산한다. 고정 R4 pin과 DB CID, cluster 및 실제 baseline postmaster/load
+  epoch hash를 함께 확인한다. evidence.json은
+  `md08_f5n_safety.evidence_document(review, history)`의 encode 결과와
+  정확히 같아야 한다 (evidence 자체 hash 필드만 제외).
+  root anchor는 별도로 검토해야 하며 pin/evidence 신규 발급 기능은 없다.
+  과거 저널/권한/파일을 수정하지 않는다.
+
+기존 209개 PASS는 재사용, 기존 273개 집중 테스트는 유지/재실행하였다.
+R1-R1 장애주입 신규 58개를 포함한 331개 offline 집중 테스트 PASS.
+실제 DB SQL/전환/독립 TCP 접속이나 운영 승인·토큰 발급·소비는 수행하지 않았다.

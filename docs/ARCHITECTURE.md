@@ -160,3 +160,11 @@ append-only 1회 시도/제한 원복을 결합한다. 기존 F5D/MD08 gate OFF 
 미설치 restricted namespace에 안전한 catalog 조회를 제공하고 실제 독립
 baseline/installed/rollback pin 및 양방향 신규 접속 receipt를 요구한다.
 MiniPC 적용·승인 발급/소비·MD08 운영 진입은 별도이며 admission HOLD를 유지한다.
+
+
+F5N-R1-R1은 기존 60초 observation 및 600초 timer/MD06 guard를 유지하며
+forward 최소 시간과 inverse 예비시간을 예약 이전 분리한다. ACL 원복은
+동일 시도의 durable intent/ready, PostgreSQL XID 및 객체 oid/xmin,
+loaded HBA/TLS/reload 세대로 결합된 소유권이 확인될 때만 허용한다.
+F5M에서 확정한 R4 저널 실체와 SQL baseline generation을 재검증하며
+기존 PASS/HOLD 기록과 root review 분리를 유지한다.

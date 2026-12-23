@@ -5,6 +5,8 @@ and its conditional inverse. No entrypoint creates that authorization.
 """
 from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass
+from datetime import datetime, timezone
+import math
 import fcntl
 import json
 import os
@@ -19,6 +21,7 @@ from . import md08_f5d_ops as ops, md08_f5d_transition as tx
 from . import md08_f5d_site as site, md08_f5f_prepare as prep
 from .md08_f5d_evidence import encode, fingerprint
 from .md08_f5d_transition import require
+from . import md08_f5n_safety as safety
 
 PURPOSE = "MD08_F5N_DB_TRANSITION_ONLY"
 ANCHOR = Path("/etc/folio-sentry/f5n-db-transition.sha256")
@@ -27,6 +30,11 @@ ATTEMPT = "f5n-db-transition.attempt.json"
 RESULT = "f5n-db-transition.result.json"
 FORWARD = "f5n-db-transition.forward.json"
 INVERSE = "f5n-db-transition.inverse.json"
+ACL_INTENT = "f5n-db-transition.acl-intent.json"
+ACL_READY = "f5n-db-transition.acl-ready.json"
+ACL_COMMIT = "f5n-db-transition.acl-commit.json"
+ACL_INVERSE = "f5n-db-transition.acl-inverse.json"
+RECORDS = (ATTEMPT, RESULT, FORWARD, INVERSE, ACL_INTENT, ACL_READY, ACL_COMMIT, ACL_INVERSE)
 # These are independent from the runtime review / owner / approval file names.
 DIGESTS = frozenset(("evidence", "prior_r4_journal", "baseline_catalog", "installed_catalog",
     "rollback_catalog", "baseline_hba", "baseline_tls", "candidate_hba", "candidate_tls",
@@ -166,6 +174,10 @@ class TransitionMachine:
         self.db_ip = self.review["db_ip"]
         self.deadline = time.monotonic() + self.review["expires"] - time.time()
         self.held = ()
+        self.budget = None
+        self.window_end = None
+        self.window_monotonic_end = None
+        self.history = None
 
     def load_review(self):
         require(ops.hex64(self.review_sha) and site._root_pin(ANCHOR) == self.review_sha,
@@ -179,7 +191,36 @@ class TransitionMachine:
         _runtime_off()
         require(time.monotonic() < self.deadline and self.load_review() == self.review,
                 "DB_REVIEW_DRIFT")
-        site.pinned(self.config/"evidence.json", self.review["evidence"])
+        self.require_budget()
+        evidence = site.pinned(self.config/"evidence.json", self.review["evidence"])
+        facts = safety.verify_history(self.review, evidence)
+        if self.history is not None:
+            require(facts == self.history, "R4_JOURNAL_DRIFT")
+        self.history = facts
+        self.require_budget()
+
+    def require_budget(self, minimum=0):
+        if self.budget is not None:
+            return self.budget.guard(minimum)
+        # This still enforces approval expiry during read-only preparation.
+        left = min(self.deadline-time.monotonic(), self.review["expires"]-time.time())
+        require(left > 0 and left >= minimum, "DB_PHASE_DEADLINE")
+        return left
+
+    def io_timeout(self, seconds):
+        return min(seconds, self.require_budget())
+
+    def arm_budget(self):
+        require(self.budget is None and self.window_end is not None, "DB_BUDGET_STATE")
+        wall, mono = time.time(), time.monotonic()
+        require(self.window_monotonic_end is not None, "DB_BUDGET_STATE")
+        end = min(self.window_end, wall+min(self.deadline,self.window_monotonic_end)-mono)
+        self.budget = safety.TimeBudget.arm(end, wall=wall, monotonic=mono)
+
+    def select_inverse(self):
+        require(self.budget is not None, "DB_BUDGET_STATE")
+        self.budget.inverse()
+        self.require_budget()
 
     def reviewed_ca_for_probe(self):
         return site.pinned(self.config/"server-ca.crt", self.review["ca_sha256"])
@@ -189,32 +230,54 @@ class TransitionMachine:
         self.check_trust()
         require(not any(k.startswith("PG") for k in os.environ), "PG_ENV")
         import psycopg
+        self.require_budget(3)
         with psycopg.connect(host=prep.admin_socket(), port=5432, user="folio", dbname="folio",
                              passfile="/dev/null", connect_timeout=3, autocommit=True,
                              options="-c statement_timeout=5000 -c lock_timeout=1000 "
                                      "-c search_path=pg_catalog,pg_temp") as db:
-            db.execute(tx.IDENTITY)
-            require(db.execute("SELECT system_identifier::text FROM pg_control_system()").fetchone()
+            bounded = BudgetConnection(db, self)
+            bounded.execute(tx.IDENTITY)
+            require(bounded.execute("SELECT system_identifier::text FROM pg_control_system()").fetchone()
                     == (self.review["cluster"],), "CLUSTER")
-            yield db
+            yield bounded
 
     def quiet(self):
-        from .md08_f5d_host import system_schedule, SupervisorHost
+        from .md08_f5d_host import system_schedule
+        from .md08_c4b_oneshot import (load_and_bind_linked_snapshot_for_worker,
+            snapshot_digest, DEFAULT_OBSERVATION_MAX_AGE, earliest_md06_pressure_at)
         self.check_trust()
         require(len(self.held) == 3, "DB_LOCKS")
         for path, fd in self.held:
             _same_file(path, fd)
         require(not os.path.lexists(self.root/"pending.json"), "PENDING")
-        require(SupervisorHost.snapshot(None) == self.review["projection"], "PROJECTION")
+        snapshot = load_and_bind_linked_snapshot_for_worker(
+            projection_dir=self.paths.md06_ro, kis_shared_dir=self.paths.kis_shared,
+            now=datetime.now(timezone.utc), run_budget_seconds=90)
+        require(snapshot_digest(snapshot) == self.review["projection"], "PROJECTION")
         # Read-only list; never invoke the gated worker Docker transport.
         for label in ("folio.md08.f5d", "foliosentry.md08c4b=oneshot"):
             listed = subprocess.run(["/usr/bin/docker", "--host", "unix:///var/run/docker.sock",
                 "ps", "-aq", "--no-trunc", "--filter", "label="+label],
                 env={"LC_ALL": "C", "HOME": "/nonexistent", "DOCKER_CONFIG": "/nonexistent"},
-                stdin=subprocess.DEVNULL, capture_output=True, timeout=4, check=True)
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=self.io_timeout(4), check=True)
             require(not listed.stdout.strip() and not listed.stderr, "DB_WORKER_RESIDUE")
-        units, jobs = system_schedule()
-        ops.quiet(units, jobs, time.time())
+        units, jobs = system_schedule(timeout=self.io_timeout)
+        now, mono = time.time(), time.monotonic()
+        ops.quiet(units, jobs, now)
+        pressure = earliest_md06_pressure_at(snapshot)
+        end = safety.window_cutoff(now=now, expires=self.review["expires"],
+            observation=snapshot.observation_written_at.timestamp(),
+            max_age=DEFAULT_OBSERVATION_MAX_AGE.total_seconds(),
+            timer_due=[units[name]["due_epoch"] for name in ops.UNITS],
+            pressure=None if pressure is None else pressure.timestamp())
+        mono_end = mono + end - now
+        self.window_end = end if self.window_end is None else min(self.window_end, end)
+        self.window_monotonic_end = (mono_end if self.window_monotonic_end is None
+                                     else min(self.window_monotonic_end, mono_end))
+        if self.budget is not None:
+            self.budget.tighten(self.window_end)
+            self.budget.monotonic_end = min(self.budget.monotonic_end, self.window_monotonic_end)
+        self.require_budget()
         return True
 
     @contextmanager
@@ -231,6 +294,27 @@ class TransitionMachine:
                 yield
             finally:
                 self.held = ()
+
+
+class BudgetConnection:
+    """Conservative admission for each existing 5s SQL statement/transaction step."""
+    def __init__(self, db, machine):
+        self.db, self.machine = db, machine
+
+    def execute(self, *args, **kwargs):
+        self.machine.require_budget(safety.SQL_STEP_SECONDS)
+        result = self.db.execute(*args, **kwargs)
+        self.machine.require_budget()
+        return result
+
+    @contextmanager
+    def transaction(self):
+        self.machine.require_budget(safety.SQL_STEP_SECONDS)
+        with self.db.transaction():
+            yield
+            # If this raises, the transaction context rolls back instead of committing.
+            self.machine.require_budget(safety.SQL_STEP_SECONDS)
+        self.machine.require_budget()
 
 
 def _proof_path(review_sha, phase):
@@ -291,6 +375,52 @@ def verify_receipt(proof, review, review_sha, phase, generation, hba, loaded, st
                             phase == "forward", loaded, now, transition_start=started)
 
 
+# Fixed metadata only: never select password/verifier or arbitrary catalog data.
+ACL_OBJECT_SQL = """
+SELECT kind,name,oid,xmin FROM (
+ SELECT 'role' AS kind,rolname::text AS name,oid::text AS oid,xmin::text AS xmin
+ FROM pg_authid WHERE rolname IN ('folio_md08_writer','folio_md08_definer')
+ UNION ALL SELECT 'schema',nspname::text,oid::text,xmin::text
+ FROM pg_namespace WHERE nspname='md08_restricted'
+ UNION ALL SELECT 'table',c.relname::text,c.oid::text,c.xmin::text
+ FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+ WHERE n.nspname='md08_restricted' AND c.relkind='r'
+ UNION ALL SELECT 'function',p.proname::text,p.oid::text,p.xmin::text
+ FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+ WHERE n.nspname='md08_restricted'
+) s ORDER BY kind COLLATE "C",name COLLATE "C"
+"""
+ACL_OBJECT_NAMES = {("role","folio_md08_writer"), ("role","folio_md08_definer"),
+    ("schema","md08_restricted"), ("table","approved_window"),
+    ("function","write_bar"), ("function","scope_matches")}
+
+
+def xid8(value):
+    require(type(value) is str and re.fullmatch(r"[1-9][0-9]{0,19}", value) is not None
+            and 2 < int(value) < 2**64 and int(value) % 2**32 > 2, "DB_ACL_XID")
+    return value
+
+
+def acl_object_identity(db, xid):
+    # xmin is the low 32-bit physical xid; also bind exact object identities.
+    rows = db.execute(ACL_OBJECT_SQL).fetchall()
+    require(len(rows) == len(ACL_OBJECT_NAMES)
+            and {(row[0], row[1]) for row in rows} == ACL_OBJECT_NAMES, "DB_ACL_OBJECT_SET")
+    low = int(xid8(xid)) % 2**32
+    for row in rows:
+        require(len(row) == 4 and type(row[2]) is str
+                and re.fullmatch(r"[1-9][0-9]{0,9}", row[2]) is not None
+                and type(row[3]) is str and row[3] == str(low), "DB_ACL_OBJECT_XID")
+    return fingerprint(rows)
+
+
+def acl_xact_status(db, transaction):
+    result = db.execute("SELECT pg_xact_status(%s::xid8)", (xid8(transaction),)).fetchone()
+    require(type(result) is tuple and len(result) == 1
+            and result[0] in ("aborted", "committed"), "DB_ACL_XACT_UNKNOWN")
+    return result[0]
+
+
 @dataclass(frozen=True)
 class Outcome:
     status: str
@@ -311,6 +441,8 @@ class TransitionSite(tx.ConfigFiles):
         self.started = None
         self.mutation_started = False
         self._reserved = False
+        self.acl_intent = None
+        self.acl_ready = None
 
     def quiet(self):
         return self.machine.quiet()
@@ -347,7 +479,11 @@ class TransitionSite(tx.ConfigFiles):
         if self._phase not in ("forward", "inverse") or self.observation is None:
             return False
         self._phase_record(self._phase)
+        self.machine.require_budget()
         return True
+
+    def _before_publish(self):
+        self.machine.require_budget()
 
     def current(self):
         return tx.Config(self._read(self.hba)[0], self._read(self.fragment)[0])
@@ -381,6 +517,7 @@ class TransitionSite(tx.ConfigFiles):
             require(db.execute("SELECT pg_reload_conf()").fetchone() == (True,), "DB_RELOAD")
             limit = time.monotonic() + 5
             while time.monotonic() < limit:
+                self.machine.require_budget()
                 if site.reload_epoch(db) > before:
                     self._guard_change(self._target, db=db)
                     return True
@@ -426,6 +563,15 @@ class TransitionSite(tx.ConfigFiles):
     def _baseline(self, db, plan):
         db.execute(tx.PREFLIGHT)
         require(catalog_pin(db) == self.review["baseline_catalog"], "DB_BASELINE_CATALOG")
+        # Historical R4 epoch strings have a different hash contract from the
+        # new composite fingerprints; verify both rather than equating them.
+        history = self.machine.history
+        self.machine.check_trust()
+        row = db.execute("SELECT extract(epoch FROM pg_conf_load_time())::text").fetchone()
+        require(history == self.machine.history and self.sql_generation is not None
+                and ops.digest(self.sql_generation[1].encode()) == history["postmaster_generation"]
+                and type(row) is tuple and len(row) == 1 and type(row[0]) is str
+                and ops.digest(row[0].encode()) == history["load_generation"], "R4_LIVE_GENERATION")
         prep.mapped_bytes(db, plan.before)
         require(self.config_matches(plan.before) and site.config_generation(db) ==
                 self.review["load_generation"], "DB_LOAD_PIN")
@@ -455,9 +601,11 @@ class TransitionSite(tx.ConfigFiles):
             generation, hba, loaded = site.config_generation(db), site.hba_digest(db), site.reload_epoch(db)
         if tls:
             site._verify_peer(self.machine.db_ip, self.review["source"],
-                              self.machine.reviewed_ca_for_probe(), self.review["leaf_sha256"])
+                              self.machine.reviewed_ca_for_probe(), self.review["leaf_sha256"],
+                              timeout=self.machine.io_timeout)
         limit = time.monotonic() + 5
         while True:
+            self.machine.require_budget()
             try:
                 proof = _root_probe(self.machine.review_sha, self._phase)
                 break
@@ -471,6 +619,69 @@ class TransitionSite(tx.ConfigFiles):
             require(site.config_generation(db) == generation and site.reload_epoch(db) == loaded,
                     "DB_PROBE_DRIFT")
         return generation, loaded
+
+    def record_acl_intent(self, db, plan, generation, reload_time):
+        require(self._phase == "forward" and self.acl_intent is None
+                and self.acl_ready is None and type(reload_time) in (int, float)
+                and math.isfinite(reload_time) and reload_time > 0, "DB_ACL_INTENT_STATE")
+        generation_now = site.config_generation(db)
+        require(ops.hex64(generation) and generation_now == generation
+                and site.reload_epoch(db) == reload_time, "DB_ACL_GENERATION")
+        xid = xid8(db.execute("SELECT pg_current_xact_id()::text").fetchone()[0])
+        record = {"review_sha": self.machine.review_sha, "phase": "acl-install",
+                  "db_cid": self.review["db_cid"], "sql_generation": fingerprint(self.sql_generation),
+                  "generation": generation, "reload": reload_time, "hba": site.hba_digest(db),
+                  "baseline_catalog": self.review["baseline_catalog"],
+                  "installed_catalog": plan.acl_digest, "xid": xid}
+        self.machine.require_budget(safety.SQL_STEP_SECONDS)
+        ops.once(self.machine.root/ACL_INTENT, encode(record))
+        self.acl_intent = record
+
+    def record_acl_ready(self, db):
+        intent = self.acl_intent
+        require(intent is not None and self.acl_ready is None, "DB_ACL_NOT_STARTED")
+        require(site.config_generation(db) == intent["generation"]
+                and site.reload_epoch(db) == intent["reload"]
+                and site.hba_digest(db) == intent["hba"], "DB_ACL_GENERATION")
+        ready = {"intent": ops.digest(encode(intent)),
+                 "objects": acl_object_identity(db, intent["xid"])}
+        self.machine.require_budget(safety.SQL_STEP_SECONDS)
+        ops.once(self.machine.root/ACL_READY, encode(ready))
+        self.acl_ready = ready
+
+    def own_acl(self, db, *, installed):
+        """Never remove an ACL just because it happens to match the target digest."""
+        if self.acl_intent is None:
+            require(not any(os.path.lexists(self.machine.root/name)
+                            for name in (ACL_INTENT, ACL_READY, ACL_COMMIT, ACL_INVERSE))
+                    and not installed, "DB_ACL_NOT_OWNED")
+            return
+        intent = self.acl_intent
+        require(ops.read(self.machine.root/ACL_INTENT) == encode(intent)
+                and intent["review_sha"] == self.machine.review_sha
+                and intent["db_cid"] == self.review["db_cid"]
+                and intent["sql_generation"] == fingerprint(self.sql_generation), "DB_ACL_INTENT_DRIFT")
+        status = acl_xact_status(db, intent["xid"])
+        if not installed:
+            require(status == "aborted"
+                    and not os.path.lexists(self.machine.root/ACL_COMMIT), "DB_ACL_BASELINE_UNCERTAIN")
+            if self.acl_ready is None:
+                require(not os.path.lexists(self.machine.root/ACL_READY), "DB_ACL_READY_DRIFT")
+            else:
+                require(ops.read(self.machine.root/ACL_READY) == encode(self.acl_ready),
+                        "DB_ACL_READY_DRIFT")
+            return
+        require(status == "committed" and self.acl_ready is not None
+                and ops.read(self.machine.root/ACL_READY) == encode(self.acl_ready)
+                and self.acl_ready["intent"] == ops.digest(encode(intent))
+                and acl_object_identity(db, intent["xid"]) == self.acl_ready["objects"],
+                "DB_ACL_NOT_OWNED")
+        require(site.config_generation(db) == intent["generation"]
+                and site.reload_epoch(db) == intent["reload"]
+                and site.hba_digest(db) == intent["hba"], "DB_ACL_GENERATION")
+        if os.path.lexists(self.machine.root/ACL_COMMIT):
+            require(ops.read(self.machine.root/ACL_COMMIT) == encode(self.acl_ready),
+                    "DB_ACL_COMMIT_DRIFT")
 
     def install(self, plan):
         target = plan.candidate()
@@ -494,12 +705,15 @@ class TransitionSite(tx.ConfigFiles):
             loaded = site.config_generation(db)
             require(loaded == generation and site.reload_epoch(db) == reload_time,
                     "DB_PROBE_GENERATION_DRIFT")
+            self.record_acl_intent(db, plan, generation, reload_time)
             for statement in tx.INSTALL:
+                self.machine.require_budget(safety.SQL_STEP_SECONDS)
                 db.execute(statement)
             db.execute(tx.REVOKE_GUARD)
             require(catalog_pin(db) == plan.acl_digest, "DB_INSTALLED_CATALOG")
             self._guard_change(target, db=db)
             require(site.config_generation(db) == loaded, "DB_LOAD_DRIFT")
+            self.record_acl_ready(db)
         # Confirm commit, no lease/login or approved window.
         with self.local_admin() as db, db.transaction():
             tx._admin(db)
@@ -507,6 +721,10 @@ class TransitionSite(tx.ConfigFiles):
             require(catalog_pin(db) == plan.acl_digest, "DB_INSTALLED_CATALOG")
             self._guard_change(target, db=db)
             require(site.config_generation(db) == loaded, "DB_LOAD_DRIFT")
+            self.own_acl(db, installed=True)
+        self.machine.require_budget()
+        ops.once(self.machine.root/ACL_COMMIT, encode(self.acl_ready))
+        self.machine.require_budget()
 
     def inverse(self, plan):
         """One conditional inverse, including ambiguous commit/readback failures.
@@ -524,20 +742,30 @@ class TransitionSite(tx.ConfigFiles):
             self._guard_change(current, db=db)
             actual = catalog_pin(db)
             if actual == self.review["baseline_catalog"] and current == plan.before:
+                self.own_acl(db, installed=False)
                 db.execute(tx.PREFLIGHT)
                 if site.config_generation(db) == self.review["load_generation"]:
                     # No config or ACL mutation observed; do not reload.
                     return "NO_MUTATION_VERIFIED"
             if actual == plan.acl_digest:
                 require(current == target, "DB_INVERSE_ACL_PAIR")
+                self.own_acl(db, installed=True)
                 db.execute(tx.REVOKE_GUARD)
+                self.machine.require_budget(safety.SQL_STEP_SECONDS)
+                ops.once(self.machine.root/ACL_INVERSE, encode({"ready": self.acl_ready,
+                    "review_sha": self.machine.review_sha, "phase": "acl-inverse"}))
                 for statement in tx.REMOVE:
+                    self.machine.require_budget(safety.SQL_STEP_SECONDS)
                     db.execute(statement)
                 db.execute(tx.PREFLIGHT)
                 require(catalog_pin(db) == self.review["rollback_catalog"], "DB_INVERSE_CATALOG")
+                require(site.config_generation(db) == self.acl_intent["generation"]
+                        and site.reload_epoch(db) == self.acl_intent["reload"]
+                        and site.hba_digest(db) == self.acl_intent["hba"], "DB_ACL_GENERATION")
                 expected_final = self.review["rollback_catalog"]
             else:
                 require(actual == self.review["baseline_catalog"], "DB_UNKNOWN_CATALOG")
+                self.own_acl(db, installed=False)
                 db.execute(tx.PREFLIGHT)
                 expected_final = self.review["baseline_catalog"]
             self._guard_change(current, db=db)
@@ -558,11 +786,12 @@ def execute_once(machine, boundary):
     """Testable state machine; only apply_reviewed constructs the production boundary."""
     with machine.locks():
         require(not any(os.path.lexists(machine.root/name)
-                        for name in (ATTEMPT, RESULT, FORWARD, INVERSE)), "DB_TRANSITION_REPLAY")
+                        for name in RECORDS), "DB_TRANSITION_REPLAY")
         reserved = False
         def reserve():
             nonlocal reserved
             require(not reserved and machine.quiet(), "DB_RESERVATION")
+            machine.arm_budget()
             # O_EXCL + fsync before the first possible DB/config mutation.
             ops.once(machine.root/ATTEMPT, encode({"purpose": PURPOSE,
                 "review_sha": machine.review_sha, "approval": machine.review["approval"],
@@ -586,6 +815,7 @@ def execute_once(machine, boundary):
                 outcome = Outcome("HOLD", "FORWARD", code, "NOT_STARTED")
             else:
                 try:
+                    machine.select_inverse()
                     require(machine.quiet(), "DB_PRIORITY")
                     ops.once(machine.root/INVERSE, encode({"review_sha": machine.review_sha,
                                                           "phase": "inverse"}))

@@ -357,18 +357,21 @@ def verify_peer(address, source, ca, leaf):
     return _verify_peer(address, source, ca, leaf)
 
 
-def _verify_peer(address, source, ca, leaf):
+def _verify_peer(address, source, ca, leaf, *, timeout=lambda seconds: seconds):
     require(ops.hex64(leaf), "TLS_PIN")
     import ssl
     import struct
     context = ssl.create_default_context(cadata=ca.decode("ascii"))
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.settimeout(3)
+        sock.settimeout(timeout(3))
         sock.connect((tx.private_address(address), 5432))
         require(sock.getsockname()[0] == tx.private_address(source), "RELAY_SOURCE")
+        sock.settimeout(timeout(3))
         sock.sendall(struct.pack("!II", 8, 80877103))
+        sock.settimeout(timeout(3))
         require(sock.recv(1) == b"S", "SSL_REFUSED")
+        sock.settimeout(timeout(3))
         with context.wrap_socket(sock, server_hostname="md08-db.internal") as tls:
             require(ops.digest(tls.getpeercert(binary_form=True)) == leaf, "CERT_PIN")
 

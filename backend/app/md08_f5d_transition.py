@@ -242,6 +242,10 @@ class ConfigFiles:
     def _guard_change(self, expected):
         require(self._change_enabled() and self.config_matches(expected), "CONFIG_DRIFT")
 
+    def _before_publish(self):
+        """Optional final local deadline check; never perform extra I/O here."""
+        return None
+
     def _swap(self, path, old, new, expected):
         import os
         from secrets import token_hex
@@ -277,6 +281,7 @@ class ConfigFiles:
                         and staged == new and file_identity(staged_info) == file_identity(after)
                         and os.path.samestat(identity, staged_info), "CONFIG_RACE")
                 parent_matches(path.parent, parent, policy)
+                self._before_publish()
                 os.replace(name, path.name, src_dir_fd=parent, dst_dir_fd=parent)
                 os.fsync(parent)
                 written, published = read_file(parent, path.name, policy)
