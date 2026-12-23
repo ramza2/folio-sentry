@@ -236,15 +236,18 @@ class ConfigFiles:
         return (self.hba != self.fragment and self._read(self.hba)[0] == config.hba
                 and self._read(self.fragment)[0] == config.tls)
 
+    def _change_enabled(self):
+        return TRANSITION_ENABLED
+
     def _guard_change(self, expected):
-        require(TRANSITION_ENABLED and self.config_matches(expected), "CONFIG_DRIFT")
+        require(self._change_enabled() and self.config_matches(expected), "CONFIG_DRIFT")
 
     def _swap(self, path, old, new, expected):
         import os
         from secrets import token_hex
         from .md08_f5i_access import (MAX_CONFIG, directory_fd, file_identity,
                                      parent_matches, read_file)
-        require(TRANSITION_ENABLED, "TRANSITION_OFF")
+        require(self._change_enabled(), "TRANSITION_OFF")
         require(path in (self.hba, self.fragment) and self.hba != self.fragment
                 and self.hba.parent == self.fragment.parent, "CONFIG_PATH")
         require(type(new) is bytes and 0 < len(new) <= MAX_CONFIG, "CONFIG_SIZE")
@@ -293,7 +296,7 @@ class ConfigFiles:
                         os.fsync(parent)
 
     def compare_replace_reload(self, old, new):
-        require(TRANSITION_ENABLED and self.config_matches(old), "CONFIG_DRIFT")
+        require(self._change_enabled() and self.config_matches(old), "CONFIG_DRIFT")
         self._swap(self.hba, old.hba, new.hba, old)
         self._swap(self.fragment, old.tls, new.tls, Config(new.hba, old.tls))
         self._guard_change(new)
