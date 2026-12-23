@@ -47,8 +47,11 @@ def environment_matches(run, obj, deadline_key, deadline):
 
 
 def trusted_pin():
+    return _root_pin(Path("/etc/folio-sentry/f5d-review.sha256"))
+
+
+def _root_pin(path):
     # The deployment trust anchor is outside the owner's writable directories.
-    path = Path("/etc/folio-sentry/f5d-review.sha256")
     require(path.resolve(strict=True) == path, "TRUST_ALIAS")
     for parent in path.parents:
         info = parent.stat()
@@ -58,7 +61,15 @@ def trusted_pin():
         info = os.fstat(fd)
         require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
                 and not info.st_mode & 0o022 and info.st_size in (64, 65), "TRUST_OWNER")
-        return os.read(fd, 66).decode("ascii").removesuffix("\n")
+        raw = os.read(fd, 66)
+        def signature(st):
+            return (st.st_dev, st.st_ino, st.st_uid, st.st_gid, st.st_mode,
+                    st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        require(len(raw) == info.st_size and signature(info) == signature(os.fstat(fd))
+                == signature(path.lstat()), "TRUST_RACE")
+        pin = raw.decode("ascii").removesuffix("\n")
+        require(ops.hex64(pin), "TRUST_FORMAT")
+        return pin
     finally:
         os.close(fd)
 
@@ -279,9 +290,7 @@ class MiniPC(DockerSite):
         return pinned(self.config/"server-ca.crt", self.ca_sha256)
 
 
-def catalog_digest(db):
-    # Stable object identity, never passwords, OIDs, sequence values or business rows.
-    rows = db.execute("""
+CATALOG_SQL = """
       SELECT kind, name, material FROM (
         SELECT 'role' kind, rolname::text AS name,
           jsonb_build_array(rolsuper,rolinherit,rolcreaterole,rolcreatedb,rolcanlogin,
@@ -302,18 +311,27 @@ def catalog_digest(db):
             (SELECT oid FROM pg_class WHERE relnamespace='public'::regnamespace)
         UNION ALL SELECT 'relation',c.oid::regclass::text,
           jsonb_build_array(pg_get_userbyid(c.relowner),c.relacl,c.relrowsecurity)::text
-          FROM pg_class c WHERE c.relnamespace IN ('public'::regnamespace,'md08_restricted'::regnamespace)
+          FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+          WHERE n.nspname IN ('public','md08_restricted')
         UNION ALL SELECT 'column',attrelid::regclass::text||'.'||attname,
           jsonb_build_array(attacl,format_type(atttypid,atttypmod),attnotnull)::text
           FROM pg_attribute WHERE attnum>0 AND NOT attisdropped AND attrelid IN
-          (SELECT oid FROM pg_class WHERE relnamespace IN
-           ('public'::regnamespace,'md08_restricted'::regnamespace))
-        UNION ALL SELECT 'constraint',conname::text,pg_get_constraintdef(oid)
-          FROM pg_constraint WHERE connamespace='md08_restricted'::regnamespace
+          (SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+           WHERE n.nspname IN ('public','md08_restricted'))
+        UNION ALL SELECT 'constraint',conname::text,pg_get_constraintdef(c.oid)
+          FROM pg_constraint c JOIN pg_namespace n ON n.oid=c.connamespace
+          WHERE n.nspname='md08_restricted'
         UNION ALL SELECT 'database',datname::text,datacl::text FROM pg_database WHERE datname='folio'
       ) s ORDER BY kind COLLATE "C",name COLLATE "C",material COLLATE "C"
-    """).fetchall()
+    """
+
+
+def catalog_digest(db):
+    # Stable object identity; absent restricted schema is a valid pre-install state.
+    # Preserve the pre-existing installed row ordering and serialization.
+    rows = db.execute(CATALOG_SQL).fetchall()
     require(bool(rows), "CATALOG_EMPTY")
+    require(len(rows) <= 8192 and len(encode(rows)) <= 2097152, "CATALOG_LIMIT")
     return fingerprint(rows)
 
 
@@ -335,7 +353,12 @@ def verify_probes(proof, cluster, generation, hba, tls):
 
 def verify_peer(address, source, ca, leaf):
     """PostgreSQL SSLRequest only. No user, credentials or startup packet."""
-    require(tx.TRANSITION_ENABLED and ops.hex64(leaf), "TLS_OFF")
+    require(tx.TRANSITION_ENABLED, "TLS_OFF")
+    return _verify_peer(address, source, ca, leaf)
+
+
+def _verify_peer(address, source, ca, leaf):
+    require(ops.hex64(leaf), "TLS_PIN")
     import ssl
     import struct
     context = ssl.create_default_context(cadata=ca.decode("ascii"))
@@ -427,7 +450,7 @@ class MaintenanceSite(tx.ConfigFiles):
         return type(self.review["expires"]) is int and self.review["expires"] > now
 
     def _guard_change(self, expected, *, db=None):
-        require(getattr(self, "_active", False) and tx.TRANSITION_ENABLED, "NO_MAINTENANCE")
+        require(getattr(self, "_active", False) and self._change_enabled(), "NO_MAINTENANCE")
         require(not os.path.lexists(self.machine.root/"pending.json"), "PENDING")
         require(self.quiet(), "NOT_QUIET")
         if self.hba == prep.HBA:
@@ -524,7 +547,7 @@ class MaintenanceSite(tx.ConfigFiles):
             return sock.getsockname()[0] == plan.source == self.machine.review["source"]
 
     def reload_pg(self):
-        require(tx.TRANSITION_ENABLED and getattr(self, "_active", False), "TRANSITION_OFF")
+        require(self._change_enabled() and getattr(self, "_active", False), "TRANSITION_OFF")
         with self.local_admin() as db:
             before = db.execute("SELECT pg_conf_load_time()").fetchone()[0]
             self._guard_change(self._target, db=db)
