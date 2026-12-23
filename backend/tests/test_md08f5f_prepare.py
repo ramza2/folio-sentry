@@ -223,7 +223,7 @@ class MaintenanceBoundary(unittest.TestCase):
         self.machine = m = Mock()
         m.review_sha = CID
         m.root = Path("/synthetic/no-ops")
-        m.review = {"transition":dict(hba_path=str(p.HBA),tls_include=str(p.TLS),action="install",
+        m.review = {"cluster":"12345","transition":dict(hba_path=str(p.HBA),tls_include=str(p.TLS),action="install",
                     before=PLAN.before_digest,source=SRC,acl=PLAN.acl_digest,
                     certificate=PLAN.certificate_digest,expires=4102444800)}
         self.db = Mock()
@@ -241,11 +241,119 @@ class MaintenanceBoundary(unittest.TestCase):
                               (t,"_admin",Mock()),
                               (ops,"once",Mock()),(site.os.path,"lexists",Mock(return_value=False))):
             self.enterContext(patch.object(obj,key,value))
+        # Existing tests model the new live UID/ACL observation as a stable
+        # policy, while still exercising the previous live mapping boundary.
+        from app.md08_f5i_access import ConfigAccess
+        import os
+        self.policy = ConfigAccess(os.geteuid(), os.geteuid())
+        self.generation = p.DatabaseGeneration(CID,p.DB_IMAGE,123,"started","111",
+                                               ("host",),("inside",),"uidmap","gidmap",70)
+        self.enterContext(patch.object(p, "database_generation", return_value=self.generation))
+        self.enterContext(patch.object(p, "sql_postmaster_generation",
+                                       return_value=("12345","1800000000.000001")))
+        def access(machine, **kwargs):
+            p.inspect_database(machine)
+            current = t.Config(self.helper._read(p.HBA)[0],self.helper._read(p.TLS)[0])
+            if "expected" in kwargs:
+                t.require(current == kwargs["expected"],"CONFIG_PAIR_DRIFT")
+            return p.ConfigObservation(self.policy,self.generation,"volume",current,())
+        self.access_observation = access
+        self.enterContext(patch.object(p, "verify_config_access", side_effect=access))
 
     def refused(self, code):
         with self.assertRaisesRegex(t.Hold,code), self.helper.maintenance(PLAN,False):
             self.fail("unexpected admission")
         ops.once.assert_not_called()
+
+    def test_uid_acl_refusal_before_consumption(self):
+        p.verify_config_access.side_effect = t.Hold("CONFIG_ACCESS_ACL")
+        self.refused("CONFIG_ACCESS_ACL")
+
+    def test_uid_access_drift_before_consumption(self):
+        from app.md08_f5i_access import ConfigAccess
+        from dataclasses import replace
+        baseline = self.access_observation(self.machine)
+        p.verify_config_access.side_effect = [replace(baseline,policy=ConfigAccess(1000,70)),
+                                              replace(baseline,policy=ConfigAccess(1000,71))]
+        self.refused("CONFIG_ACCESS_DRIFT")
+
+    def test_pair_changes_after_final_access_check_before_consumption(self):
+        def access_then_change(machine, **kwargs):
+            observed = self.access_observation(machine, **kwargs)
+            if "expected" in kwargs:
+                self.helper._read.side_effect = lambda path:(b"drift" if path==p.HBA else BASE.tls,None)
+            return observed
+        p.verify_config_access.side_effect = access_then_change
+        self.refused("CONFIG_DRIFT")
+
+    def test_mapped_bytes_change_after_last_access_before_consumption(self):
+        p.mapped_bytes.side_effect = [None,None,t.Hold("PG_MAPPING_DRIFT")]
+        self.refused("PG_MAPPING_DRIFT")
+
+    def test_install_acl_changes_after_last_access_before_consumption(self):
+        with patch.object(p,"transition_precheck",side_effect=[
+            None,None,t.Hold("ACL_LAST_AFTER_ACCESS")]) as guard:
+            self.refused("ACL_LAST_AFTER_ACCESS")
+            self.assertEqual(guard.call_count,3)
+
+    def test_rollback_acl_changes_after_last_access_before_consumption(self):
+        self.helper.review["action"] = "rollback"
+        self.helper._read.side_effect = lambda path:(PLAN.candidate().hba if path==p.HBA else PLAN.candidate().tls,None)
+        self.helper.catalog_digest = Mock(side_effect=[PLAN.acl_digest,PLAN.acl_digest,"changed"])
+        with self.assertRaisesRegex(t.Hold,"ACL_DRIFT"),self.helper.maintenance(PLAN,True):
+            self.fail()
+        ops.once.assert_not_called()
+
+    def test_config_only_rollback_pair_changes_after_final_access(self):
+        self.helper.review["action"] = "rollback_config_only"
+        self.helper._read.side_effect = lambda path:(PLAN.candidate().hba if path==p.HBA else BASE.tls,None)
+        def access_then_change(machine, **kwargs):
+            observed = self.access_observation(machine, **kwargs)
+            if "expected" in kwargs:
+                self.helper._read.side_effect = lambda path:(b"foreign" if path==p.HBA else BASE.tls,None)
+            return observed
+        p.verify_config_access.side_effect = access_then_change
+        with self.assertRaisesRegex(t.Hold,"CONFIG_DRIFT"),self.helper.maintenance(PLAN,True,config_only=True):
+            self.fail()
+        ops.once.assert_not_called()
+
+    def test_same_cid_restart_before_consumption(self):
+        from dataclasses import replace
+        p.database_generation.return_value = replace(self.generation,started="restarted",pid=124)
+        self.refused("DB_GENERATION_DRIFT")
+
+    def test_same_cid_restart_between_access_checks(self):
+        from dataclasses import replace
+        baseline = self.access_observation(self.machine)
+        p.verify_config_access.side_effect = [baseline,replace(baseline,
+            generation=replace(self.generation,started="restarted"))]
+        self.refused("CONFIG_ACCESS_DRIFT")
+
+    def test_sql_restart_before_consumption(self):
+        p.sql_postmaster_generation.side_effect = [("12345","1800000000.000001"),
+                                                   ("12345","1800000001.000001")]
+        self.refused("DB_SQL_GENERATION_DRIFT")
+
+    def test_same_cid_restart_before_guard_and_reload(self):
+        from dataclasses import replace
+        with self.helper.maintenance(PLAN,False):
+            p.database_generation.return_value = replace(self.generation,process_start="222")
+            with self.assertRaisesRegex(t.Hold,"DB_GENERATION_DRIFT"):
+                self.helper.guard_acl(BASE,db=self.db)
+            self.helper._target = BASE
+            with self.assertRaisesRegex(t.Hold,"DB_GENERATION_DRIFT"):
+                self.helper.reload_pg()
+            self.assertFalse(any("pg_reload_conf" in c.args[0] for c in self.db.execute.call_args_list))
+        self.assertIsNone(self.helper._observation)
+        self.assertIsNone(self.helper._sql_generation)
+
+    def test_sql_generation_drift_on_acl_mutating_connection(self):
+        with self.helper.maintenance(PLAN,False):
+            self.db.reset_mock()
+            p.sql_postmaster_generation.return_value = ("12345","1800000001.000001")
+            with self.assertRaisesRegex(t.Hold,"DB_SQL_GENERATION_DRIFT"):
+                self.helper.guard_acl(BASE,db=self.db)
+            self.assertFalse(any(c.args[0] in t.INSTALL for c in self.db.execute.call_args_list))
 
     def test_certificate_before_consumption(self):
         self.helper.verify_certificate_and_source.return_value = False

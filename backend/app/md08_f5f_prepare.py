@@ -1,4 +1,5 @@
 """MiniPC preparation. Pure plans and local observations only. No apply CLI."""
+from dataclasses import dataclass
 from pathlib import Path
 import json
 from importlib.metadata import version
@@ -36,6 +37,173 @@ def layout():
     return tuple(dict(Type="bind", Source=str(src), Destination=dst, RW=src == SOCKET,
                       Propagation="rprivate") for src, dst in MOUNTS)
 
+def startup_wrapper():
+    """Fixed external wrapper; the original PGDATA config is never modified."""
+    return (f"include = '{PGDATA_TARGET}/postgresql.conf'\n"
+            f"data_directory = '{PGDATA_TARGET}'\n"
+            f"hba_file = '{HBA}'\ninclude = '{TLS}'\n").encode()
+
+
+def config_access_policy(machine):
+    from .md08_f5i_access import ConfigAccess
+    # Legacy review without a profile remains same-UID only. A split profile
+    # is part of the already root-pinned complete review document.
+    policy = (ConfigAccess.parse(machine.review["config_access"]) if "config_access" in machine.review
+              else ConfigAccess(os.geteuid(), os.geteuid()))
+    policy.owner()
+    return policy
+
+
+def _proc_read(path, cap=32768):
+    with open(path, "rt", encoding="ascii") as stream:
+        raw = stream.read(cap+1)
+    require(0 < len(raw) <= cap, "DB_PROC_SIZE")
+    return raw
+
+
+def _process_start(pid):
+    fields = _proc_read(f"/proc/{pid}/stat", 4096).rsplit(")", 1)[-1].split()
+    require(len(fields) > 19 and fields[19].isdigit(), "DB_PID_START")
+    return fields[19]
+
+
+def _db_exec_metadata(cid, *args):
+    require((ops.ENABLED or tx.TRANSITION_ENABLED) and not ops.recovering()
+            and ops.hex64(cid), "OFF")
+    p = subprocess.run(["/usr/bin/docker", "--host", "unix:///var/run/docker.sock", "exec", "--user", "postgres", cid, *args],
+                       env={"LC_ALL": "C", "HOME": "/nonexistent", "DOCKER_CONFIG": "/nonexistent"},
+                       stdin=subprocess.DEVNULL, timeout=4, capture_output=True, check=True)
+    require(0 < len(p.stdout) <= 32768, "DB_PROC_SIZE")
+    return p.stdout.decode("ascii")
+
+
+@dataclass(frozen=True)
+class DatabaseGeneration:
+    cid: str
+    image: str
+    pid: int
+    started: str
+    process_start: str
+    host: tuple
+    inside: tuple
+    uidmap: str
+    gidmap: str
+    uid: int
+
+
+@dataclass(frozen=True)
+class ConfigObservation:
+    policy: object
+    generation: DatabaseGeneration
+    volume: str
+    config: tx.Config
+    files: tuple
+
+    @property
+    def binding(self):
+        # Content/inodes can change only at the reviewed CAS boundary; the
+        # database process, mount identity and access policy must not change.
+        return self.policy, self.generation, self.volume
+
+
+def database_generation(machine, policy):
+    """Corroborate and retain the exact postmaster process/namespace generation."""
+    from .md08_f5i_access import proc_status, corroborate_uid
+    require((ops.ENABLED or tx.TRANSITION_ENABLED) and not ops.recovering(), "OFF")
+    cid = machine.review["db_cid"]
+    require(ops.hex64(cid), "DB_CID")
+    fmt = ('{"id":{{json .Id}},"image":{{json .Image}},"pid":{{json .State.Pid}},'
+           '"running":{{json .State.Running}},"started":{{json .State.StartedAt}},'
+           '"privileged":{{json .HostConfig.Privileged}},"pid_mode":{{json .HostConfig.PidMode}}}')
+    def identity():
+        obj = _docker_json("inspect", "--type=container", "--format", fmt, cid)
+        require(obj["id"] == cid and obj["image"] == DB_IMAGE and obj["running"] is True
+                and obj["privileged"] is False and obj["pid_mode"] in ("", "private")
+                and type(obj["pid"]) is int and obj["pid"] > 1
+                and isinstance(obj["started"], str) and bool(obj["started"]), "DB_PID_IDENTITY")
+        return obj
+    first = identity()
+    pid = first["pid"]
+    prefix = f"/proc/{pid}/"
+    start = _process_start(pid)
+    host = proc_status(_proc_read(prefix+"status"))
+    uidmap, gidmap = _proc_read(prefix+"uid_map"), _proc_read(prefix+"gid_map")
+    inside = proc_status(_db_exec_metadata(cid, "/bin/cat", "/proc/1/status"))
+    result = corroborate_uid(policy, host, inside, uidmap, gidmap, pid)
+    require(identity() == first and _process_start(pid) == start
+            and proc_status(_proc_read(prefix+"status")) == host
+            and _proc_read(prefix+"uid_map") == uidmap and _proc_read(prefix+"gid_map") == gidmap,
+            "DB_PID_DRIFT")
+    return DatabaseGeneration(cid, first["image"], pid, first["started"], start,
+                              host, inside, uidmap, gidmap, result)
+
+
+def sql_postmaster_generation(db, cluster):
+    row = db.execute("""SELECT system_identifier::text,
+        extract(epoch FROM pg_postmaster_start_time())::text
+        FROM pg_control_system()""").fetchone()
+    require(type(row) is tuple and len(row) == 2 and row[0] == cluster
+            and isinstance(row[1], str) and re.fullmatch(r"[1-9][0-9]{0,19}\.[0-9]{6}", row[1])
+            is not None, "DB_SQL_GENERATION")
+    return row
+
+
+def verify_config_access(machine, *, key=False, inflight=None, expected=None):
+    """Before approval and every mutation, in addition to the live mount guard."""
+    from .md08_f5i_access import (directory_fd, parent_matches, read_file,
+                                  file_identity, CONFIG_NAMES)
+    policy = config_access_policy(machine)
+    # Do not replace or skip the existing PGDATA / RO / daemon checks.
+    volume = inspect_database(machine)
+    generation = database_generation(machine, policy)
+    names = set(CONFIG_NAMES)
+    if inflight is not None:
+        require(type(inflight) is str and re.fullmatch(r"\.md08-[0-9a-f]{32}", inflight) is not None,
+                "CONFIG_TEMP_NAME")
+        names.add(inflight)
+
+    def snapshot():
+        # Exact set and exact bytes, not just the ACL on each inode.
+        files = {}
+        with directory_fd(CONFIG, policy) as fd:
+            require(set(os.listdir(fd)) == names, "CONFIG_DIRECTORY_SET")
+            for name in sorted(names):
+                raw, info = read_file(fd, name, policy)
+                files[name] = raw, file_identity(info)
+            require(files["postgresql.conf"][0] == startup_wrapper(), "STARTUP_WRAPPER_DRIFT")
+            parent_matches(CONFIG, fd, policy)
+            require(set(os.listdir(fd)) == names, "CONFIG_DIRECTORY_SET")
+            # Recheck every entry after the last read (not only its own read).
+            for name, (_, identity) in files.items():
+                require(file_identity(os.stat(name, dir_fd=fd, follow_symlinks=False)) == identity,
+                        "CONFIG_RACE")
+            directory = file_identity(os.fstat(fd))
+            parent_matches(CONFIG, fd, policy)
+        config = tx.Config(files[HBA.name][0], files[TLS.name][0])
+        if expected is not None:
+            require(config == expected, "CONFIG_PAIR_DRIFT")
+        identities = (directory, tuple((name, ops.digest(raw), identity)
+                                       for name, (raw, identity) in files.items()))
+        return config, identities
+
+    observed = snapshot()
+    if key:
+        # Stat only, inside the verified DB. No key bytes, no ACL change.
+        result = _db_exec_metadata(machine.review["db_cid"], "stat", "-c", "%u:%a:%f:%h:%s",
+                                   "/run/md08-tls/server.key").strip()
+        require(re.fullmatch(r"[0-9]+:[0-7]+:[0-9a-fA-F]+:[0-9]+:[0-9]+", result) is not None,
+                "DB_KEY_METADATA")
+        owner, mode, kind, links, size = result.split(":")
+        require(int(owner) == generation.uid and int(mode, 8) == 0o600
+                and int(kind, 16) == stat.S_IFREG | 0o600 and int(links) == 1
+                and 0 < int(size) <= 65536, "DB_KEY_METADATA")
+    require(inspect_database(machine) == volume, "CONFIG_MOUNT_DRIFT")
+    require(snapshot() == observed, "CONFIG_OBSERVATION_DRIFT")
+    # The same CID/volume can survive a restart. Re-observe the actual
+    # process after the slow ACL/key/mount checks, not only before them.
+    require(database_generation(machine, policy) == generation, "DB_GENERATION_DRIFT")
+    return ConfigObservation(policy, generation, volume, *observed)
+
 
 def docker_map(obj, cid, address):
     require(ops.hex64(cid) and obj["Id"] == cid and obj["Image"] == DB_IMAGE
@@ -68,7 +236,9 @@ def docker_map(obj, cid, address):
         matches = [m for m, src, real, dst in entries if
                    overlap(dst, target) or overlap(src, source) or overlap(real, source)]
         require(len(matches) == 1 and
-                all(matches[0].get(k) == v for k, v in expected.items()), "DIRECTORY_BIND")
+                all(matches[0].get(k) == v for k, v in expected.items())
+                and matches[0].get("Mode", "") in ("", "rw" if expected["RW"] else "ro"),
+                "DIRECTORY_BIND")
     # Synthetic layout fixtures may omit PGDATA, but no supplied named
     # volume may be foreign. The live inspection requires exactly one.
     if any(m.get("Type") == "volume" for m in obj["Mounts"]):

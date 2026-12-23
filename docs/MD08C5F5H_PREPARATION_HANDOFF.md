@@ -54,7 +54,7 @@ HBA 설명까지 보존한 정확한 base64 바이트이므로 제3자 공유/CI
 | 모드 | 최상위 키와 필수 자료 |
 | --- | --- |
 | mount-review | `before, after`: 기존 및 후보 Docker Mounts 배열; `volume`: Name, Driver, Scope, HasOptions, Project, Volume, Mountpoint만; `docker_root`: 실제 root. 후보는 기존 PGDATA와 비밀번호 secret bind 유지 + 정확한 3개 준비 bind만 허용. 실제 driver 옵션은 출력하지 않는다. 기존/후보 daemon namespace, explicit Mounts 옵션, mountinfo 및 inode 검증 별도. |
-| config-review | `before_hba, before_tls`: 변경 전 정확한 UTF-8 바이트(문자열), `before_hba_sha256`, `certificate_sha256`: 검토 leaf PEM 파일 digest, `leaf_der_sha256`: leaf DER digest, `ca_sha256, wrong_ca_sha256`: 서로 다른 공개 CA 파일 digest, `acl_sha256`: 검토 설치 catalog digest, `source, wrong_source, db_ip`: 각각 다른 실제 사설 주소, `host_uid, db_host_uid`: 호스트에서 보이는 실제 매핑 UID. HBA는 기존 7규칙, TLS는 ssl off 한 줄만 허용. |
+| config-review | `before_hba, before_tls`: 변경 전 정확한 UTF-8 바이트(문자열), `before_hba_sha256`, `certificate_sha256`: 검토 leaf PEM 파일 digest, `leaf_der_sha256`: leaf DER digest, `ca_sha256, wrong_ca_sha256`: 서로 다른 공개 CA 파일 digest, `acl_sha256`: 검토 설치 catalog digest, `source, wrong_source, db_ip`: 각각 다른 실제 사설 주소, `host_uid, db_host_uid`: 호스트에서 보이는 실제 매핑 UID. HBA는 기존 7규칙, TLS는 ssl off 한 줄만 허용. F5I-R1: UID가 다르면 정확한 `config_access` 프로필이 추가로 필요하다(아래 참조). |
 | compose-review | `before, after`: 정규화된 전체 effective Compose JSON(고정 프로젝트/DB/backend/frontend; 기존 secret 및 named volume 유지); `startup`: 아래 동일. 타 서비스, 이미지, 볼륨 옵션, secret, 네트워크 및 다른 DB 설정 변경은 HOLD. 이 구조 검사는 실제 Compose 버전/정규화·mount 옵션과 Docker identity 검사를 대체하지 않는다. |
 | startup | `argv`는 기존 기본 ["postgres"], `image_id`는 기존 postgres 이미지 ID, `data_directory, config_file, hba_file`은 기존 PGDATA 내부 정확한 경로, `config_sha256, auto_conf_sha256`은 검토된 원본 두 파일의 해시. 비기본 시작 명령/경로는 도구를 확장 검토하기 전 HOLD. |
 | candidate-bundle | `receipt`: F5G-R3 출력 문자열, `mounts`: mount-review 객체, `config`: config-review 객체, `startup`: 위 시작 계약. 이력 해시 + 전체 입력 해시 + 각 후보 artifact SHA-256을 결합한다. 승인/신뢰파일/검사 영수증은 만들지 않는다. |
@@ -99,9 +99,10 @@ Compose 후보의 socket bind만 RW이고 설정/인증서 bind는 RO, rprivate,
    공용 안전 lock(`md08c4b-launcher.lock`), MD06 lock, private tmpfs/O_TMPFILE은
    실제 준비 승인 하에서 검증한다. 자동 실행 타이머 변경은 금지.
 2. 전용 `/run/folio-sentry/pg-admin`(ramza 소유 0700) 하위 socket만 공유한다.
-   관리 `~/.config/folio-sentry/pg-managed` 파일은 ramza 0600, 동일한 host-mapped PostgreSQL
-   UID가 읽어야 한다. UID가 다르면 적용 금지다. 0644/0777·PGDATA chown·Postgres UID 변경
-   등으로 우회하지 않는다. Host UID 실제 매핑, 부모 traverse, 소켓 login 및 root 전용
+   관리 `~/.config/folio-sentry/pg-managed`는 동일 UID에서 기존 0700/0600 정책을 유지한다.
+   F5I 실측 UID 분리(1000/70)는 아래 F5I-R1의 명시적 named-user POSIX ACL 계약으로만
+   허용 후보가 된다. 미검토 UID 불일치, 0644/0777, 일반 그룹 권한 부여, PGDATA chown,
+   PostgreSQL UID 변경은 모두 금지한다. Host UID 실제 매핑, 부모 traverse, 소켓 login 및 root 전용
    `/run/folio-sentry` 신뢰 경로는 현장 검증한다.
 3. `/run/folio-sentry/pg-certs`는 DB RO. `md08-db.internal` SAN의 공개 CA/leaf, 실제
    DB key/leaf 일치, 인증서 체인·유효기간, DB 키 소유권/0600 및 실제 읽기 권한,
@@ -170,3 +171,67 @@ PASS 및 기존 185개 역사 PASS, 218개 집중 PASS, F5G-R3 원본 SHA-256과
 SHA-256 및 24 GAP/9 UNTESTED/HOLD 분류 재검증 PASS. 신규 검사는 운영 DB 및
 Docker, KIS, 인증서 발급, 자격·승인 발급/소비, 격리 재실행을 하지 않는다.
 운영 진입 HOLD, 적용 모드 없음, 기존 600초·MD06 우선권 및 승인/활성화 차단 유지.
+
+### F5I-R1 — 실측 UID 분리(1000/70) 계약
+
+F5I 읽기 전용 인수(2026-12-23 09:39 KST): 운영/증적 불변, 기존 PGDATA/mountinfo,
+타이머 600초 및 최종 7개 guard PASS. PostgreSQL container UID/host-mapped UID 70,
+ramza UID 1000; 기존 `CONFIG_UID_MAPPING=HOLD_UID_MISMATCH`. 기존 185/242
+PASS 및 24 GAP/9 UNTESTED와 F5I 18 metadata GAP는 *이력*으로 유지한다.
+
+- 관리 디렉터리와 정확히 세 파일(`pg_hba.conf`, `md08-tls.conf`, 외부
+  `postgresql.conf` 래퍼)에만 검토된 POSIX access ACL을 사용한다.
+  사용자 1000 소유, 디렉터리 user::rwx/user:70:r-x/group::---/mask::r-x/other::---,
+  파일 user::rw-/user:70:r--/group::---/mask::r--/other::---.
+  표면 mode 0750/0640은 ACL mask의 표현이며 **owning group에 권한을 주지 않는다**.
+  기본 ACL, 다른 named user/group, write/execute 권한 확대, symlink/hardlink,
+  모호한 UID namespace 또는 ACL 미지원은 HOLD. DB에는 기존 RO bind만 허용.
+- config-review 입력에 기존 host_uid/db_host_uid와 함께
+  `"config_access":{"schema":"MD08_F5I_CONFIG_ACCESS_V1","host_uid":1000,"db_host_uid":70}`
+  를 명시한다. 기존 같은-UID 입력은 그대로 지원하고, 프로필 없는 UID 불일치는 계속 HOLD.
+  실제 root 신뢰 anchor가 pin하는 전체 review의 최상위 `config_access`에는 위 3개
+  필드만 사용한다(오프라인 설명 객체 전체를 복사하지 않는다).
+- 별도 승인된 최초 비운영 준비에서만 빈 신규 0700 디렉터리 및 새 0600 파일 inode를
+  생성한 후 `ConfigAccess.publish_new_directory` / `publish_new_file`로 정확한 ACL을
+  설치·재확인한다. 기존 파일/디렉터리에 일괄 ACL 설정, chown, chmod, sudo 실행하지
+  않는다. 이 PR은 초기 준비 실행 CLI를 제공하지 않는다. 실제 filesystem의 ACL 지원,
+  PostgreSQL 프로세스의 읽기 및 부모 경로 traverse, 소켓 연결은 별도 인수한다.
+- 기존 transition/rollback 경로는 root-pinned 프로필, 실제 postmaster PID/시작 세대,
+  host/container UID/GID map, DB 이미지/CID, mountinfo/PGDATA와 RO bind, 세 파일의
+  정확한 ACL 및 래퍼 bytes를 승인 소비 전과 개별 교체/원복/reload 직전에 확인한다.
+  기존 600초/MD06 priority/lock/ACL preflight/독립 세대 영수증를 유지한다.
+  새 inode만 0600으로 생성, bytes를 작성한 뒤 exact ACL + fsync, 원본/후보 inode와
+  내용 CAS, dirfd 상대 rename + directory fsync + readback을 수행한다.
+  외부 PGDATA 설정은 쓰지 않는다. 두 파일 사이 실패는 자동 복구·재시도하지 않고
+  기존 검토된 config-only rollback 경로로만 처리한다.
+- 개인키/비밀번호/운영 승인·실패 저널·증적에는 위 ACL을 절대 사용하지 않는다.
+  정방향/실행 준비 시 PostgreSQL 계정으로 key metadata(동일 DB UID, 정규 파일,
+  0600, 링크 1)만 확인하고 키를 열거나 발급하지 않는다. 독립 복구는 키 장애 때문에
+  막히지 않도록 원복에서는 키 검증을 요구하지 않는다.
+- 별도 실제 준비·복원·DB mapping/인증서 검증 전까지 준비/운영 진입 HOLD.
+  로컬 single-UID sandbox에서는 ACL system call을 합성해 실패/경합/왕복을 검사하며,
+  Hosted Linux의 별도 kernel ACL 시험에서 실제 xattr round-trip을 요구한다.
+  kernel ACL PASS도 MiniPC의 actual PostgreSQL read access 증명은 아니다.
+
+### F5I-R1-R1 — 승인 소비 직전 설정 및 DB 시작 세대 결합
+
+- PR #111의 F5D-R2 185건, F5I-R1 집중 280건 및 Hosted CI 1,725건 PASS와
+  기존 PASS/HOLD 기록은 이전 HEAD `2eded572c1a7b64350086f89a62e34b1dd5f3eb4`의
+  증적으로 유지한다. 신규 회귀 결과는 별도 기록이며 기존 HOLD를 해제하지 않는다.
+- D01: exact ACL에서 끝나지 않고 관리 디렉터리/파일 inode 관측, HBA·TLS 원본 bytes,
+  고정 래퍼와 임시 파일 집합을 두 차례 대조한다. 승인 소비 직전 최종 관측을
+  초기 관측과 비교하고, 같은 DB advisory transaction 안에서 호스트 설정 쌍,
+  PostgreSQL 매핑 bytes 및 install/rollback/config-only ACL 전제조건을 재검사한다.
+  불일치하면 승인 기록을 생성하지 않는다.
+- D02: CID/이미지, Docker PID/StartedAt, 호스트 process start, 실제 host/container
+  UID/GID 및 namespace map을 불변 관측으로 결합한다. 느린 ACL·key metadata·mount
+  검사 뒤에도 시작 세대를 재확인하며, maintenance 전 구간에서 같은 DB 세대와
+  mount/access 결합을 유지한다. 관리 소켓 SQL의 cluster와
+  `pg_postmaster_start_time()`도 동일하게 pin한다. ACL SQL 및 reload는 실제 변경
+  connection에서 다시 확인하며 파일 교체, reload 완료, 독립 접속 영수증 전후의
+  세대 변경은 HOLD다. 같은 CID의 재시작도 새로운 검토가 필요하다.
+- 기존 lock/CAS/600초 guard 및 PGDATA 보호를 그대로 사용하며, 독립 복구 시
+  키 metadata 검사 예외도 그대로 유지한다. 검사는 신뢰된 호스트와 협조적 lock
+  계약의 순차적 fail-closed 경계이며 임의 root/daemon 변경에 대한 원자성을
+  보장하지 않는다. MiniPC 실측·DB 적용·인증서 발급·운영 승인·MD08 활성화는
+  별도 승인 전까지 금지/미검증이다.

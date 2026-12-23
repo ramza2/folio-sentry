@@ -1,5 +1,5 @@
 """MiniPC binding. Consumes externally reviewed input only; no issuance API."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 import fcntl
 import json
@@ -182,7 +182,7 @@ class MiniPC(DockerSite):
         from .md08_f5f_writer import config as writer_probe_config
         prep.prerequisites(self, run)
         writer_probe_config(self)
-        prep.inspect_database(self)
+        prep.verify_config_access(self, key=True)
         require(not os.path.lexists(self.root/(run.uid+".writer-probe")), "WRITER_PROBE_REPLAY")
         for label in ("folio.md08.f5d", "foliosentry.md08c4b=oneshot"):
             require(not command("ps", "-aq", "--no-trunc", "--filter", "label="+label), "RESIDUAL")
@@ -390,9 +390,29 @@ class MaintenanceSite(tx.ConfigFiles):
         self.machine = machine
         self.review = machine.review["transition"]
         super().__init__(Path(self.review["hba_path"]), Path(self.review["tls_include"]), self.reload_pg)
+        self._observation = None
+        self._sql_generation = None
 
+    @contextmanager
     def local_admin(self):
-        return self.machine.local_admin()
+        with self.machine.local_admin() as db:
+            if self._observation is not None:
+                generation = prep.sql_postmaster_generation(db, self.machine.review["cluster"])
+                if self._sql_generation is None:
+                    self._sql_generation = generation
+                require(generation == self._sql_generation, "DB_SQL_GENERATION_DRIFT")
+            yield db
+
+    def _check_sql_generation(self, db):
+        if self._observation is not None:
+            require(self._sql_generation is not None and
+                    prep.sql_postmaster_generation(db, self.machine.review["cluster"]) ==
+                    self._sql_generation, "DB_SQL_GENERATION_DRIFT")
+
+    def _check_process_generation(self):
+        require(self._observation is not None and
+                prep.database_generation(self.machine, self.access) ==
+                self._observation.generation, "DB_GENERATION_DRIFT")
 
     def catalog_digest(self, db):
         return catalog_digest(db)
@@ -406,19 +426,29 @@ class MaintenanceSite(tx.ConfigFiles):
         ops.quiet(units, jobs, now)
         return type(self.review["expires"]) is int and self.review["expires"] > now
 
-    def _guard_change(self, expected):
+    def _guard_change(self, expected, *, db=None):
         require(getattr(self, "_active", False) and tx.TRANSITION_ENABLED, "NO_MAINTENANCE")
         require(not os.path.lexists(self.machine.root/"pending.json"), "PENDING")
         require(self.quiet(), "NOT_QUIET")
         if self.hba == prep.HBA:
-            prep.inspect_database(self.machine)
-            with self.local_admin() as db:
-                prep.mapped_bytes(db, expected)
-            require(self.quiet() and not os.path.lexists(self.machine.root/"pending.json"), "LAST_GUARD")
-        super()._guard_change(expected)
+            require(self._observation is not None, "NO_DB_GENERATION")
+            observed = prep.verify_config_access(self.machine, key=self.review["action"] == "install",
+                                                 inflight=getattr(self, "_inflight", None),
+                                                 expected=expected)
+            require(observed.binding == self._observation.binding, "CONFIG_ACCESS_DRIFT")
+            # For ACL/reload use the very connection which will mutate the DB.
+            with (self.local_admin() if db is None else nullcontext(db)) as connection:
+                self._check_sql_generation(connection)
+                prep.mapped_bytes(connection, expected)
+                self._check_process_generation()
+                require(self.quiet() and not os.path.lexists(self.machine.root/"pending.json"), "LAST_GUARD")
+                super()._guard_change(expected)
+                self._check_sql_generation(connection)
+        else:
+            super()._guard_change(expected)
 
-    def guard_acl(self, expected):
-        self._guard_change(expected)
+    def guard_acl(self, expected, *, db):
+        self._guard_change(expected, db=db)
 
     def compare_replace_reload(self, old, new):
         require(getattr(self, "_active", False) and new == self._target, "TRANSITION_TARGET")
@@ -441,32 +471,48 @@ class MaintenanceSite(tx.ConfigFiles):
         with ops.locked(root), ops.locked(self.machine.paths.md08_progress):
             require(not os.path.lexists(root/"pending.json"), "PENDING")
             prep.staged_review(self.machine, plan, reverse)
-            prep.inspect_database(self.machine)
-            with self.local_admin() as db, db.transaction():
-                tx._admin(db)
-                current = tx.Config(self._read(self.hba)[0], self._read(self.fragment)[0])
-                prep.transition_precheck(db, plan, current, action, self.catalog_digest)
-                prep.mapped_bytes(db, current)
-                require(db.execute("""SELECT current_setting('hba_file'),
-                      EXISTS(SELECT FROM pg_file_settings WHERE sourcefile=%s AND name='ssl'),
-                      NOT EXISTS(SELECT FROM pg_file_settings WHERE error IS NOT NULL)""",
-                      (str(self.fragment),)).fetchone() == (str(self.hba), True, True), "CONFIG_PATH")
-                if not reverse:
-                    require(self.verify_certificate_and_source(plan), "PRE_SPEND_TLS")
-                require(self.quiet() and not os.path.lexists(root/"pending.json"), "PRIORITY")
-                require(self.config_matches(current), "CONFIG_DRIFT")
-                prep.mapped_bytes(db, current)
-                prep.transition_precheck(db, plan, current, action, self.catalog_digest)
-                require(self.quiet() and not os.path.lexists(root/"pending.json"), "PRIORITY")
-                self.transition_started = time.time()
-                ops.once(root/("transition-"+self.machine.review_sha), action.encode())
-            self._target = plan.before if reverse else plan.candidate()
-            self._active = True
+            require(self._observation is None and self._sql_generation is None, "MAINTENANCE_BUSY")
             try:
+                self._observation = prep.verify_config_access(self.machine, key=not reverse)
+                self.access = self._observation.policy
+                with self.local_admin() as db, db.transaction():
+                    tx._admin(db)
+                    current = tx.Config(self._read(self.hba)[0], self._read(self.fragment)[0])
+                    require(current == self._observation.config, "CONFIG_PAIR_DRIFT")
+                    prep.transition_precheck(db, plan, current, action, self.catalog_digest)
+                    prep.mapped_bytes(db, current)
+                    require(db.execute("""SELECT current_setting('hba_file'),
+                          EXISTS(SELECT FROM pg_file_settings WHERE sourcefile=%s AND name='ssl'),
+                          NOT EXISTS(SELECT FROM pg_file_settings WHERE error IS NOT NULL)""",
+                          (str(self.fragment),)).fetchone() == (str(self.hba), True, True), "CONFIG_PATH")
+                    if not reverse:
+                        require(self.verify_certificate_and_source(plan), "PRE_SPEND_TLS")
+                    require(self.quiet() and not os.path.lexists(root/"pending.json"), "PRIORITY")
+                    require(self.config_matches(current), "CONFIG_DRIFT")
+                    prep.mapped_bytes(db, current)
+                    prep.transition_precheck(db, plan, current, action, self.catalog_digest)
+                    final = prep.verify_config_access(self.machine, key=not reverse, expected=current)
+                    require(final == self._observation, "CONFIG_ACCESS_DRIFT")
+                    # The slow access/key/mount checks are not a substitute for
+                    # final byte, SQL ACL and rollback preconditions.
+                    require(self.config_matches(current), "CONFIG_DRIFT")
+                    prep.mapped_bytes(db, current)
+                    prep.transition_precheck(db, plan, current, action, self.catalog_digest)
+                    self._check_process_generation()
+                    require(self.quiet() and not os.path.lexists(root/"pending.json"), "PRIORITY")
+                    require(self.config_matches(current), "CONFIG_DRIFT")
+                    self._check_sql_generation(db)
+                    self.transition_started = time.time()
+                    ops.once(root/("transition-"+self.machine.review_sha), action.encode())
+                self._target = plan.before if reverse else plan.candidate()
+                self._active = True
                 yield
             finally:
                 self._active = False
                 self._target = None
+                self.access = None
+                self._observation = None
+                self._sql_generation = None
 
     def verify_certificate_and_source(self, plan):
         raw = pinned(self.machine.config/"server.crt", plan.certificate_digest)
@@ -481,11 +527,14 @@ class MaintenanceSite(tx.ConfigFiles):
         require(tx.TRANSITION_ENABLED and getattr(self, "_active", False), "TRANSITION_OFF")
         with self.local_admin() as db:
             before = db.execute("SELECT pg_conf_load_time()").fetchone()[0]
-            self._guard_change(self._target)
+            self._guard_change(self._target, db=db)
             require(db.execute("SELECT pg_reload_conf()").fetchone() == (True,), "RELOAD")
             deadline = time.monotonic()+5
             while time.monotonic() < deadline:
                 if db.execute("SELECT pg_conf_load_time() > %s", (before,)).fetchone() == (True,):
+                    if self._observation is not None:
+                        self._check_process_generation()
+                        self._check_sql_generation(db)
                     return True
                 time.sleep(.1)
         return False
@@ -494,6 +543,8 @@ class MaintenanceSite(tx.ConfigFiles):
         tls = config.tls != b"ssl = off\n"
         require(self.config_matches(config), "CONFIG_DRIFT")
         with self.local_admin() as db:
+            if self._observation is not None:
+                self._guard_change(config, db=db)
             row = db.execute("""SELECT current_setting('ssl')='on',
                 NOT EXISTS(SELECT FROM pg_settings WHERE pending_restart),
                 NOT EXISTS(SELECT FROM pg_hba_file_rules WHERE error IS NOT NULL),
@@ -524,6 +575,8 @@ class MaintenanceSite(tx.ConfigFiles):
             prep.mapped_bytes(db, config)
             require(config_generation(db) == generation and reload_epoch(db) == loaded,
                     "PROBE_DRIFT")
+            if self._observation is not None:
+                self._guard_change(config, db=db)
         return True
 
 
