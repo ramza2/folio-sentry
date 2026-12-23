@@ -1,5 +1,6 @@
 """MiniPC preparation. Pure plans and local observations only. No apply CLI."""
 from dataclasses import dataclass
+from contextvars import ContextVar
 from pathlib import Path
 import json
 from importlib.metadata import version
@@ -67,8 +68,39 @@ def _process_start(pid):
     return fields[19]
 
 
+# Only fixed Docker inspect/proc metadata operations may use this scope. It
+# does not enable legacy transition, lease, writer, worker or relay entrypoints.
+_METADATA_REVIEW = ContextVar("md08_db_metadata_review", default=False)
+
+
+def _metadata_allowed():
+    return (ops.ENABLED or tx.TRANSITION_ENABLED or _METADATA_REVIEW.get()) and not ops.recovering()
+
+
+def transition_config_access(machine, **kwargs):
+    from .md08_f5n_transition import TransitionMachine
+    require(type(machine) is TransitionMachine, "TRANSITION_METADATA")
+    machine.check_trust()
+    token = _METADATA_REVIEW.set(True)
+    try:
+        return verify_config_access(machine, **kwargs)
+    finally:
+        _METADATA_REVIEW.reset(token)
+
+
+def transition_database_generation(machine, policy):
+    from .md08_f5n_transition import TransitionMachine
+    require(type(machine) is TransitionMachine, "TRANSITION_METADATA")
+    machine.check_trust()
+    token = _METADATA_REVIEW.set(True)
+    try:
+        return database_generation(machine, policy)
+    finally:
+        _METADATA_REVIEW.reset(token)
+
+
 def _db_exec_metadata(cid, *args):
-    require((ops.ENABLED or tx.TRANSITION_ENABLED) and not ops.recovering()
+    require(_metadata_allowed()
             and ops.hex64(cid), "OFF")
     p = subprocess.run(["/usr/bin/docker", "--host", "unix:///var/run/docker.sock", "exec", "--user", "postgres", cid, *args],
                        env={"LC_ALL": "C", "HOME": "/nonexistent", "DOCKER_CONFIG": "/nonexistent"},
@@ -109,7 +141,7 @@ class ConfigObservation:
 def database_generation(machine, policy):
     """Corroborate and retain the exact postmaster process/namespace generation."""
     from .md08_f5i_access import proc_status, corroborate_uid
-    require((ops.ENABLED or tx.TRANSITION_ENABLED) and not ops.recovering(), "OFF")
+    require(_metadata_allowed(), "OFF")
     cid = machine.review["db_cid"]
     require(ops.hex64(cid), "DB_CID")
     fmt = ('{"id":{{json .Id}},"image":{{json .Image}},"pid":{{json .State.Pid}},'
@@ -487,7 +519,7 @@ def verify_volume_origin(mounts, origin, entries):
 
 
 def _docker_json(*args):
-    require((ops.ENABLED or tx.TRANSITION_ENABLED) and not ops.recovering(), "OFF")
+    require(_metadata_allowed(), "OFF")
     out = subprocess.run(["/usr/bin/docker", "--host", "unix:///var/run/docker.sock", *args],
                          env={"LC_ALL": "C", "HOME": "/nonexistent", "DOCKER_CONFIG": "/nonexistent"},
                          stdin=subprocess.DEVNULL, timeout=4, capture_output=True, check=True)
@@ -497,7 +529,7 @@ def _docker_json(*args):
 
 def inspect_database(machine):
     """Local, read-only container and volume metadata; no DB files or secrets."""
-    require((ops.ENABLED or tx.TRANSITION_ENABLED) and not ops.recovering(), "OFF")
+    require(_metadata_allowed(), "OFF")
     cid = machine.review["db_cid"]
     require(ops.hex64(cid), "DB_CID")
     fmt = ('{"Id":{{json .Id}},"Image":{{json .Image}},"Config":{"Labels":{{json .Config.Labels}}},'
@@ -588,8 +620,12 @@ def independent_checks(admin, connections, review, started, tls):
     It neither acquires credentials nor publishes files. Backend PID + session start are
     correlated with the pinned cluster while all three client connections are open.
     """
-    from .md08_f5d_site import config_generation, hba_digest
     require(tx.TRANSITION_ENABLED and not ops.recovering(), "OFF")
+    return _independent_checks(admin, connections, review, started, tls)
+
+
+def _independent_checks(admin, connections, review, started, tls):
+    from .md08_f5d_site import config_generation, hba_digest
     require(type(tls) is bool and type(started) in (float, int)
             and 0 <= time.time() - started <= 5, "CHALLENGE_TIME")
     require(set(connections) == {"backend", "md06", "backup"}, "PROBE_SET")
