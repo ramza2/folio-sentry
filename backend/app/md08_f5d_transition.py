@@ -201,30 +201,36 @@ def revoke(db, run):
 
 
 class ConfigFiles:
-    """Two pre-provisioned private files under the site's exclusive maintenance lock.
+    """Two pre-provisioned managed files under the exclusive maintenance lock.
 
-    Existing PostgreSQL file ownership must match the helper UID. TLS here is
-    a dedicated included fragment, never the entire postgresql.conf.
+    Same-UID legacy files stay 0600; an explicitly reviewed split UID uses
+    exactly one named, read-only POSIX ACL on each fresh inode. Never touches
+    PGDATA, credentials, or the complete original postgresql.conf.
     """
-    def __init__(self, hba, fragment, reload_and_wait):
+    def __init__(self, hba, fragment, reload_and_wait, *, access=None):
         self.hba, self.fragment, self.reload = hba, fragment, reload_and_wait
+        self.access = access
+
+    def _policy(self):
+        import os
+        from .md08_f5i_access import ConfigAccess
+        policy = self.access if self.access is not None else ConfigAccess(os.geteuid(), os.geteuid())
+        require(isinstance(policy, ConfigAccess), "CONFIG_ACCESS_SCHEMA")
+        policy.owner()
+        if policy.split:
+            from .md08_f5f_prepare import HBA, TLS
+            require(self.hba == HBA and self.fragment == TLS, "MANAGED_PATHS")
+        return policy
 
     def _read(self, path):
-        import os
-        import stat
-        require(path.resolve(strict=True) == path, "CONFIG_ALIAS")
-        parent = path.parent.stat()
-        require(parent.st_uid == os.geteuid() and not parent.st_mode & 0o022, "CONFIG_PARENT")
-        fd = os.open(path, os.O_NOFOLLOW | os.O_RDONLY | os.O_NONBLOCK)
-        try:
-            info = os.fstat(fd)
-            require(info.st_mode == stat.S_IFREG | 0o600 and info.st_uid == os.geteuid()
-                    and info.st_nlink == 1 and 0 < info.st_size <= 1048576, "CONFIG_OWNER")
-            data = os.read(fd, info.st_size)
-            require(len(data) == info.st_size, "CONFIG_SHORT")
-            return data, info
-        finally:
-            os.close(fd)
+        from .md08_f5i_access import directory_fd, parent_matches, read_file
+        require(path in (self.hba, self.fragment) and self.hba != self.fragment
+                and self.hba.parent == self.fragment.parent, "CONFIG_PATH")
+        policy = self._policy()
+        with directory_fd(path.parent, policy) as fd:
+            result = read_file(fd, path.name, policy)
+            parent_matches(path.parent, fd, policy)
+            return result
 
     def config_matches(self, config):
         return (self.hba != self.fragment and self._read(self.hba)[0] == config.hba
@@ -235,28 +241,56 @@ class ConfigFiles:
 
     def _swap(self, path, old, new, expected):
         import os
-        import tempfile
-        from pathlib import Path
-        from .md08_f5d_ops import sync
+        from secrets import token_hex
+        from .md08_f5i_access import (MAX_CONFIG, directory_fd, file_identity,
+                                     parent_matches, read_file)
         require(TRANSITION_ENABLED, "TRANSITION_OFF")
-        original, before = self._read(path)
-        require(original == old, "CONFIG_CHANGED")
-        fd, name = tempfile.mkstemp(dir=path.parent, prefix=".md08-")
-        tmp = Path(name)
-        identity = os.fstat(fd)
-        try:
-            require(os.write(fd, new) == len(new), "CONFIG_WRITE")
-            os.fsync(fd)
-            self._guard_change(expected)
-            current, info = self._read(path)
-            require(current == old and os.path.samestat(info, before)
-                    and os.path.samestat(identity, tmp.lstat()), "CONFIG_RACE")
-            os.replace(tmp, path)
-            sync(path.parent)
-        finally:
-            os.close(fd)
-            if os.path.lexists(tmp) and os.path.samestat(identity, tmp.lstat()):
-                tmp.unlink()
+        require(path in (self.hba, self.fragment) and self.hba != self.fragment
+                and self.hba.parent == self.fragment.parent, "CONFIG_PATH")
+        require(type(new) is bytes and 0 < len(new) <= MAX_CONFIG, "CONFIG_SIZE")
+        policy = self._policy()
+        with directory_fd(path.parent, policy) as parent:
+            original, before = read_file(parent, path.name, policy)
+            require(original == old, "CONFIG_CHANGED")
+            name = ".md08-" + token_hex(16)
+            fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         0o600, dir_fd=parent)
+            identity = os.fstat(fd)
+            try:
+                require(os.write(fd, new) == len(new), "CONFIG_WRITE")
+                policy.publish_new_file(fd)
+                os.fsync(fd)
+                after = policy.check(fd)
+                require(getattr(self, "_inflight", None) is None, "CONFIG_TEMP_BUSY")
+                self._inflight = name
+                try:
+                    self._guard_change(expected)
+                finally:
+                    self._inflight = None
+                parent_matches(path.parent, parent, policy)
+                current, info = read_file(parent, path.name, policy)
+                staged, staged_info = read_file(parent, name, policy)
+                require(current == old and file_identity(info) == file_identity(before)
+                        and staged == new and file_identity(staged_info) == file_identity(after)
+                        and os.path.samestat(identity, staged_info), "CONFIG_RACE")
+                parent_matches(path.parent, parent, policy)
+                os.replace(name, path.name, src_dir_fd=parent, dst_dir_fd=parent)
+                os.fsync(parent)
+                written, published = read_file(parent, path.name, policy)
+                # rename can change ctime, but never inode identity.
+                require(written == new and os.path.samestat(published, after), "CONFIG_PUBLISH")
+                parent_matches(path.parent, parent, policy)
+            finally:
+                os.close(fd)
+                try:
+                    found = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    # Do not unlink a foreign replacement, even on a fault.
+                    if os.path.samestat(identity, found):
+                        os.unlink(name, dir_fd=parent)
+                        os.fsync(parent)
 
     def compare_replace_reload(self, old, new):
         require(TRANSITION_ENABLED and self.config_matches(old), "CONFIG_DRIFT")

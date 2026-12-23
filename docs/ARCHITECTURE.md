@@ -138,3 +138,10 @@ PGDATA·원본 startup을 보존한 검토 후보를 조립하고 effective Comp
 F5H-R1은 공유 HBA 구문 검증(주석 연속/비표준 구분자 차단), 유한 JSON 숫자와
 엄격한 canonical 직렬화, 기존 secret bind의 RW/Mode 일치 검증을 보완한다.
 기존 원본 바이트 및 실제 현장 검증 의무, 운영 진입 HOLD와 적용 금지는 유지한다.
+
+F5I-R1은 MiniPC F5I에서 확인된 UID 1000/70 불일치에 대해 비밀이 아닌 관리 설정
+3개만 exact named-user POSIX ACL로 분리한다. mode 0640/0750은 mask이며 owning
+group/other 권한은 0; DB UID에 읽기/디렉터리 traverse만 허용하고 bind RO 유지.
+root-pinned review + 실 postmaster namespace/PID + ACL/원본 bytes/PGDATA guard를
+적용·원복 전마다 확인하고 새 inode에 ACL/fsync/CAS/rename/readback을 적용한다.
+개인키·증적은 0600 유지, 실제 준비/활성화와 초기 ACL 설치는 별도 승인 전 HOLD.

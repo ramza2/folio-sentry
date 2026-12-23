@@ -182,7 +182,7 @@ class MiniPC(DockerSite):
         from .md08_f5f_writer import config as writer_probe_config
         prep.prerequisites(self, run)
         writer_probe_config(self)
-        prep.inspect_database(self)
+        prep.verify_config_access(self, key=True)
         require(not os.path.lexists(self.root/(run.uid+".writer-probe")), "WRITER_PROBE_REPLAY")
         for label in ("folio.md08.f5d", "foliosentry.md08c4b=oneshot"):
             require(not command("ps", "-aq", "--no-trunc", "--filter", "label="+label), "RESIDUAL")
@@ -411,7 +411,9 @@ class MaintenanceSite(tx.ConfigFiles):
         require(not os.path.lexists(self.machine.root/"pending.json"), "PENDING")
         require(self.quiet(), "NOT_QUIET")
         if self.hba == prep.HBA:
-            prep.inspect_database(self.machine)
+            require(prep.verify_config_access(self.machine, key=self.review["action"] == "install",
+                                              inflight=getattr(self, "_inflight", None)) == self.access,
+                    "CONFIG_ACCESS_DRIFT")
             with self.local_admin() as db:
                 prep.mapped_bytes(db, expected)
             require(self.quiet() and not os.path.lexists(self.machine.root/"pending.json"), "LAST_GUARD")
@@ -441,7 +443,7 @@ class MaintenanceSite(tx.ConfigFiles):
         with ops.locked(root), ops.locked(self.machine.paths.md08_progress):
             require(not os.path.lexists(root/"pending.json"), "PENDING")
             prep.staged_review(self.machine, plan, reverse)
-            prep.inspect_database(self.machine)
+            self.access = prep.verify_config_access(self.machine, key=not reverse)
             with self.local_admin() as db, db.transaction():
                 tx._admin(db)
                 current = tx.Config(self._read(self.hba)[0], self._read(self.fragment)[0])
@@ -457,6 +459,8 @@ class MaintenanceSite(tx.ConfigFiles):
                 require(self.config_matches(current), "CONFIG_DRIFT")
                 prep.mapped_bytes(db, current)
                 prep.transition_precheck(db, plan, current, action, self.catalog_digest)
+                require(prep.verify_config_access(self.machine, key=not reverse) == self.access,
+                        "CONFIG_ACCESS_DRIFT")
                 require(self.quiet() and not os.path.lexists(root/"pending.json"), "PRIORITY")
                 self.transition_started = time.time()
                 ops.once(root/("transition-"+self.machine.review_sha), action.encode())
@@ -467,6 +471,7 @@ class MaintenanceSite(tx.ConfigFiles):
             finally:
                 self._active = False
                 self._target = None
+                self.access = None
 
     def verify_certificate_and_source(self, plan):
         raw = pinned(self.machine.config/"server.crt", plan.certificate_digest)

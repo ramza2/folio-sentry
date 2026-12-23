@@ -241,11 +241,28 @@ class MaintenanceBoundary(unittest.TestCase):
                               (t,"_admin",Mock()),
                               (ops,"once",Mock()),(site.os.path,"lexists",Mock(return_value=False))):
             self.enterContext(patch.object(obj,key,value))
+        # Existing tests model the new live UID/ACL observation as a stable
+        # policy, while still exercising the previous live mapping boundary.
+        from app.md08_f5i_access import ConfigAccess
+        import os
+        def access(machine, **kwargs):
+            p.inspect_database(machine)
+            return ConfigAccess(os.geteuid(), os.geteuid())
+        self.enterContext(patch.object(p, "verify_config_access", side_effect=access))
 
     def refused(self, code):
         with self.assertRaisesRegex(t.Hold,code), self.helper.maintenance(PLAN,False):
             self.fail("unexpected admission")
         ops.once.assert_not_called()
+
+    def test_uid_acl_refusal_before_consumption(self):
+        p.verify_config_access.side_effect = t.Hold("CONFIG_ACCESS_ACL")
+        self.refused("CONFIG_ACCESS_ACL")
+
+    def test_uid_access_drift_before_consumption(self):
+        from app.md08_f5i_access import ConfigAccess
+        p.verify_config_access.side_effect = [ConfigAccess(1000,70), ConfigAccess(1000,71)]
+        self.refused("CONFIG_ACCESS_DRIFT")
 
     def test_certificate_before_consumption(self):
         self.helper.verify_certificate_and_source.return_value = False

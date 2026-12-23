@@ -12,6 +12,7 @@ import sys
 from . import md08_f5d_transition as tx
 from . import md08_f5f_prepare as prep
 from .md08_f5d_transition import require
+from .md08_f5i_access import ConfigAccess, valid_uid
 
 MAIN = "a0b56a7ea849a2c55dae7f70e4fd894a0d1ffd92"
 OPERATING = "b7cc604858cf3bbff35167f1a553be01a1399e83"
@@ -166,7 +167,7 @@ def plan_report(raw):
                 proposed_venv=VENV, projection=PROJECTION, review_directory=REVIEW_DIR,
                 mount_proposal=mount_proposal(),
                 mount_proposal_status="INCOMPLETE_NOT_DEPLOYABLE",
-                extra_conditions=["fresh backup and recovery proof", "same mapped UID for 0600 config",
+                extra_conditions=["fresh backup and recovery proof", "same UID 0600 or independently reviewed exact named-user read ACL for separate mapped UID",
                                   "private shared admission lock (not provisioned in F5G-R3)",
                                   "prove O_TMPFILE writes in dedicated tmpfs during separately approved prep",
                                   "no unknown existing sessions or Pending", "fresh DB cluster/CID and generations",
@@ -245,15 +246,28 @@ def mount_review(data):
                                 "DB cluster and loaded config, actual UID and read permissions"])
 
 
+def config_access(data):
+    uids = data["host_uid"], data["db_host_uid"]
+    require(all(valid_uid(uid) for uid in uids), "CONFIG_UID_MAPPING")
+    policy = ConfigAccess(*uids)
+    if "config_access" in data:
+        require(ConfigAccess.parse(data["config_access"]) == policy, "CONFIG_UID_MAPPING")
+    else:
+        require(not policy.split, "CONFIG_UID_MAPPING")
+    return policy
+
+
 def config_candidate(data):
     """Build exact forward/rollback bytes in memory, never load files or issue approval.
 
     The caller supplies future independently reviewed values; a digest format is not trust.
     CLI reports only their hashes, so raw HBA comments are not leaked.
     """
-    _keys(data, ("before_hba", "before_tls", "before_hba_sha256", "source", "wrong_source",
-                 "db_ip", "certificate_sha256", "leaf_der_sha256", "ca_sha256", "wrong_ca_sha256",
-                 "acl_sha256", "host_uid", "db_host_uid"))
+    require(type(data) is dict, "INPUT_FIELDS")
+    fields = ("before_hba", "before_tls", "before_hba_sha256", "source", "wrong_source",
+              "db_ip", "certificate_sha256", "leaf_der_sha256", "ca_sha256", "wrong_ca_sha256",
+              "acl_sha256", "host_uid", "db_host_uid")
+    _keys(data, (*fields, "config_access") if "config_access" in data else fields)
     for key in ("before_hba", "before_tls"):
         require(type(data[key]) is str and 0 < len(data[key].encode()) <= MAX_INPUT
                 and "\x00" not in data[key], "CONFIG_BYTES")
@@ -262,9 +276,7 @@ def config_candidate(data):
         require(_hex(data[key]), "CONFIG_PIN")
     require(len({data[k] for k in ("certificate_sha256", "ca_sha256", "wrong_ca_sha256")}) == 3,
             "CERTIFICATE_PIN_SEPARATION")
-    uids = data["host_uid"], data["db_host_uid"]
-    require(all(type(uid) is int and 0 < uid < 2**32-1 for uid in uids) and uids[0] == uids[1],
-            "CONFIG_UID_MAPPING")
+    config_access(data)
     addresses = tuple(tx.private_address(data[k]) for k in ("source", "wrong_source", "db_ip"))
     require(len(set(addresses)) == 3 and addresses == tuple(data[k] for k in ("source", "wrong_source", "db_ip")),
             "SOURCE_SEPARATION")
@@ -282,7 +294,7 @@ def config_review(data):
                 hba_file=candidate["hba_file"], required_include=candidate["include"],
                 supplied_pins={k: data[k] for k in ("certificate_sha256", "leaf_der_sha256",
                                                    "ca_sha256", "wrong_ca_sha256", "acl_sha256")},
-                initial_tls="ssl = off\n",
+                initial_tls="ssl = off\n", config_access=config_access(data).describe(),
                 still_required=["actual original config and launch identity",
                                 "actual UID mapping and key ownership/chain/leaf match",
                                 "independent catalog digest and pinned sources",
@@ -300,9 +312,7 @@ def startup_candidate(data):
             and _hex(data["config_sha256"]) and _hex(data["auto_conf_sha256"]), "ORIGINAL_STARTUP")
     # An external wrapper references PGDATA's unchanged original file. No editing it.
     path = str(prep.CONFIG/"postgresql.conf")
-    raw = (f"include = '{data['config_file']}'\n"
-           f"data_directory = '{prep.PGDATA_TARGET}'\n"
-           f"hba_file = '{prep.HBA}'\ninclude = '{prep.TLS}'\n").encode()
+    raw = prep.startup_wrapper()
     return {"path": path, "bytes": raw, "command": ["postgres", "-c", "config_file="+path],
             "original_argv": data["argv"], "original_config_sha256": data["config_sha256"],
             "original_auto_conf_sha256": data["auto_conf_sha256"], "image_id": data["image_id"]}
