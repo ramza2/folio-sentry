@@ -236,15 +236,30 @@ class ConfigFiles:
         return (self.hba != self.fragment and self._read(self.hba)[0] == config.hba
                 and self._read(self.fragment)[0] == config.tls)
 
+    def _change_enabled(self):
+        return TRANSITION_ENABLED
+
     def _guard_change(self, expected):
-        require(TRANSITION_ENABLED and self.config_matches(expected), "CONFIG_DRIFT")
+        require(self._change_enabled() and self.config_matches(expected), "CONFIG_DRIFT")
+
+    def _prepare_publication(self, path, old, new, before, staged):
+        """F5N may durably bind the staged inode before the final CAS check."""
+        return None
+
+    def _record_publication(self, path, raw, info):
+        """F5N may retain the published inode after rename/fsync/readback."""
+        return None
+
+    def _before_publish(self):
+        """Optional final local deadline check; never perform extra I/O here."""
+        return None
 
     def _swap(self, path, old, new, expected):
         import os
         from secrets import token_hex
         from .md08_f5i_access import (MAX_CONFIG, directory_fd, file_identity,
                                      parent_matches, read_file)
-        require(TRANSITION_ENABLED, "TRANSITION_OFF")
+        require(self._change_enabled(), "TRANSITION_OFF")
         require(path in (self.hba, self.fragment) and self.hba != self.fragment
                 and self.hba.parent == self.fragment.parent, "CONFIG_PATH")
         require(type(new) is bytes and 0 < len(new) <= MAX_CONFIG, "CONFIG_SIZE")
@@ -267,6 +282,7 @@ class ConfigFiles:
                     self._guard_change(expected)
                 finally:
                     self._inflight = None
+                self._prepare_publication(path, old, new, before, after)
                 parent_matches(path.parent, parent, policy)
                 current, info = read_file(parent, path.name, policy)
                 staged, staged_info = read_file(parent, name, policy)
@@ -274,12 +290,14 @@ class ConfigFiles:
                         and staged == new and file_identity(staged_info) == file_identity(after)
                         and os.path.samestat(identity, staged_info), "CONFIG_RACE")
                 parent_matches(path.parent, parent, policy)
+                self._before_publish()
                 os.replace(name, path.name, src_dir_fd=parent, dst_dir_fd=parent)
                 os.fsync(parent)
                 written, published = read_file(parent, path.name, policy)
                 # rename can change ctime, but never inode identity.
                 require(written == new and os.path.samestat(published, after), "CONFIG_PUBLISH")
                 parent_matches(path.parent, parent, policy)
+                self._record_publication(path, written, published)
             finally:
                 os.close(fd)
                 try:
@@ -293,7 +311,7 @@ class ConfigFiles:
                         os.fsync(parent)
 
     def compare_replace_reload(self, old, new):
-        require(TRANSITION_ENABLED and self.config_matches(old), "CONFIG_DRIFT")
+        require(self._change_enabled() and self.config_matches(old), "CONFIG_DRIFT")
         self._swap(self.hba, old.hba, new.hba, old)
         self._swap(self.fragment, old.tls, new.tls, Config(new.hba, old.tls))
         self._guard_change(new)

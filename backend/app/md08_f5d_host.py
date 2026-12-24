@@ -13,9 +13,9 @@ from .md08_f5d_transition import _admin, lease, revoke, require, Hold
 from .md08_f5d_relay import FixedRelay, DB, HTTPS
 
 
-def system_schedule():
+def system_schedule(*, timeout=lambda seconds: seconds):
     def output(*args):
-        return subprocess.run(args, capture_output=True, check=True, timeout=2,
+        return subprocess.run(args, capture_output=True, check=True, timeout=timeout(2),
                               env={"LC_ALL": "C", "XDG_RUNTIME_DIR": f"/run/user/{os.geteuid()}"},
                               text=True).stdout.strip()
 
