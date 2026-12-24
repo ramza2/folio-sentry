@@ -242,6 +242,14 @@ class ConfigFiles:
     def _guard_change(self, expected):
         require(self._change_enabled() and self.config_matches(expected), "CONFIG_DRIFT")
 
+    def _prepare_publication(self, path, old, new, before, staged):
+        """F5N may durably bind the staged inode before the final CAS check."""
+        return None
+
+    def _record_publication(self, path, raw, info):
+        """F5N may retain the published inode after rename/fsync/readback."""
+        return None
+
     def _before_publish(self):
         """Optional final local deadline check; never perform extra I/O here."""
         return None
@@ -274,6 +282,7 @@ class ConfigFiles:
                     self._guard_change(expected)
                 finally:
                     self._inflight = None
+                self._prepare_publication(path, old, new, before, after)
                 parent_matches(path.parent, parent, policy)
                 current, info = read_file(parent, path.name, policy)
                 staged, staged_info = read_file(parent, name, policy)
@@ -288,6 +297,7 @@ class ConfigFiles:
                 # rename can change ctime, but never inode identity.
                 require(written == new and os.path.samestat(published, after), "CONFIG_PUBLISH")
                 parent_matches(path.parent, parent, policy)
+                self._record_publication(path, written, published)
             finally:
                 os.close(fd)
                 try:

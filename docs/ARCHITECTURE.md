@@ -168,3 +168,11 @@ forward 최소 시간과 inverse 예비시간을 예약 이전 분리한다. ACL
 loaded HBA/TLS/reload 세대로 결합된 소유권이 확인될 때만 허용한다.
 F5M에서 확정한 R4 저널 실체와 SQL baseline generation을 재검증하며
 기존 PASS/HOLD 기록과 root review 분리를 유지한다.
+
+F5N-R1-R2는 관리 HBA/TLS의 staged 및 게시 inode·내용을 파일별 exclusive
+intent/receipt에 연결하고, 같은 실행의 reload intent/확정 generation을
+ACL install/inverse transaction seal로 결합한다. 원복은 검증된 변경 파일만
+대상으로 하며 동일 bytes의 외부 교체, 세대 변경, 미확정 reload/receipt는
+HOLD한다. ACL COMMIT 직전 실제 파일 및 durable intent/ready/inverse 기록을
+재확인하고 미확정 상태에서는 transaction abort한다. 기존 승인 분리,
+600초/60초, 보호 경계와 과거 증적은 변경하지 않는다.

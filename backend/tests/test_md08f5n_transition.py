@@ -343,6 +343,11 @@ class MutationBoundaryTests(unittest.TestCase):
         # the exact durable ACL intent/XID/ownership implementation.
         self.b.record_acl_intent=Mock()
         self.b.record_acl_ready=Mock()
+        self.b.verify_acl_precommit=Mock()
+        self.b.record_acl_inverse=Mock()
+        self.b.verify_acl_inverse_precommit=Mock()
+        self.b.config_owner=Mock()
+        self.b.config_owner.no_mutation.return_value=True
         self.b.own_acl=Mock()
         self.b.acl_intent={"generation":"loaded","reload":NOW,"hba":"h"}
         self.b.acl_ready={"objects":"test"}

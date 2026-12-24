@@ -22,6 +22,7 @@ from . import md08_f5d_site as site, md08_f5f_prepare as prep
 from .md08_f5d_evidence import encode, fingerprint
 from .md08_f5d_transition import require
 from . import md08_f5n_safety as safety
+from . import md08_f5n_ownership as ownership
 
 PURPOSE = "MD08_F5N_DB_TRANSITION_ONLY"
 ANCHOR = Path("/etc/folio-sentry/f5n-db-transition.sha256")
@@ -34,7 +35,7 @@ ACL_INTENT = "f5n-db-transition.acl-intent.json"
 ACL_READY = "f5n-db-transition.acl-ready.json"
 ACL_COMMIT = "f5n-db-transition.acl-commit.json"
 ACL_INVERSE = "f5n-db-transition.acl-inverse.json"
-RECORDS = (ATTEMPT, RESULT, FORWARD, INVERSE, ACL_INTENT, ACL_READY, ACL_COMMIT, ACL_INVERSE)
+RECORDS = (ATTEMPT, RESULT, FORWARD, INVERSE, ACL_INTENT, ACL_READY, ACL_COMMIT, ACL_INVERSE) + ownership.RECORDS
 # These are independent from the runtime review / owner / approval file names.
 DIGESTS = frozenset(("evidence", "prior_r4_journal", "baseline_catalog", "installed_catalog",
     "rollback_catalog", "baseline_hba", "baseline_tls", "candidate_hba", "candidate_tls",
@@ -443,6 +444,8 @@ class TransitionSite(tx.ConfigFiles):
         self._reserved = False
         self.acl_intent = None
         self.acl_ready = None
+        self.acl_record_ids = {}
+        self.config_owner = None
 
     def quiet(self):
         return self.machine.quiet()
@@ -482,6 +485,20 @@ class TransitionSite(tx.ConfigFiles):
         self.machine.require_budget()
         return True
 
+    def _owned_config(self):
+        require(self.config_owner is not None, "DB_CONFIG_OWNERSHIP_MISSING")
+        return self.config_owner
+
+    def _prepare_publication(self, path, old, new, before, staged):
+        self.machine.require_budget()
+        self._owned_config().prepare(path.name, old, new, before, staged)
+
+    def _record_publication(self, path, raw, info):
+        # Record an already completed rename even if time ran out during fsync.
+        # No further mutation is authorized by recording this receipt.
+        self._owned_config().published(path.name, raw, info)
+        self.machine.require_budget()
+
     def _before_publish(self):
         self.machine.require_budget()
 
@@ -491,12 +508,32 @@ class TransitionSite(tx.ConfigFiles):
     def _observe(self, **kwargs):
         return prep.transition_config_access(self.machine, **kwargs)
 
-    def _guard_change(self, expected, *, db=None):
+    def _verify_config_snapshot(self):
+        """Final local inode guard after slow metadata/SQL checks."""
+        from .md08_f5i_access import directory_fd, parent_matches, read_file, file_identity
+        inflight = getattr(self, "_inflight", None)
+        names = ownership.ALL_FILES | ({inflight} if inflight is not None else set())
+        policy = self._policy()
+        with directory_fd(self.hba.parent, policy) as fd:
+            require(set(os.listdir(fd)) == names, "DB_CONFIG_FILE_SET")
+            rows = []
+            for name in sorted(names):
+                raw, info = read_file(fd, name, policy)
+                rows.append((name, ops.digest(raw), file_identity(info)))
+            require(set(os.listdir(fd)) == names and all(
+                file_identity(os.stat(name, dir_fd=fd, follow_symlinks=False)) == identity
+                for name, _, identity in rows), "DB_CONFIG_OWNER_DRIFT")
+            parent_matches(self.hba.parent, fd, policy)
+            self._owned_config().verify_snapshot((file_identity(os.fstat(fd)), tuple(rows)), inflight)
+
+    def _guard_change(self, expected, *, db=None, pending_epoch=None):
         from contextlib import nullcontext
         require(self._change_enabled() and self.quiet(), "DB_CHANGE_GUARD")
         obs = self._observe(key=self._phase == "forward",
                             inflight=getattr(self, "_inflight", None), expected=expected)
         require(obs.binding == self.observation.binding, "DB_MOUNT_OR_PROCESS_DRIFT")
+        owner = self._owned_config()
+        owner.verify_snapshot(obs.files, getattr(self, "_inflight", None))
         with (self.local_admin() if db is None else nullcontext(db)) as connection:
             self._generation(connection)
             prep.mapped_bytes(connection, expected)
@@ -505,23 +542,66 @@ class TransitionSite(tx.ConfigFiles):
             require(self.quiet(), "DB_PRIORITY")
             super()._guard_change(expected)
             self._generation(connection)
+            epoch = site.reload_epoch(connection)
+            if pending_epoch is not None:
+                require(epoch == pending_epoch, "DB_RELOAD_GENERATION_DRIFT")
+                owner.verify_load(epoch, pending=True)
+            else:
+                generation = None if owner.load_dirty() else site.config_generation(connection)
+                owner.verify_load(epoch, generation)
+            self._verify_config_snapshot()
 
     def compare_replace_reload(self, old, new):
-        require(new == self._target and self._change_enabled(), "DB_TARGET")
-        return super().compare_replace_reload(old, new)
+        require(new == self._target and self._change_enabled() and old != new, "DB_TARGET")
+        self._guard_change(old)
+        # Inverse never replaces an unchanged file (including a partial HBA-only
+        # forward publication). The shared legacy helper's contract is unchanged.
+        if old.hba != new.hba:
+            self._swap(self.hba, old.hba, new.hba, old)
+        if old.tls != new.tls:
+            self._swap(self.fragment, old.tls, new.tls, tx.Config(new.hba, old.tls))
+        self._guard_change(new)
+        return self.reload() is True
 
     def reload_pg(self):
+        owner = self._owned_config()
         with self.local_admin() as db:
-            before = site.reload_epoch(db)
             self._guard_change(self._target, db=db)
+            before = owner.epoch
+            require(site.reload_epoch(db) == before, "DB_RELOAD_GENERATION_DRIFT")
+            self.machine.require_budget(safety.SQL_STEP_SECONDS)
+            owner.start_reload()
+            # Bind the intent to the same files / prior epoch before signalling.
+            # No retry even on ambiguous command or receipt failure.
+            last = self._observe(expected=self._target)
+            require(last.binding == self.observation.binding, "DB_MOUNT_OR_PROCESS_DRIFT")
+            owner.verify_snapshot(last.files)
+            require(site.reload_epoch(db) == before, "DB_RELOAD_GENERATION_DRIFT")
+            self._verify_config_snapshot()
             require(db.execute("SELECT pg_reload_conf()").fetchone() == (True,), "DB_RELOAD")
-            limit = time.monotonic() + 5
-            while time.monotonic() < limit:
-                self.machine.require_budget()
-                if site.reload_epoch(db) > before:
+        limit = time.monotonic() + 5
+        while time.monotonic() < limit:
+            self.machine.require_budget()
+            # Use a new session: a session alive during SIGHUP can observe its
+            # own reload time rather than the postmaster's canonical epoch.
+            with self.local_admin() as db:
+                epoch = site.reload_epoch(db)
+                if epoch != before:
+                    require(epoch > before, "DB_RELOAD_GENERATION_DRIFT")
+                    self._guard_change(self._target, db=db, pending_epoch=epoch)
+                    generation = site.config_generation(db)
+                    require(site.reload_epoch(db) == epoch, "DB_RELOAD_GENERATION_DRIFT")
+            if epoch != before:
+                # Corroborate the first changed epoch in a second new session.
+                # Do not adopt a later epoch if another reload raced ours.
+                with self.local_admin() as db:
+                    self._guard_change(self._target, db=db, pending_epoch=epoch)
+                    require(site.config_generation(db) == generation
+                            and site.reload_epoch(db) == epoch, "DB_RELOAD_GENERATION_DRIFT")
+                    owner.finish_reload(epoch, generation)
                     self._guard_change(self._target, db=db)
                     return True
-                time.sleep(.1)
+            time.sleep(.1)
         return False
 
     def certificate_and_route(self, plan):
@@ -556,6 +636,12 @@ class TransitionSite(tx.ConfigFiles):
             require(self.quiet() and self.config_matches(plan.before), "DB_FINAL_GUARD")
             # Consume the DB-only review under the advisory lock and all
             # host locks, not before the final checked SQL transaction.
+            epoch, generation = site.reload_epoch(db), site.config_generation(db)
+            require(generation == self.review["load_generation"], "DB_LOAD_PIN")
+            self.config_owner = ownership.ConfigOwnership(self.machine.root,
+                {"review_sha": self.machine.review_sha, "db_cid": self.review["db_cid"],
+                 "sql_generation": fingerprint(self.sql_generation)},
+                final.files, epoch, generation)
             reserve()
             self._reserved = True
         return plan
@@ -584,6 +670,7 @@ class TransitionSite(tx.ConfigFiles):
         require((phase == "forward" and self._phase is None) or
                 (phase == "inverse" and self._phase == "forward"), "DB_PHASE")
         self._phase_record(phase)
+        self._owned_config().enter(phase)
         self._phase, self._target, self.started = phase, target, time.time()
 
     def probes(self, config):
@@ -631,10 +718,11 @@ class TransitionSite(tx.ConfigFiles):
         record = {"review_sha": self.machine.review_sha, "phase": "acl-install",
                   "db_cid": self.review["db_cid"], "sql_generation": fingerprint(self.sql_generation),
                   "generation": generation, "reload": reload_time, "hba": site.hba_digest(db),
+                  "config_seal": self._owned_config().loaded_seal(),
                   "baseline_catalog": self.review["baseline_catalog"],
                   "installed_catalog": plan.acl_digest, "xid": xid}
         self.machine.require_budget(safety.SQL_STEP_SECONDS)
-        ops.once(self.machine.root/ACL_INTENT, encode(record))
+        self._write_acl_record(ACL_INTENT, record)
         self.acl_intent = record
 
     def record_acl_ready(self, db):
@@ -643,11 +731,74 @@ class TransitionSite(tx.ConfigFiles):
         require(site.config_generation(db) == intent["generation"]
                 and site.reload_epoch(db) == intent["reload"]
                 and site.hba_digest(db) == intent["hba"], "DB_ACL_GENERATION")
+        require(self._owned_config().loaded_seal() == intent["config_seal"],
+                "DB_ACL_CONFIG_SEAL")
         ready = {"intent": ops.digest(encode(intent)),
                  "objects": acl_object_identity(db, intent["xid"])}
         self.machine.require_budget(safety.SQL_STEP_SECONDS)
-        ops.once(self.machine.root/ACL_READY, encode(ready))
+        self._write_acl_record(ACL_READY, ready)
         self.acl_ready = ready
+
+    def _write_acl_record(self, name, record):
+        data = encode(record)
+        ops.once(self.machine.root/name, data)
+        actual, identity = ownership.read_record(self.machine.root, name)
+        require(data == actual, "DB_ACL_RECORD_DRIFT")
+        self.acl_record_ids[name] = identity
+
+    def _acl_record_matches(self, name, record):
+        try:
+            actual, identity = ownership.read_record(self.machine.root, name)
+            return actual == encode(record) and self.acl_record_ids.get(name) == identity
+        except (OSError, tx.Hold):
+            return False
+
+    def verify_acl_precommit(self, db, plan):
+        """Last in-transaction guard; a missing or changed receipt means abort."""
+        intent, ready = self.acl_intent, self.acl_ready
+        require(intent is not None and ready is not None, "DB_ACL_READY_DRIFT")
+        self._guard_change(plan.candidate(), db=db)
+        require(site.config_generation(db) == intent["generation"]
+                and site.reload_epoch(db) == intent["reload"]
+                and site.hba_digest(db) == intent["hba"], "DB_ACL_GENERATION")
+        require(xid8(db.execute("SELECT pg_current_xact_id()::text").fetchone()[0]) == intent["xid"]
+                and catalog_pin(db) == plan.acl_digest
+                and acl_object_identity(db, intent["xid"]) == ready["objects"], "DB_ACL_PRECOMMIT")
+        self._verify_config_snapshot()
+        require(self._owned_config().loaded_seal() == intent["config_seal"], "DB_ACL_CONFIG_SEAL")
+        # Read both durable records last, immediately before BudgetConnection's
+        # existing COMMIT time guard. No SQL mutation follows this check.
+        require(self._acl_record_matches(ACL_INTENT, intent)
+                and self._acl_record_matches(ACL_READY, ready)
+                and ready["intent"] == ops.digest(encode(intent))
+                and not any(os.path.lexists(self.machine.root/name)
+                            for name in (ACL_COMMIT, ACL_INVERSE)), "DB_ACL_PRECOMMIT_RECORD")
+        self.machine.require_budget(safety.SQL_STEP_SECONDS)
+
+    def record_acl_inverse(self):
+        record = {"ready": self.acl_ready, "review_sha": self.machine.review_sha,
+                  "phase": "acl-inverse"}
+        self._write_acl_record(ACL_INVERSE, record)
+        return record
+
+    def verify_acl_inverse_precommit(self, db, current, record):
+        self._guard_change(current, db=db)
+        intent, ready = self.acl_intent, self.acl_ready
+        require(intent is not None and ready is not None
+                and acl_xact_status(db, intent["xid"]) == "committed"
+                and catalog_pin(db) == self.review["rollback_catalog"]
+                and site.config_generation(db) == intent["generation"]
+                and site.reload_epoch(db) == intent["reload"]
+                and site.hba_digest(db) == intent["hba"], "DB_ACL_INVERSE_PRECOMMIT")
+        self._verify_config_snapshot()
+        require(self._owned_config().loaded_seal() == intent["config_seal"], "DB_ACL_CONFIG_SEAL")
+        require(self._acl_record_matches(ACL_INTENT, intent)
+                and self._acl_record_matches(ACL_READY, ready)
+                and self._acl_record_matches(ACL_INVERSE, record)
+                and (not os.path.lexists(self.machine.root/ACL_COMMIT) or
+                     ops.read(self.machine.root/ACL_COMMIT) == encode(ready)),
+                "DB_ACL_INVERSE_RECORD_DRIFT")
+        self.machine.require_budget(safety.SQL_STEP_SECONDS)
 
     def own_acl(self, db, *, installed):
         """Never remove an ACL just because it happens to match the target digest."""
@@ -657,10 +808,11 @@ class TransitionSite(tx.ConfigFiles):
                     and not installed, "DB_ACL_NOT_OWNED")
             return
         intent = self.acl_intent
-        require(ops.read(self.machine.root/ACL_INTENT) == encode(intent)
+        require(self._acl_record_matches(ACL_INTENT, intent)
                 and intent["review_sha"] == self.machine.review_sha
                 and intent["db_cid"] == self.review["db_cid"]
                 and intent["sql_generation"] == fingerprint(self.sql_generation), "DB_ACL_INTENT_DRIFT")
+        require(self._owned_config().loaded_seal() == intent["config_seal"], "DB_ACL_CONFIG_SEAL")
         status = acl_xact_status(db, intent["xid"])
         if not installed:
             require(status == "aborted"
@@ -668,11 +820,11 @@ class TransitionSite(tx.ConfigFiles):
             if self.acl_ready is None:
                 require(not os.path.lexists(self.machine.root/ACL_READY), "DB_ACL_READY_DRIFT")
             else:
-                require(ops.read(self.machine.root/ACL_READY) == encode(self.acl_ready),
+                require(self._acl_record_matches(ACL_READY, self.acl_ready),
                         "DB_ACL_READY_DRIFT")
             return
         require(status == "committed" and self.acl_ready is not None
-                and ops.read(self.machine.root/ACL_READY) == encode(self.acl_ready)
+                and self._acl_record_matches(ACL_READY, self.acl_ready)
                 and self.acl_ready["intent"] == ops.digest(encode(intent))
                 and acl_object_identity(db, intent["xid"]) == self.acl_ready["objects"],
                 "DB_ACL_NOT_OWNED")
@@ -714,6 +866,7 @@ class TransitionSite(tx.ConfigFiles):
             self._guard_change(target, db=db)
             require(site.config_generation(db) == loaded, "DB_LOAD_DRIFT")
             self.record_acl_ready(db)
+            self.verify_acl_precommit(db, plan)
         # Confirm commit, no lease/login or approved window.
         with self.local_admin() as db, db.transaction():
             tx._admin(db)
@@ -744,16 +897,17 @@ class TransitionSite(tx.ConfigFiles):
             if actual == self.review["baseline_catalog"] and current == plan.before:
                 self.own_acl(db, installed=False)
                 db.execute(tx.PREFLIGHT)
-                if site.config_generation(db) == self.review["load_generation"]:
-                    # No config or ACL mutation observed; do not reload.
-                    return "NO_MUTATION_VERIFIED"
+                require(self._owned_config().no_mutation()
+                        and site.config_generation(db) == self.review["load_generation"],
+                        "DB_CONFIG_BASELINE_UNCERTAIN")
+                # Exact original inodes and generation: do not rewrite or reload.
+                return "NO_MUTATION_VERIFIED"
             if actual == plan.acl_digest:
                 require(current == target, "DB_INVERSE_ACL_PAIR")
                 self.own_acl(db, installed=True)
                 db.execute(tx.REVOKE_GUARD)
                 self.machine.require_budget(safety.SQL_STEP_SECONDS)
-                ops.once(self.machine.root/ACL_INVERSE, encode({"ready": self.acl_ready,
-                    "review_sha": self.machine.review_sha, "phase": "acl-inverse"}))
+                inverse_record = self.record_acl_inverse()
                 for statement in tx.REMOVE:
                     self.machine.require_budget(safety.SQL_STEP_SECONDS)
                     db.execute(statement)
@@ -763,12 +917,13 @@ class TransitionSite(tx.ConfigFiles):
                         and site.reload_epoch(db) == self.acl_intent["reload"]
                         and site.hba_digest(db) == self.acl_intent["hba"], "DB_ACL_GENERATION")
                 expected_final = self.review["rollback_catalog"]
+                self.verify_acl_inverse_precommit(db, current, inverse_record)
             else:
                 require(actual == self.review["baseline_catalog"], "DB_UNKNOWN_CATALOG")
                 self.own_acl(db, installed=False)
                 db.execute(tx.PREFLIGHT)
                 expected_final = self.review["baseline_catalog"]
-            self._guard_change(current, db=db)
+                self._guard_change(current, db=db)
         # Always reload, including exact original bytes after an interrupted swap.
         require(self.compare_replace_reload(current, plan.before), "DB_INVERSE_CONFIG")
         generation, loaded = self.probes(plan.before)

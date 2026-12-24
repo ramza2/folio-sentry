@@ -174,6 +174,8 @@ class ACLTests(unittest.TestCase):
         self.r = review()
         self.m = Mock(root=self.root, review=self.r, review_sha="a"*64)
         self.b = n.TransitionSite(self.m)
+        self.b.config_owner = Mock()
+        self.b.config_owner.loaded_seal.return_value = "c"*64
         self.b._phase = "forward"
         self.b.sql_generation = ("123456789", "1800000000.000000")
         self.p = n.plan_from_review(self.r, BEFORE)

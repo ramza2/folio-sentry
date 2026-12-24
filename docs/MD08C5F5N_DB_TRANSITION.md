@@ -129,3 +129,38 @@ root 독립 검토 문서 및 receipt 발급/배치, wrong-source/Writer 및 기
 기존 209개 PASS는 재사용, 기존 273개 집중 테스트는 유지/재실행하였다.
 R1-R1 장애주입 신규 58개를 포함한 331개 offline 집중 테스트 PASS.
 실제 DB SQL/전환/독립 TCP 접속이나 운영 승인·토큰 발급·소비는 수행하지 않았다.
+
+## R1-R2 D02-R1 변경 소유권 보완
+
+- 동일한 후보 bytes만으로 원복을 허용하지 않는다. 예약 전 관측한 관리
+  directory inode 및 원본 HBA/TLS/wrapper의 정확한 inode/metadata·SHA-256,
+  DB CID·SQL postmaster 세대·baseline loaded generation을 묶는다.
+  forward/inverse마다 HBA/TLS별 신규 staged inode, 원본 identity와 이전
+  reload 세대를 exclusive/fsync intent로 기록하고 최종 CAS를 거친다.
+  rename 및 directory fsync/readback 후 실제 게시 inode의 receipt를 기록한다.
+  각 파일 교체 전/후, SQL 경계와 reload 직전에 live 동일성 및 기록을 재검증한다.
+- 원복은 같은 실행의 forward 게시 receipt와 현재 inode/metadata/bytes가
+  모두 일치하는 파일에 한한다. HBA-only partial은 HBA만 되돌리고 TLS inode는
+  변경하지 않는다. 원본 identity와 loaded generation이 그대로면 no mutation;
+  동일 bytes의 외부 inode, 외부 reload, 기록 변조/누락, 게시 receipt 없는
+  불명확 상태는 HOLD. 불확실한 조작을 추정하거나 자동 재실행하지 않는다.
+- reload에는 별도 intent/receipt를 사용한다. 이전 reload epoch와 정확한 파일
+  세트에 결합하고 기존 1회 reload만 요청한다. 새 세션 두 개에서 동일한
+  진전된 epoch와 loaded config generation을 확인해야 receipt를 남긴다.
+  pending reload intent는 성공/실패를 추측하지 않으며 원복을 포함한 추가
+  reload를 허용하지 않는다. 외부 reload 이후 epoch 변화는 HOLD이다.
+  이 계약은 기존 host/advisory maintenance lock을 준수하는 작업 간 격리를
+  전제로 하며, PostgreSQL signal의 발신자를 독립 증명하거나 비협조적
+  superuser의 동시 signal 자체를 차단하지는 않는다.
+- ACL install intent에 forward 구성/파일/영수증의 seal을 결합한다. COMMIT
+  직전 동일 xid, 객체, catalog, config seal, loaded generation 및
+  intent/ready 파일의 원래 inode·bytes를 다시 확인한다. ACL inverse도
+  REMOVE transaction COMMIT 직전 원래 install/ready 및 inverse marker,
+  rollback catalog, config seal/세대를 재검증한다. 실패하면 transaction
+  abort/HOLD, 신규 승인이나 재시도는 없다.
+- R1-R1의 D01 시간 조건(60초 신선도, 600초 headroom, 20초/25초 하한)
+  및 D03 R4 저널 고정 digest/SQL 세대 계약은 수정하지 않았다.
+  과거 209 PASS 및 Hosted CI #608의 1,845 PASS + 242 subtest PASS는
+  기존 증적 재사용, 집중 기존 331 + 신규 장애주입 44 = 375/375 PASS.
+  실 PostgreSQL/운영 파일/승인/토큰/KIS/MD08 작업 없음. 실제 시간 충분성,
+  검증된 independent receipt producer 및 전환 가능성은 향후 별도 인수 gate.
