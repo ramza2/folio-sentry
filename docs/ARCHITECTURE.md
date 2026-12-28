@@ -186,3 +186,13 @@ forward/원복 SQL workload, 공통 wall/monotonic budget, root-pinned ACL·후�
 27+15개의 5초 SQL 경로는 전체 예산을 충족하지 못한다. 실제 진입점은
 예약 또는 변경 전에 HOLD하며 기존 안전조건을 완화하지 않는다.
 지속 가능한 전체 기한 설계 및 독립 운영 증적 검토 이전까지 활성화는 OFF다.
+
+### MD08C5-F5N-R4-E-R2 — 전체 기한 실행 엔진 후보 (OFF)
+
+[전체 기한 후보 엔진](MD08C5F5N_R4E_R2_DEADLINE.md)은 기존 DB-only 전환
+상태기계의 모든 소유권·원복 조건을 유지하고, 전용 PG17 transaction/IPC
+제한과 공통 forward 25초·inverse 25초·최종 5초 예산, systemd/metadata
+일괄 조회, 실제 root checker rendezvous와 phase 기한 binding 및 MD06
+세대/관측 시각 갱신의 독립 pin을 추가한다. 현재는 합성 회귀 검증만 완료했으며
+실측 없이 활성화하지 않는다. 후보 gate와 기존 운영/runtime gate는 OFF,
+production admission은 HOLD를 유지한다.

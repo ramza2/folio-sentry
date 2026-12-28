@@ -24,6 +24,7 @@ from .md08_f5d_transition import require
 from . import md08_f5n_safety as safety
 from . import md08_f5n_ownership as ownership
 from . import md08_f5n_prearm as prearm
+from . import md08_f5n_deadline as r2, md08_f5n_ready as ready
 
 PURPOSE = "MD08_F5N_DB_TRANSITION_ONLY"
 ANCHOR = Path("/etc/folio-sentry/f5n-db-transition.sha256")
@@ -36,7 +37,7 @@ ACL_INTENT = "f5n-db-transition.acl-intent.json"
 ACL_READY = "f5n-db-transition.acl-ready.json"
 ACL_COMMIT = "f5n-db-transition.acl-commit.json"
 ACL_INVERSE = "f5n-db-transition.acl-inverse.json"
-RECORDS = (ATTEMPT, RESULT, FORWARD, INVERSE, ACL_INTENT, ACL_READY, ACL_COMMIT, ACL_INVERSE) + ownership.RECORDS + tuple(prearm.REQUEST_NAMES.values()) + (prearm.BUDGET_RECORD,)
+RECORDS = (ATTEMPT, RESULT, FORWARD, INVERSE, ACL_INTENT, ACL_READY, ACL_COMMIT, ACL_INVERSE) + ownership.RECORDS + tuple(prearm.REQUEST_NAMES.values()) + (prearm.BUDGET_RECORD,) + tuple(r2.PHASE_RECORDS.values()) + (r2.FINAL_RECORD,r2.LATE_RECORD)
 # These are independent from the runtime review / owner / approval file names.
 DIGESTS = frozenset(("evidence", "prior_r4_journal", "baseline_catalog", "installed_catalog",
     "rollback_catalog", "baseline_hba", "baseline_tls", "candidate_hba", "candidate_tls",
@@ -182,6 +183,10 @@ class TransitionMachine:
         self.history = None
         self.prearm_document = None
         self.prearm_sha = None
+        self.deadline_ready = None
+        self.history_identity = None
+        self.latest_snapshot = None
+        self.session_unreaped = False
 
     def load_review(self):
         require(ops.hex64(self.review_sha) and site._root_pin(ANCHOR) == self.review_sha,
@@ -221,13 +226,25 @@ class TransitionMachine:
             require(prearm.watchdog_identity(self.root.lstat()) ==
                     self.prearm_document["watchdog_identity"], "DB_WATCHDOG_PIN")
         evidence = site.pinned(self.config/"evidence.json", self.review["evidence"])
-        facts = safety.verify_history(self.review, evidence)
+        if isinstance(getattr(self, "deadline_ready", None),ready.Checker):
+            require(ready.load_timing(self.config,self.prearm_document)[0] == self.deadline_ready.bound["timing"]
+                    and ready.load_refresh(self.config,self.prearm_document) == self.deadline_ready.bound["refresh_evidence"],
+                    "DB_R2_READY_DRIFT")
+            if self.history_identity is None:
+                facts, self.history_identity = safety.bind_history(self.review, evidence)
+            else:
+                safety.verify_history_identity(safety.R4_ROOT, self.history_identity)
+                facts = self.history
+                require(evidence == encode(safety.evidence_document(self.review, facts)), "R4_EVIDENCE_BINDING")
+        else:
+            facts = safety.verify_history(self.review, evidence)
         if self.history is not None:
             require(facts == self.history, "R4_JOURNAL_DRIFT")
         self.history = facts
         self.require_budget()
 
     def require_budget(self, minimum=0):
+        require(getattr(self,"session_unreaped",False) is not True,"DB_R2_OWNED_SESSION_UNREAPED")
         if self.budget is not None:
             return self.budget.guard(minimum)
         # This still enforces approval expiry during read-only preparation.
@@ -243,6 +260,18 @@ class TransitionMachine:
         wall, mono = time.time(), time.monotonic()
         require(self.window_monotonic_end is not None, "DB_BUDGET_STATE")
         end = min(self.window_end, wall+min(self.deadline,self.window_monotonic_end)-mono)
+        if isinstance(getattr(self,"deadline_ready",None),ready.Checker):
+            self.deadline_ready.ping()
+            self.check_trust()
+            from .md08_c4b_oneshot import load_and_bind_linked_snapshot_for_worker
+            self.latest_snapshot = load_and_bind_linked_snapshot_for_worker(
+                projection_dir=self.paths.md06_ro,kis_shared_dir=self.paths.kis_shared,
+                now=datetime.now(timezone.utc),run_budget_seconds=90)
+            # Do not allow ping or final checks to shift time outside the fresh window.
+            self.budget = ready.final_window(self.prearm_document,self.latest_snapshot,
+                now=time.time(),mono=time.monotonic(),wall_end=end,
+                mono_end=min(self.deadline,self.window_monotonic_end))
+            return
         budget = safety.TimeBudget.arm(end, wall=wall, monotonic=mono)
         prearm.require_full_window(budget, wall=wall, monotonic=mono)
         self.budget = budget
@@ -252,11 +281,28 @@ class TransitionMachine:
                 "DB_PREARM_REQUIRED")
         rec = prearm.budget_record(self.review_sha, self.prearm_sha, self.budget)
         ops.once(self.root/prearm.BUDGET_RECORD, encode(rec))
+        if isinstance(self.budget,r2.Deadline):
+            ops.once(self.root/r2.PHASE_RECORDS["forward"],encode(r2.phase_record(
+                self.budget,self.deadline_ready.bound,self.deadline_ready.pid)))
 
     def select_inverse(self):
         require(self.budget is not None, "DB_BUDGET_STATE")
+        require(getattr(self,"session_unreaped",False) is not True,"DB_R2_OWNED_SESSION_UNREAPED")
         self.budget.inverse()
         self.require_budget()
+        if isinstance(self.budget,r2.Deadline):
+            ops.once(self.root/r2.PHASE_RECORDS["inverse"],encode(r2.phase_record(
+                self.budget,self.deadline_ready.bound,self.deadline_ready.pid)))
+
+    def require_acl_window(self, phase):
+        if isinstance(getattr(self,"deadline_ready",None),ready.Checker):
+            require(self.budget.phase == phase,"DB_BUDGET_PHASE")
+            self.require_budget()  # whole transaction is bounded at BEGIN, including COMMIT
+        else:
+            self.require_budget(getattr(prearm.work_envelope(),phase))
+
+    def phase_sql_step(self):
+        self.require_budget(0 if isinstance(getattr(self,"deadline_ready",None),ready.Checker) else safety.SQL_STEP_SECONDS)
 
     def reviewed_ca_for_probe(self):
         return site.pinned(self.config/"server-ca.crt", self.review["ca_sha256"])
@@ -265,6 +311,13 @@ class TransitionMachine:
     def local_admin(self):
         self.check_trust()
         require(not any(k.startswith("PG") for k in os.environ), "PG_ENV")
+        if isinstance(getattr(self,"deadline_ready",None),ready.Checker):
+            with r2.owned_admin(self) as bounded:
+                bounded.execute(tx.IDENTITY)
+                require(bounded.execute("SELECT system_identifier::text FROM pg_control_system()").fetchone()
+                        == (self.review["cluster"],), "CLUSTER")
+                yield bounded
+            return
         import psycopg
         self.require_budget(3)
         with psycopg.connect(host=prep.admin_socket(), port=5432, user="folio", dbname="folio",
@@ -299,7 +352,9 @@ class TransitionMachine:
                 env={"LC_ALL": "C", "HOME": "/nonexistent", "DOCKER_CONFIG": "/nonexistent"},
                 stdin=subprocess.DEVNULL, capture_output=True, timeout=self.io_timeout(4), check=True)
             require(not listed.stdout.strip() and not listed.stderr, "DB_WORKER_RESIDUE")
-        units, jobs = system_schedule(timeout=self.io_timeout)
+        units, jobs = (r2.schedule if isinstance(getattr(self,"deadline_ready",None),ready.Checker)
+                       else system_schedule)(timeout=self.io_timeout)
+        self.latest_snapshot = snapshot
         now, mono = time.time(), time.monotonic()
         ops.quiet(units, jobs, now)
         pressure = earliest_md06_pressure_at(snapshot)
@@ -724,7 +779,10 @@ class TransitionSite(tx.ConfigFiles):
                  AND current_setting('ssl_key_file')='/run/md08-tls/server.key'
                  AND current_setting('ssl_min_protocol_version') IN ('TLSv1.2','TLSv1.3'))""").fetchone()
             require(state == (tls, True, True, True), "DB_RELOAD_STATE")
-            generation, hba, loaded = site.config_generation(db), site.hba_digest(db), site.reload_epoch(db)
+            if isinstance(getattr(self.machine,"deadline_ready",None),ready.Checker):
+                generation, hba, loaded = site.loaded_metadata(db)
+            else:
+                generation, hba, loaded = site.config_generation(db), site.hba_digest(db), site.reload_epoch(db)
         if tls:
             site._verify_peer(self.machine.db_ip, self.review["source"],
                               self.machine.reviewed_ca_for_probe(), self.review["leaf_sha256"],
@@ -739,14 +797,19 @@ class TransitionSite(tx.ConfigFiles):
                                     self.machine.prearm_sha, self.machine.prearm_document)
         ops.once(self.machine.root/prearm.REQUEST_NAMES[self._phase], encode(request))
         limit = request["phase_monotonic_end"]
-        while True:
-            self.machine.require_budget()
-            try:
-                proof = _root_probe(self.machine.review_sha, self._phase)
-                break
-            except FileNotFoundError:
-                require(time.monotonic() < limit, "DB_PROBE_MISSING")
-                time.sleep(.1)
+        if isinstance(getattr(self.machine,"deadline_ready",None),ready.Checker):
+            receipt = self.machine.deadline_ready.phase(self._phase,request)
+            proof = _root_probe(self.machine.review_sha,self._phase)
+            require(ops.digest(encode(proof)) == receipt,"DB_R2_CHECKER_RECEIPT")
+        else:
+            while True:
+                self.machine.require_budget()
+                try:
+                    proof = _root_probe(self.machine.review_sha, self._phase)
+                    break
+                except FileNotFoundError:
+                    require(time.monotonic() < limit, "DB_PROBE_MISSING")
+                    time.sleep(.1)
         require(ops.read(self.machine.root/prearm.REQUEST_NAMES[self._phase]) == encode(request),
                 "DB_PROBE_REQUEST_DRIFT")
         prearm.verify_request_receipt(proof, request, self.review, self.machine.review_sha,
@@ -910,9 +973,11 @@ class TransitionSite(tx.ConfigFiles):
             require(loaded == generation and site.reload_epoch(db) == reload_time,
                     "DB_PROBE_GENERATION_DRIFT")
             self.record_acl_intent(db, plan, generation, reload_time)
-            self.machine.require_budget(prearm.work_envelope().forward)
+            (self.machine.require_acl_window("forward") if isinstance(getattr(self.machine,"deadline_ready",None),ready.Checker)
+                 else self.machine.require_budget(prearm.work_envelope().forward))
             for statement in tx.INSTALL:
-                self.machine.require_budget(safety.SQL_STEP_SECONDS)
+                (self.machine.phase_sql_step() if isinstance(getattr(self.machine,"deadline_ready",None),ready.Checker)
+                 else self.machine.require_budget(safety.SQL_STEP_SECONDS))
                 db.execute(statement)
             db.execute(tx.REVOKE_GUARD)
             require(catalog_pin(db) == plan.acl_digest, "DB_INSTALLED_CATALOG")
@@ -961,9 +1026,11 @@ class TransitionSite(tx.ConfigFiles):
                 db.execute(tx.REVOKE_GUARD)
                 self.machine.require_budget(safety.SQL_STEP_SECONDS)
                 inverse_record = self.record_acl_inverse()
-                self.machine.require_budget(prearm.work_envelope().inverse)
+                (self.machine.require_acl_window("inverse") if isinstance(getattr(self.machine,"deadline_ready",None),ready.Checker)
+                 else self.machine.require_budget(prearm.work_envelope().inverse))
                 for statement in tx.REMOVE:
-                    self.machine.require_budget(safety.SQL_STEP_SECONDS)
+                    (self.machine.phase_sql_step() if isinstance(getattr(self.machine,"deadline_ready",None),ready.Checker)
+                     else self.machine.require_budget(safety.SQL_STEP_SECONDS))
                     db.execute(statement)
                 db.execute(tx.PREFLIGHT)
                 require(catalog_pin(db) == self.review["rollback_catalog"], "DB_INVERSE_CATALOG")
@@ -1039,6 +1106,39 @@ def execute_once(machine, boundary):
             outcome = Outcome("PASS_DB_TRANSITION_ONLY", "POSTCHECK", "NONE", "NOT_REQUIRED")
         finally:
             boundary._phase = None
+        # Final slack protects full historical readback and result publication.
+        if isinstance(getattr(machine,"budget",None),r2.Deadline):
+            try:
+                machine.budget.final_guard()
+                evidence = site.pinned(machine.config/"evidence.json",machine.review["evidence"])
+                facts, identity = safety.bind_history(machine.review,evidence)
+                require(facts == machine.history and identity == machine.history_identity,
+                        "R4_JOURNAL_DRIFT")
+                machine.budget.final_guard()
+            except Exception as exc:
+                outcome = Outcome("HOLD","FINAL",error_code(exc),outcome.inverse)
+        # R2 RESULT is provisional even when all SQL checks passed. Never
+        # persist a standalone PASS which could have completed after a blocked
+        # fsync. Final adjudication consumes the separate timing observation.
+        if isinstance(getattr(machine,"budget",None),r2.Deadline):
+            provisional = encode({**outcome.__dict__, "status":"HOLD",
+                "candidate_status":outcome.status, "candidate_code":outcome.code,
+                "code":"DB_R2_FINAL_CONFIRMATION_PENDING", "purpose":PURPOSE,
+                "review_sha":machine.review_sha,"production_admission":"HOLD"})
+            ops.once(machine.root/RESULT,provisional)
+            try:
+                machine.budget.final_guard()
+                ops.once(machine.root/r2.FINAL_RECORD,encode({"result_sha":ops.digest(provisional),
+                    "review_sha":machine.review_sha,"wall_end":machine.budget.wall_end,
+                    "monotonic_end":machine.budget.monotonic_end,
+                    "observed_wall":time.time(),"observed_monotonic":time.monotonic(),
+                    "candidate_status":outcome.status,"production_admission":"HOLD"}))
+                machine.budget.final_guard()
+            except Exception as exc:
+                ops.once(machine.root/r2.LATE_RECORD,encode({"result_sha":ops.digest(provisional),
+                    "code":error_code(exc),"production_admission":"HOLD"}))
+                return Outcome("HOLD","FINAL",error_code(exc),outcome.inverse)
+            return outcome
         # If result publication fails, reservation still prevents any replay.
         ops.once(machine.root/RESULT, encode({**outcome.__dict__,
             "purpose": PURPOSE, "review_sha": machine.review_sha, "production_admission": "HOLD"}))
@@ -1051,8 +1151,14 @@ def apply_reviewed(review_sha):
         machine = TransitionMachine(review_sha)
         # Existing per-statement limits cannot fit the 60s freshness window.
         # Stop before checks that could write, before any reservation or root publication.
-        prearm.require_static_feasible()
+        if not r2.LIVE_ENABLED:
+            prearm.require_static_feasible()
         machine.bind_prearm()
-        return execute_once(machine, TransitionSite(machine))
+        require(r2.LIVE_ENABLED,"DB_R2_LIVE_OFF")
+        machine.deadline_ready = ready.connect_checker(machine)
+        try:
+            return execute_once(machine, TransitionSite(machine))
+        finally:
+            machine.deadline_ready.close()
     except Exception as exc:
         raise tx.Hold(error_code(exc)) from None

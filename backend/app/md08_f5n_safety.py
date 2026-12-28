@@ -137,7 +137,7 @@ def _unique_json(raw):
     return obj
 
 
-def read_r4_journal(root):
+def read_r4_journal(root, *, include_identity=False):
     """Reproduce the F5M independent receipt digest, including inode metadata.
 
     Never writes or creates a path; no atime changes; only fixed file names.
@@ -189,7 +189,10 @@ def read_r4_journal(root):
         require(set(cluster) == {"cluster", "postmaster_generation", "load_generation"}
                 and all(ops.hex64(v) for v in cluster.values())
                 and ops.hex64(receipt["db_cid"]), "R4_JOURNAL_GENERATION")
-        return digest, {"db_cid": receipt["db_cid"], **cluster}
+        facts = {"db_cid": receipt["db_cid"], **cluster}
+        if include_identity:
+            return digest, facts, (st, prior, tuple(sorted((n, v[0]) for n,v in records.items())))
+        return digest, facts
     finally:
         os.close(fd)
 
@@ -207,3 +210,43 @@ def verify_history(review, evidence_raw, *, root=R4_ROOT):
             and facts["cluster"] == ops.digest(review["cluster"].encode()), "R4_JOURNAL_BINDING")
     require(evidence_raw == encode(evidence_document(review, facts)), "R4_EVIDENCE_BINDING")
     return facts
+
+
+def verify_history_identity(root, identity):
+    """The independently pinned digest includes these exact inode signatures.
+    No re-hashing is needed between full checks if every signature (including
+    ctime), name and directory identity still matches on both sides.
+    """
+    st, prior, items = identity
+    records = dict(items)
+    fd = _directory(root)
+    try:
+        child = _directory(root/"observation-prior", parent=fd)
+        try:
+            def verify():
+                require(_signature(os.fstat(fd)) == st == _signature(root.lstat())
+                        and _signature(os.fstat(child)) == prior ==
+                            _signature((root/"observation-prior").lstat())
+                        and set(os.listdir(fd)) == R4_FILES | {"observation-prior"}
+                        and set(os.listdir(child)) == LINK_NAMES, "R4_JOURNAL_DRIFT")
+                for name in R4_FILES:
+                    require(_signature(os.stat(name,dir_fd=fd,follow_symlinks=False)) ==
+                            records[name], "R4_JOURNAL_FILE_DRIFT")
+                for name in LINK_NAMES:
+                    require(_signature(os.stat(name,dir_fd=child,follow_symlinks=False)) ==
+                            records["observation-prior/"+name], "R4_PRIOR_DRIFT")
+            verify()
+            verify()
+        finally:
+            os.close(child)
+    finally:
+        os.close(fd)
+
+
+def bind_history(review, evidence_raw, *, root=R4_ROOT):
+    digest, facts, identity = read_r4_journal(root, include_identity=True)
+    require(review["prior_r4_journal"] == digest == R4_PIN
+            and facts["db_cid"] == review["db_cid"]
+            and facts["cluster"] == ops.digest(review["cluster"].encode())
+            and evidence_raw == encode(evidence_document(review, facts)), "R4_EVIDENCE_BINDING")
+    return facts, identity
