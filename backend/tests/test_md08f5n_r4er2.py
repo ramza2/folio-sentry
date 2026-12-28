@@ -29,7 +29,7 @@ class DeadlineTests(TestCase):
     def test_exact_window(self):
         b = self.budget()
         self.assertEqual((b.wall_end,b.monotonic_end,b.remaining(wall=1005,monotonic=55)),
-                         (1060,110,25))
+                         (1060,110,23))
     def test_stale_even_when_other_bound_later(self):
         with self.assertRaisesRegex(tx.Hold,"DB_R2_FINAL_WINDOW"):
             d.Deadline.reserve(2000,1000,1000,wall=1005.001,monotonic=55)
@@ -54,11 +54,11 @@ class DeadlineTests(TestCase):
             self.budget().guard(wall=1030,monotonic=55)
     def test_inverse_exact_reserve(self):
         b=self.budget(); b.inverse(wall=1030,monotonic=80)
-        self.assertEqual(b.remaining(wall=1030,monotonic=80),25)
+        self.assertEqual(b.remaining(wall=1030,monotonic=80),23)
         self.assertEqual((b.wall_end,b.monotonic_end),(1060,110))
     def test_early_inverse_cannot_spend_unused_forward(self):
         b=self.budget(); b.inverse(wall=1007,monotonic=57)
-        self.assertEqual(b.remaining(wall=1007,monotonic=57),25)
+        self.assertEqual(b.remaining(wall=1007,monotonic=57),23)
         with self.assertRaises(tx.Hold): b.guard(wall=1032,monotonic=82)
     def test_second_inverse_blocked(self):
         b=self.budget(); b.inverse(wall=1007,monotonic=57)
@@ -68,9 +68,9 @@ class DeadlineTests(TestCase):
             self.budget().inverse(wall=1030.01,monotonic=80.01)
     def test_tightening_never_extends(self):
         b=self.budget(); b.tighten(1056,wall=1005,monotonic=55)
-        self.assertEqual(b.remaining(wall=1005,monotonic=55),21)
+        self.assertEqual(b.remaining(wall=1005,monotonic=55),19)
         b.tighten(2000,wall=1005,monotonic=55)
-        self.assertEqual(b.remaining(wall=1005,monotonic=55),21)
+        self.assertEqual(b.remaining(wall=1005,monotonic=55),19)
     def test_final_slack_no_mutation(self):
         b=self.budget(); b.inverse(wall=1030,monotonic=80)
         with self.assertRaises(tx.Hold): b.guard(wall=1055,monotonic=105)
@@ -334,7 +334,7 @@ class ReadyTests(TestCase):
         with patch.object(p,"verify_snapshot") as verify:
             b=r.final_window(doc,snapshot,now=1005,mono=55,wall_end=1060,mono_end=110)
         verify.assert_called_once_with(doc,snapshot,now=1005)
-        self.assertEqual(b.remaining(wall=1005,monotonic=55),25)
+        self.assertEqual(b.remaining(wall=1005,monotonic=55),23)
     def test_final_window_snapshot_drift_stops_before_arm(self):
         with patch.object(p,"verify_snapshot",side_effect=tx.Hold("DRIFT")),patch.object(d.Deadline,"reserve") as reserve:
             with self.assertRaises(tx.Hold):
@@ -347,37 +347,47 @@ class ReadyTests(TestCase):
             with self.assertRaises(tx.Hold):r.peer(a,os.geteuid()+1)
     def checker(self):
         with patch.object(r,"peer",return_value=123):
-            return r.Checker(Mock(),r.binding(SHA,PIN,document(),PIN,SHA),lambda:25)
+            return r.Checker({phase:Mock() for phase in r.PHASES},
+                             r.binding(SHA,PIN,document(),PIN,SHA),lambda:25)
     def test_ready_ping_matches_root_pid_and_binding(self):
         checker=self.checker()
-        with patch.object(d,"_send") as send,patch.object(d,"_recv",return_value={"ready":checker.bound,"pid":123}):
+        replies=[{"ready":checker.bound,"pid":123,"phase":phase} for phase in r.PHASES]
+        with patch.object(d,"_send") as send,patch.object(d,"_recv",side_effect=replies):
             checker.ping()
-            self.assertEqual(send.call_args.args[1],{"op":"ready","binding":checker.bound})
+            self.assertEqual(send.call_args.args[1],{"op":"ready","binding":checker.bound,"phase":"inverse"})
     def test_fake_ready_pid_rejected(self):
         checker=self.checker()
-        with patch.object(d,"_send"),patch.object(d,"_recv",return_value={"ready":checker.bound,"pid":124}):
+        with patch.object(d,"_send"),patch.object(d,"_recv",return_value={"ready":checker.bound,"pid":124,"phase":"forward"}):
             with self.assertRaises(tx.Hold):checker.ping()
+    def phase_reply(self,phase,req):
+        return {"op":"phase","phase":phase,"request":ops.digest(encode(req)),"receipt":SHA}
     def test_phase_receipt_and_no_repeat(self):
         checker=self.checker();req={"expires":time.time()+5,"phase_monotonic_end":time.monotonic()+5}
-        with patch.object(d,"_send"),patch.object(d,"_recv",return_value={"receipt":SHA}):
+        checker.authorized.add("forward")
+        with patch.object(d,"_send"),patch.object(d,"_recv",side_effect=[self.phase_reply(p,req) for p in r.PHASES]):
             self.assertEqual(checker.phase("forward",req),SHA)
             with self.assertRaises(tx.Hold):checker.phase("forward",req)
+            checker.authorized.add("inverse")
             self.assertEqual(checker.phase("inverse",req),SHA)
     def test_early_inverse_owned_root_phase_may_be_first_request(self):
         checker=self.checker();req={"expires":time.time()+5,"phase_monotonic_end":time.monotonic()+5}
-        with patch.object(d,"_send"),patch.object(d,"_recv",return_value={"receipt":SHA}):
+        checker.authorized.add("inverse")
+        with patch.object(d,"_send"),patch.object(d,"_recv",return_value=self.phase_reply("inverse",req)):
             self.assertEqual(checker.phase("inverse",req),SHA)
             with self.assertRaises(tx.Hold):checker.phase("forward",req)
     def test_failed_phase_cannot_retry(self):
         checker=self.checker();req={"expires":time.time()+5,"phase_monotonic_end":time.monotonic()+5}
+        checker.authorized.add("forward")
         with patch.object(d,"_send"),patch.object(d,"_recv",return_value={"hold":"forward"}):
             with self.assertRaises(tx.Hold):checker.phase("forward",req)
             with self.assertRaises(tx.Hold):checker.phase("forward",req)
+            checker.channels["forward"].close.assert_called_once()
+            checker.channels["inverse"].close.assert_not_called()
     def test_expired_checker_request(self):
         checker=self.checker();req={"expires":time.time()-1,"phase_monotonic_end":time.monotonic()-1}
-        # Actual send invokes supplied deadline before any bytes can be sent.
+        checker.authorized.add("forward")
         with self.assertRaisesRegex(tx.Hold,"DB_R2_CHECKER_DEADLINE"):checker.phase("forward",req)
-        checker.sock.send.assert_not_called()
+        checker.channels["forward"].send.assert_not_called()
 
 
 
@@ -392,7 +402,7 @@ class PhaseRecordTests(TestCase):
         return d.verify_phase_record(self.rec if rec is None else rec,self.common,self.bound,10,
                                      "forward",now=1005,mono=55,request=req)
     def test_record_exact(self):
-        self.assertEqual(self.check(),25)
+        self.assertEqual(self.check(),23)
     def test_record_extension(self):
         for key in ("wall_end","mono_end","phase_wall_end","phase_mono_end"):
             with self.subTest(key=key),self.assertRaises(tx.Hold):self.check({**self.rec,key:self.rec[key]+1})
@@ -434,34 +444,69 @@ class HistoryTests(TestCase):
 
 
 class RootProtocolTests(TestCase):
-    def run_protocol(self, requests, expected_calls=1, fail=False):
+    def run_protocol(self, requests, expected_calls=1, fail=False, bad=False):
+        import threading
         doc=document();bound=r.binding(SHA,PIN,doc,PIN,SHA)
-        publish=Mock(return_value=PIN)
+        publish=Mock(return_value=PIN); authorize=Mock(return_value=SHA)
         if fail:publish.side_effect=[tx.Hold("PROBE"),PIN]
-        with patch.object(r,"peer"),patch.object(d,"_recv",side_effect=[
-                {"op":"ready","binding":bound},{"op":"ready","binding":bound},*requests]),patch.object(d,"_send") as send:
-            r.serve_connection(Mock(),{},doc,SHA,PIN,PIN,SHA,publish,remaining=lambda:3)
+        clients,servers={},{}
+        for phase in r.PHASES: clients[phase],servers[phase]=socket.socketpair()
+        stop=time.monotonic()+3
+        def remaining():
+            left=stop-time.monotonic()
+            if left<=0:raise tx.Hold("SYNTHETIC_TIMEOUT")
+            return left
+        errors=[]
+        def server():
+            try: r.serve_channels(servers,bound,authorize,publish,remaining=remaining,run=lambda f,w,m:f())
+            except Exception as exc: errors.append(exc)
+            finally:
+                for sock in servers.values():sock.close()
+        replies=[]
+        with patch.object(r,"peer",return_value=os.getpid()):
+            worker=threading.Thread(target=server);worker.start()
+            try:
+                if bad:
+                    d._send(clients["forward"],{"op":"ready","binding":{},"phase":"forward"},remaining)
+                    with self.assertRaises(tx.Hold):d._recv(clients["forward"],remaining)
+                else:
+                    for _ in range(2):
+                        for phase in r.PHASES:
+                            d._send(clients[phase],{"op":"ready","binding":bound,"phase":phase},remaining)
+                            self.assertEqual(d._recv(clients[phase],remaining)["phase"],phase)
+                    authorized=set()
+                    for phase in requests:
+                        sock=clients[phase]
+                        if phase not in authorized:
+                            d._send(sock,{"op":"authorize","phase":phase,"request":SHA,
+                                    "expires":time.time()+1,"mono_end":time.monotonic()+1},remaining)
+                            self.assertEqual(d._recv(sock,remaining)["receipt"],SHA)
+                            authorized.add(phase)
+                        msg={"op":"phase","phase":phase,"request":SHA,
+                             "expires":time.time()+1,"mono_end":time.monotonic()+1}
+                        d._send(sock,msg,remaining)
+                        try: replies.append(d._recv(sock,remaining))
+                        except tx.Hold:replies.append(None)
+            finally:
+                for sock in clients.values():sock.close()
+                worker.join(4)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(errors,[])
         self.assertEqual(publish.call_count,expected_calls)
-        return send
+        return replies
     def test_root_ready_and_owned_forward_inverse(self):
-        send=self.run_protocol([{"op":"phase","phase":"forward","request":SHA},
-                           {"op":"phase","phase":"inverse","request":SHA}],2)
-        self.assertEqual(send.call_args_list[-1].args[1],{"receipt":PIN})
+        replies=self.run_protocol(["forward","inverse"],2)
+        self.assertEqual(replies[-1],{"op":"phase","phase":"inverse","request":SHA,"receipt":PIN})
     def test_root_forward_error_independent_inverse_no_retry(self):
-        send=self.run_protocol([{"op":"phase","phase":"forward","request":SHA},
-                           {"op":"phase","phase":"inverse","request":SHA}],2,True)
-        self.assertEqual(send.call_args_list[-2].args[1],{"hold":"forward"})
+        replies=self.run_protocol(["forward","inverse"],2,True)
+        self.assertIsNone(replies[0])
+        self.assertEqual(replies[1]["receipt"],PIN)
     def test_root_early_inverse(self):
-        self.run_protocol([{"op":"phase","phase":"inverse","request":SHA}])
+        self.run_protocol(["inverse"])
     def test_root_replay_blocked(self):
-        with self.assertRaises(tx.Hold):self.run_protocol([{"op":"phase","phase":"forward","request":SHA},
-                           {"op":"phase","phase":"forward","request":SHA}])
+        self.assertIsNone(self.run_protocol(["forward","forward"])[-1])
     def test_root_bad_initial_binding_no_phase(self):
-        cb=Mock()
-        with patch.object(r,"peer"),patch.object(d,"_recv",return_value={"op":"ready","binding":{}}),patch.object(d,"_send"):
-            with self.assertRaises(tx.Hold):
-                r.serve_connection(Mock(),{},document(),SHA,PIN,PIN,SHA,cb,remaining=lambda:3)
-        cb.assert_not_called()
+        self.run_protocol([],0,bad=True)
 
 
 class ResultIntegrationTests(TestCase):

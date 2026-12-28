@@ -24,7 +24,7 @@ from .md08_f5d_transition import require
 from . import md08_f5n_safety as safety
 from . import md08_f5n_ownership as ownership
 from . import md08_f5n_prearm as prearm
-from . import md08_f5n_deadline as r2, md08_f5n_ready as ready
+from . import md08_f5n_deadline as r2, md08_f5n_ready as ready, md08_f5n_authority as authority
 
 PURPOSE = "MD08_F5N_DB_TRANSITION_ONLY"
 ANCHOR = Path("/etc/folio-sentry/f5n-db-transition.sha256")
@@ -37,7 +37,7 @@ ACL_INTENT = "f5n-db-transition.acl-intent.json"
 ACL_READY = "f5n-db-transition.acl-ready.json"
 ACL_COMMIT = "f5n-db-transition.acl-commit.json"
 ACL_INVERSE = "f5n-db-transition.acl-inverse.json"
-RECORDS = (ATTEMPT, RESULT, FORWARD, INVERSE, ACL_INTENT, ACL_READY, ACL_COMMIT, ACL_INVERSE) + ownership.RECORDS + tuple(prearm.REQUEST_NAMES.values()) + (prearm.BUDGET_RECORD,) + tuple(r2.PHASE_RECORDS.values()) + (r2.FINAL_RECORD,r2.LATE_RECORD)
+RECORDS = (ATTEMPT, RESULT, FORWARD, INVERSE, ACL_INTENT, ACL_READY, ACL_COMMIT, ACL_INVERSE) + ownership.RECORDS + tuple(prearm.REQUEST_NAMES.values()) + (prearm.BUDGET_RECORD,) + tuple(r2.PHASE_RECORDS.values()) + tuple(r2.RELOAD_DISPATCH.values()) + (r2.FINAL_RECORD,r2.LATE_RECORD)
 # These are independent from the runtime review / owner / approval file names.
 DIGESTS = frozenset(("evidence", "prior_r4_journal", "baseline_catalog", "installed_catalog",
     "rollback_catalog", "baseline_hba", "baseline_tls", "candidate_hba", "candidate_tls",
@@ -416,7 +416,10 @@ def _proof_path(review_sha, phase):
 
 
 def _root_probe(review_sha, phase):
-    path = _proof_path(review_sha, phase)
+    return _root_record(_proof_path(review_sha, phase))
+
+
+def _root_record(path):
     require(path.resolve(strict=True) == path, "DB_PROBE_ALIAS")
     for parent in path.parents:
         info = parent.lstat()
@@ -434,7 +437,9 @@ def _root_probe(review_sha, phase):
                     st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
         require(len(raw) == info.st_size and signature(after) == signature(info)
                 == signature(current), "DB_PROBE_RACE")
-        return json.loads(raw)
+        value = json.loads(raw)
+        require(encode(value) == raw, "DB_PROBE_CANONICAL")
+        return value
     finally:
         os.close(fd)
 
@@ -716,7 +721,8 @@ class TransitionSite(tx.ConfigFiles):
         for phase in ("forward", "inverse"):
             proof_path = _proof_path(self.machine.review_sha, phase)
             require(not os.path.lexists(proof_path)
-                    and not os.path.lexists(proof_path.with_name(proof_path.name+".attempt")),
+                    and not os.path.lexists(proof_path.with_name(proof_path.name+".attempt"))
+                    and not os.path.lexists(authority.root_path(self.machine.review_sha,phase)),
                     "DB_PROBE_REPLAY")
         with self.local_admin() as db, db.transaction():
             tx._admin(db)
@@ -764,6 +770,9 @@ class TransitionSite(tx.ConfigFiles):
         require((phase == "forward" and self._phase is None) or
                 (phase == "inverse" and self._phase == "forward"), "DB_PHASE")
         self._phase_record(phase)
+        if isinstance(getattr(self.machine,"deadline_ready",None),ready.Checker):
+            self.machine.deadline_ready.authorize(phase, self.machine)
+            authority.confirm(self.machine,os.getpid(),self.machine.deadline_ready.pid,phase)
         self._owned_config().enter(phase)
         self._phase, self._target, self.started = phase, target, time.time()
 
@@ -1109,6 +1118,7 @@ def execute_once(machine, boundary):
         # Final slack protects full historical readback and result publication.
         if isinstance(getattr(machine,"budget",None),r2.Deadline):
             try:
+                machine.budget.begin_final()
                 machine.budget.final_guard()
                 evidence = site.pinned(machine.config/"evidence.json",machine.review["evidence"])
                 facts, identity = safety.bind_history(machine.review,evidence)
@@ -1131,6 +1141,8 @@ def execute_once(machine, boundary):
                 ops.once(machine.root/r2.FINAL_RECORD,encode({"result_sha":ops.digest(provisional),
                     "review_sha":machine.review_sha,"wall_end":machine.budget.wall_end,
                     "monotonic_end":machine.budget.monotonic_end,
+                    "final_wall_end":machine.budget.final_wall_end,
+                    "final_monotonic_end":machine.budget.final_mono_end,
                     "observed_wall":time.time(),"observed_monotonic":time.monotonic(),
                     "candidate_status":outcome.status,"production_admission":"HOLD"}))
                 machine.budget.final_guard()

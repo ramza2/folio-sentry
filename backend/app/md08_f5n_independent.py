@@ -88,7 +88,7 @@ def _read_user(path, cap=8192, *, dir_fd=None):
     return value, raw
 
 
-def _phase_records(review, review_sha, phase, prearm_sha, document, *, r2_bound=None):
+def _phase_records(review, review_sha, phase, prearm_sha, document, *, r2_bound=None, checker_pid=None):
     # .local may legitimately be group-writable on MiniPC. Do not chmod it or
     # trust its path: pin the exact private watchdog directory inode and use
     # dirfd-relative reads throughout. Reject a replaced or aliased identity.
@@ -124,7 +124,7 @@ def _phase_records(review, review_sha, phase, prearm_sha, document, *, r2_bound=
         if r2_bound is not None:
             from . import md08_f5n_deadline as d
             rec, _ = _read_user(d.PHASE_RECORDS[phase], dir_fd=fd)
-            d.verify_phase_record(rec,budget,r2_bound,os.getpid(),phase,
+            d.verify_phase_record(rec,budget,r2_bound,os.getpid() if checker_pid is None else checker_pid,phase,
                                   now=time.time(),mono=time.monotonic(),request=request)
         prearm.validate_request(request, review, review_sha, phase,
                                 now=time.time(), monotonic=time.monotonic())
@@ -277,6 +277,74 @@ def _bounded_checker(connect, review, review_sha, phase, request):
             require(reaped, "DB_R2_CHECKER_UNREAPED")
 
 
+def _bounded_work(work, expires, mono_end):
+    """Bound the ENTIRE independent phase operation (including readback and
+    publication), not just connector I/O. A single owned worker; no nested
+    process, no automatic restart. Never return a late digest.
+    """
+    import signal
+    import socket
+    import threading
+    from . import md08_f5n_deadline as d
+    require(threading.active_count()==1,"DB_R2_CHECKER_THREADS")
+    def remaining():
+        left=min(expires-time.time(),mono_end-time.monotonic())
+        require(left>0,"DB_R2_CHECKER_DEADLINE")
+        return left
+    remaining()
+    parent,child=socket.socketpair()
+    try:
+        pid=os.fork()
+    except BaseException:
+        parent.close();child.close()
+        raise
+    if pid==0:
+        try:
+            parent.close()
+            keep=child.fileno()
+            for value in os.listdir("/proc/self/fd"):
+                number=int(value)
+                if number>2 and number!=keep:
+                    try:os.close(number)
+                    except OSError:pass
+            digest=work()
+            require(ops.hex64(digest),"DB_R2_CHECKER_OUTCOME")
+            d._send(child,{"receipt":digest},remaining)
+        except BaseException:
+            os._exit(1)
+        os._exit(0)
+    child.close()
+    reaped=False
+    try:
+        result=d._recv(parent,remaining)
+        while True:
+            done,status=os.waitpid(pid,os.WNOHANG)
+            if done:
+                reaped=True
+                require(os.WIFEXITED(status) and os.WEXITSTATUS(status)==0
+                        and type(result) is dict and set(result)=={"receipt"}
+                        and ops.hex64(result["receipt"]),"DB_R3_CHECKER_WORKER")
+                remaining()
+                return result["receipt"]
+            time.sleep(min(.01,remaining()))
+    finally:
+        parent.close()
+        if not reaped:
+            try:
+                try:os.kill(pid,signal.SIGKILL)
+                except ProcessLookupError:pass
+                end=time.monotonic()+d.REAP_SECONDS
+                while time.monotonic()<end:
+                    done,_=os.waitpid(pid,os.WNOHANG)
+                    if done:
+                        reaped=True
+                        break
+                    time.sleep(.01)
+            except OSError:
+                require(False,"DB_R2_CHECKER_UNREAPED")
+            require(reaped,"DB_R2_CHECKER_UNREAPED")
+
+
 def serve_reviewed_r2(review_sha, connect, listener):
     """Independent root launch API for the candidate engine. No automatic
     launcher/install, no approval issuance. A root-owned exact listener must
@@ -307,12 +375,30 @@ def serve_reviewed_r2(review_sha, connect, listener):
         left = min(expires-time.time(),end-time.monotonic())
         require(left > 0,"DB_R2_CHECKER_DEADLINE")
         return left
-    def publish(phase, expected):
+    from . import md08_f5n_authority as authority
+    from .md08_path_contracts import host_layout
+    from types import SimpleNamespace
+    checker_pid=os.getpid()
+    machine = SimpleNamespace(root=WATCHDOG, paths=host_layout(Path("/home/ramza")),
+                              config=transition.REVIEW_DIR, review=review, review_sha=review_sha,
+                              prearm_sha=pin, prearm_document=document)
+    def authorize(phase, expected, parent_pid):
+        require(_review(review_sha) == (review,document,pin),"DB_R3_REVIEW_DRIFT")
+        witness, left = authority.state(machine,parent_pid,checker_pid,phase)
+        raw = encode(witness)
+        require(left > 0 and expected == ops.digest(raw),"DB_R3_WITNESS_BINDING")
+        path = authority.root_path(review_sha,phase)
+        _publish_once(path.parent,path.name,raw,uid=0)
+        authority.confirm(machine,parent_pid,checker_pid,phase)
+        return expected
+
+    def publish(phase, expected, parent_pid):
+        authority.confirm(machine,parent_pid,checker_pid,phase)
         require(_review(review_sha) == (review,document,pin)
                 and ready.load_timing(transition.REVIEW_DIR,document)[0] == timing_pin
                 and ready.load_refresh(transition.REVIEW_DIR,document) == refresh_pin,
                 "DB_R2_CHECKER_DRIFT")
-        request = _phase_records(review,review_sha,phase,pin,document,r2_bound=bound)
+        request = _phase_records(review,review_sha,phase,pin,document,r2_bound=bound,checker_pid=checker_pid)
         require(expected == ops.digest(encode(request))
                 and request["expires"] <= request["wall_end"]-d.FINAL_SECONDS
                 and request["phase_monotonic_end"] <= request["monotonic_end"]-d.FINAL_SECONDS,
@@ -322,10 +408,17 @@ def serve_reviewed_r2(review_sha, connect, listener):
         _publish_once(proof_path.parent,proof_path.name+".attempt",encode({
             "purpose":prearm.PURPOSE,"review_sha":review_sha,"phase":phase,
             "request_sha":expected}),uid=0)
-        proof = _bounded_checker(connect,review,review_sha,phase,request)
+        # This entire callback already runs in the single bounded worker.
+        # Do not fork a grandchild or leave a connector after worker termination.
+        started=time.time()
+        with connect(request["phase_monotonic_end"]) as (admin,connections):
+            proof=transition.independent_receipt(review,review_sha,phase,admin,connections,started)
+            transition.verify_receipt(proof,review,review_sha,phase,request["generation"],
+                    request["hba"],request["reload"],request["phase_started"],time.time())
+        authority.confirm(machine,parent_pid,checker_pid,phase)
         proof["request_sha"] = expected
         require(_review(review_sha) == (review,document,pin)
-                and _phase_records(review,review_sha,phase,pin,document,r2_bound=bound) == request,
+                and _phase_records(review,review_sha,phase,pin,document,r2_bound=bound,checker_pid=checker_pid) == request,
                 "DB_OBSERVER_DRIFT")
         prearm.verify_request_receipt(proof,request,review,review_sha,phase,
             now=time.time(),monotonic=time.monotonic())
@@ -335,9 +428,13 @@ def serve_reviewed_r2(review_sha, connect, listener):
         prearm.verify_request_receipt(proof,request,review,review_sha,phase,
             now=time.time(),monotonic=time.monotonic())
         return ops.digest(raw)
-    listener.settimeout(remaining())
-    channel, _ = listener.accept()
-    with channel:
-        require(prearm._sig(info) == prearm._sig(path.lstat()),"DB_R2_CHECKER_SOCKET_DRIFT")
-        ready.serve_connection(channel,review,document,review_sha,pin,timing_pin,refresh_pin,publish,
-                              remaining=remaining)
+    channels = {}
+    try:
+        for phase in ready.PHASES:
+            listener.settimeout(remaining())
+            channel, _ = listener.accept()
+            channels[phase] = channel
+            require(prearm._sig(info) == prearm._sig(path.lstat()),"DB_R2_CHECKER_SOCKET_DRIFT")
+        ready.serve_channels(channels,bound,authorize,publish,remaining=remaining,run=_bounded_work)
+    finally:
+        for channel in channels.values(): channel.close()

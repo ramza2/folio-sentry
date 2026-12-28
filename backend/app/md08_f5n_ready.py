@@ -18,9 +18,9 @@ from . import md08_f5d_ops as ops, md08_f5d_site as site
 from .md08_f5d_evidence import encode
 from .md08_f5d_transition import Hold, require
 
-ANCHOR = Path("/etc/folio-sentry/f5n-db-r2-timing.sha256")
+ANCHOR = Path("/etc/folio-sentry/f5n-db-r3-timing.sha256")
 PURPOSE = "F5N_R2_INDEPENDENT_REAL_PATH_TIMING_V1"
-REFRESH_ANCHOR = Path("/etc/folio-sentry/f5n-db-r2-refresh.sha256")
+REFRESH_ANCHOR = Path("/etc/folio-sentry/f5n-db-r3-refresh.sha256")
 REFRESH_PURPOSE = "F5N_R2_INDEPENDENT_LINKED_REFRESH_V1"
 BINDINGS = ("runtime_tree","checker_tree","acl_program","candidate_history")
 PHASES = ("forward","inverse")
@@ -47,15 +47,27 @@ def validate_timing(raw, document):
     return timing
 
 
+def _read_pinned(config,name,pin):
+    if os.geteuid() == 0:
+        from .md08_f5n_independent import _read_user
+        _,raw=_read_user(config/name,65536)
+        require(ops.digest(raw)==pin,"DB_R3_SOURCE_PIN")
+        return raw
+    return site.pinned(config/name,pin)
+
+
 def load_timing(config, document):
     pin = site._root_pin(ANCHOR)
     if os.geteuid() == 0:
         from .md08_f5n_independent import _read_user
-        _, raw = _read_user(config/"r2-timing.json", 65536)
+        _, raw = _read_user(config/"r3-timing.json", 65536)
         require(ops.digest(raw) == pin, "DB_R2_TIMING_PIN")
     else:
-        raw = site.pinned(config/"r2-timing.json", pin)
-    return pin, validate_timing(raw, document)
+        raw = site.pinned(config/"r3-timing.json", pin)
+    timing=validate_timing(raw,document)
+    from .md08_f5n_measured import timing_source
+    timing_source(_read_pinned(config,"r3-timing-source.json",timing["source_receipt"]),timing)
+    return pin,timing
 
 
 
@@ -102,11 +114,13 @@ def load_refresh(config, document):
     pin = site._root_pin(REFRESH_ANCHOR)
     if os.geteuid() == 0:
         from .md08_f5n_independent import _read_user
-        _, raw = _read_user(config/"r2-refresh.json",65536)
+        _, raw = _read_user(config/"r3-refresh.json",65536)
         require(ops.digest(raw) == pin,"DB_R2_REFRESH_PIN")
     else:
-        raw = site.pinned(config/"r2-refresh.json",pin)
-    validate_refresh(raw,document)
+        raw = site.pinned(config/"r3-refresh.json",pin)
+    proof=validate_refresh(raw,document)
+    from .md08_f5n_measured import refresh_source
+    refresh_source(_read_pinned(config,"r3-refresh-source.json",proof["source_receipt"]),proof)
     return pin
 
 
@@ -139,10 +153,22 @@ def peer(sock, uid):
 
 
 class Checker:
-    def __init__(self, sock, bound, remaining):
-        self.sock, self.bound, self.remaining = sock, bound, remaining
-        self.pid = peer(sock, 0)
+    """Two preconnected, independently framed streams; never reconnect or retry.
+    A timed-out/partial forward response is discarded with its own channel.
+    """
+    def __init__(self, channels, bound, remaining):
+        require(set(channels) == set(PHASES), "DB_R3_CHECKER_CHANNELS")
+        self.channels, self.bound, self.remaining = channels, bound, remaining
+        pids = {peer(sock, 0) for sock in channels.values()}
+        require(len(pids) == 1, "DB_R3_CHECKER_PEER")
+        self.pid = pids.pop()
         self.used = set()
+        self.authorized = set()
+        self.failed = set()
+
+    def _close_phase(self, phase):
+        self.failed.add(phase)
+        self.channels[phase].close()
 
     def ping(self):
         end = time.monotonic()+2
@@ -150,28 +176,57 @@ class Checker:
             n = min(self.remaining(), end-time.monotonic())
             require(n > 0, "DB_R2_CHECKER_DEADLINE")
             return n
-        deadline._send(self.sock, {"op":"ready","binding":self.bound}, left)
-        require(deadline._recv(self.sock,left) ==
-                {"ready":self.bound,"pid":self.pid}, "DB_R2_CHECKER_NOT_READY")
+        for phase, sock in self.channels.items():
+            deadline._send(sock, {"op":"ready","binding":self.bound,"phase":phase}, left)
+            require(deadline._recv(sock,left) ==
+                    {"ready":self.bound,"pid":self.pid,"phase":phase}, "DB_R2_CHECKER_NOT_READY")
+
+    def _request(self, operation, phase, digest, remaining):
+        sock = self.channels[phase]
+        require(phase not in self.failed, "DB_R3_CHECKER_CLOSED")
+        expected = {"op":operation,"phase":phase,"request":digest}
+        try:
+            wall,mono=time.time(),time.monotonic()
+            cap=min(5.,remaining())
+            expires,mono_end=wall+cap,mono+cap
+            def left():
+                n=min(remaining(),expires-time.time(),mono_end-time.monotonic())
+                require(n>0,"DB_R3_CHECKER_IO")
+                return n
+            deadline._send(sock,{**expected,"expires":expires,"mono_end":mono_end},left)
+            reply = deadline._recv(sock,left)
+            require(type(reply) is dict and set(reply) == {"op","phase","request","receipt"}
+                    and all(reply[k] == expected[k] for k in expected)
+                    and ops.hex64(reply["receipt"]), "DB_R3_CHECKER_OUTCOME")
+            return reply["receipt"]
+        except BaseException:
+            self._close_phase(phase)
+            raise
+
+    def authorize(self, phase, machine):
+        from . import md08_f5n_authority as authority
+        require(phase in PHASES and phase not in self.authorized and
+                not (phase == "forward" and "inverse" in self.authorized),"DB_R3_AUTH_REPLAY")
+        self.authorized.add(phase)
+        expected, _ = authority.state(machine,os.getpid(),self.pid,phase)
+        digest = ops.digest(encode(expected))
+        require(self._request("authorize",phase,digest,self.remaining) == digest,
+                "DB_R3_WITNESS_DIGEST")
 
     def phase(self, phase, request):
-        require(phase in PHASES and phase not in self.used and
-                not (phase == "forward" and "inverse" in self.used), "DB_R2_CHECKER_REPLAY")
-        self.used.add(phase)  # failure cannot re-use a challenge
+        require(phase in PHASES and phase in self.authorized and phase not in self.used and
+                not (phase == "forward" and "inverse" in self.authorized), "DB_R2_CHECKER_REPLAY")
+        self.used.add(phase)
         def left():
             value = min(self.remaining(),request["phase_monotonic_end"]-time.monotonic(),
                         request["expires"]-time.time())
             require(value > 0, "DB_R2_CHECKER_DEADLINE")
             return value
-        deadline._send(self.sock, {"op":"phase","phase":phase,"request":ops.digest(encode(request))},left)
-        response = deadline._recv(self.sock,left)
-        require(type(response) is dict and set(response) == {"receipt"}
-                and ops.hex64(response["receipt"]), "DB_R2_CHECKER_OUTCOME")
-        return response["receipt"]
+        return self._request("phase",phase,ops.digest(encode(request)),left)
 
     def close(self):
-        # No additional mutation/phase. Normal exit closes only this channel.
-        self.sock.close()
+        for sock in self.channels.values():
+            sock.close()
 
 
 def connect_checker(machine):
@@ -179,8 +234,6 @@ def connect_checker(machine):
     timing_pin, _ = load_timing(machine.config,machine.prearm_document)
     refresh_pin = load_refresh(machine.config,machine.prearm_document)
     path = channel_path(machine.review_sha)
-    # A user-owned proxy is not a valid root checker. Parent path and socket
-    # identity are fixed; SO_PEERCRED checks the actual peer.
     require(path.resolve(strict=True) == path, "DB_R2_CHECKER_PATH")
     for parent in path.parents:
         info = parent.lstat()
@@ -190,56 +243,83 @@ def connect_checker(machine):
     require(stat.S_ISSOCK(info.st_mode) and info.st_uid == 0 and
             stat.S_IMODE(info.st_mode) == 0o660 and info.st_gid == 1000,
             "DB_R2_CHECKER_SOCKET")
-    sock = socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+    channels = {}
     try:
-        sock.settimeout(machine.io_timeout(2))
-        sock.connect(str(path))
-        require(prearm._sig(info) == prearm._sig(path.lstat()),"DB_R2_CHECKER_SOCKET_DRIFT")
-        checker = Checker(sock,binding(machine.review_sha,machine.prearm_sha,
+        for phase in PHASES:
+            sock = channels[phase] = socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+            sock.settimeout(machine.io_timeout(2))
+            sock.connect(str(path))
+            require(prearm._sig(info) == prearm._sig(path.lstat()),"DB_R2_CHECKER_SOCKET_DRIFT")
+        checker = Checker(channels,binding(machine.review_sha,machine.prearm_sha,
                             machine.prearm_document,timing_pin,refresh_pin),machine.require_budget)
         checker.ping()
         return checker
     except BaseException:
-        sock.close()
+        for sock in channels.values(): sock.close()
         raise
 
 
-def serve_connection(channel, review, document, review_sha, prearm_sha, timing_sha, refresh_sha,
-                     publish, *, remaining):
-    """Root-side protocol for one accepted uid1000 connection. The reviewed
-    caller preloads connector/runtime before listening. No credentials on IPC."""
-    pid = os.getpid()
-    peer(channel,1000)
-    bound = binding(review_sha,prearm_sha,document,timing_sha,refresh_sha)
-    used = set()
-    request = deadline._recv(channel,remaining)
-    require(request == {"op":"ready","binding":bound}, "DB_R2_CHECKER_BINDING")
-    deadline._send(channel,{"ready":bound,"pid":pid},remaining)
-    # A second ping is allowed only before phase execution (reservation guard).
-    request = deadline._recv(channel,remaining)
-    require(request == {"op":"ready","binding":bound}, "DB_R2_CHECKER_BINDING")
-    deadline._send(channel,{"ready":bound,"pid":pid},remaining)
-    while "inverse" not in used:
-        try:
-            request = deadline._recv(channel,remaining)
-        except Hold as exc:
-            if str(exc) == "DB_R2_SESSION_EOF" and "forward" in used:
-                return
-            raise
-        if request == {"op":"close"} and "forward" in used:
-            return
-        phase = request.get("phase")
-        require(type(request) is dict and set(request) == {"op","phase","request"}
-                and request["op"] == "phase" and phase in PHASES and phase not in used
-                and not (phase == "forward" and "inverse" in used)
-                and ops.hex64(request["request"]), "DB_R2_CHECKER_PHASE")
-        used.add(phase)
-        try:
-            digest = publish(phase,request["request"])
-            require(ops.hex64(digest),"DB_R2_CHECKER_OUTCOME")
-        except Exception:
-            # A failed forward receipt remains failed. A separately owned
-            # conditional inverse may still be requested on this connection.
-            deadline._send(channel,{"hold":phase},remaining)
-        else:
-            deadline._send(channel,{"receipt":digest},remaining)
+def serve_channels(channels, bound, authorize, publish, *, remaining, run):
+    """Root coordinator. Accept exactly two streams from one kernel peer.
+    A broken frame/late response closes only its own phase. An unreaped
+    checker child is a global unsafe boundary and blocks further work.
+    """
+    import select
+    require(set(channels) == set(PHASES),"DB_R3_CHECKER_CHANNELS")
+    parent_pids = {peer(sock,1000) for sock in channels.values()}
+    require(len(parent_pids) == 1,"DB_R3_CHECKER_PEER")
+    parent_pid = parent_pids.pop()
+    ready_count = dict.fromkeys(PHASES,0)
+    authorized, used = set(), set()
+    active = dict(channels)
+    def bounded(seconds):
+        end = time.monotonic()+seconds
+        def left():
+            value = min(remaining(),end-time.monotonic())
+            require(value > 0,"DB_R3_CHECKER_IO")
+            return value
+        return left
+    while active:
+        readable, _, _ = select.select(list(active.values()),[],[],remaining())
+        require(bool(readable),"DB_R2_CHECKER_DEADLINE")
+        # Each channel is owned by a phase; inverse cannot consume forward bytes.
+        for phase in PHASES:
+            sock = active.get(phase)
+            if sock is None or sock not in readable:
+                continue
+            try:
+                request = deadline._recv(sock,bounded(1.))
+                if request == {"op":"ready","binding":bound,"phase":phase}:
+                    require(ready_count[phase] < 2 and not authorized,"DB_R2_CHECKER_BINDING")
+                    ready_count[phase] += 1
+                    deadline._send(sock,{"ready":bound,"pid":os.getpid(),"phase":phase},bounded(.2))
+                    continue
+                require(type(request) is dict and set(request) == {"op","phase","request","expires","mono_end"}
+                        and request["phase"] == phase and ops.hex64(request["request"])
+                        and all(v == 2 for v in ready_count.values())
+                        and not (phase == "forward" and "inverse" in authorized),
+                        "DB_R2_CHECKER_PHASE")
+                op = request["op"]
+                wall,mono=time.time(),time.monotonic()
+                require(all(type(request[k]) in (float,int) and math.isfinite(request[k])
+                            for k in ("expires","mono_end"))
+                        and wall<request["expires"]<=wall+5
+                        and mono<request["mono_end"]<=mono+5,"DB_R3_CHECKER_REQUEST_TIME")
+                expires=min(request["expires"],wall+remaining())
+                mono_end=min(request["mono_end"],mono+remaining())
+                if op == "authorize":
+                    require(phase not in authorized,"DB_R3_AUTH_REPLAY")
+                    authorized.add(phase)
+                    digest = run(lambda:authorize(phase,request["request"],parent_pid),expires,mono_end)
+                else:
+                    require(op == "phase" and phase in authorized and phase not in used,
+                            "DB_R2_CHECKER_PHASE")
+                    used.add(phase)
+                    digest = run(lambda:publish(phase,request["request"],parent_pid),expires,mono_end)
+                require(ops.hex64(digest),"DB_R2_CHECKER_OUTCOME")
+                deadline._send(sock,{"op":op,"phase":phase,"request":request["request"],"receipt":digest},bounded(.2))
+            except Exception as exc:
+                # Never send an ambiguous late frame on the inverse stream.
+                active.pop(phase).close()
+                if isinstance(exc,Hold) and str(exc) == "DB_R2_CHECKER_UNREAPED":
+                    raise

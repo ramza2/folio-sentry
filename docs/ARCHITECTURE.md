@@ -196,3 +196,13 @@ forward/원복 SQL workload, 공통 wall/monotonic budget, root-pinned ACL·후�
 세대/관측 시각 갱신의 독립 pin을 추가한다. 현재는 합성 회귀 검증만 완료했으며
 실측 없이 활성화하지 않는다. 후보 gate와 기존 운영/runtime gate는 OFF,
 production admission은 HOLD를 유지한다.
+
+### MD08C5-F5N-R4-E-R3 — 장애 복구 및 독립 권한 후보 (OFF)
+
+[최종 장애 복구 후보](MD08C5F5N_R4E_R3_RECOVERY.md)는 기존 25+25+5초
+공통 예산 내에서 각 25초에 23초 작업·2초 종료 인계를 예약하고,
+forward/inverse 독립 IPC, root 소유 자식 회수, 실제 kernel flock 및
+root phase witness를 SQL 변경과 결합한다. 독립 시간 원본 및 MD06 갱신
+전후 원본까지 재해시하므로 요약 영수증만으로 진입하지 않는다.
+기존 600초 우선권, DB-only 승인 분리, 일회성 실행과 소유권 원복은 유지한다.
+실측·독립 root 검토 미완료 및 비확정 서버 상태는 HOLD이며 gate는 OFF다.
