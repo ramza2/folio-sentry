@@ -1,4 +1,4 @@
-"""R4-E-R3 candidate: common monotonic/wall deadline, owned session and host reads.
+"""R4-E-R4 candidate: common monotonic/wall deadline, owned session and host reads.
 
 The live entry remains hard OFF until independent real-path timing/readiness
 evidence has been reviewed. No environment or CLI override exists.
@@ -30,6 +30,9 @@ REAP_SECONDS = .2
 TRANSACTION_SECONDS = 8.
 SQL_MILLISECONDS = 5000
 LOCK_MILLISECONDS = 1000
+# Internal dispatch must retain time for timeout setup/revalidation/readback.
+# Server timeout is shortened, never increased beyond the original 5s.
+DISPATCH_MARGIN_SECONDS = .05
 FRAME_CAP = 4 * 1024 * 1024
 PHASE_RECORDS = {p:"f5n-db-r2-"+p+".deadline.json" for p in ("forward","inverse")}
 RELOAD_DISPATCH = {p:"f5n-db-r3-"+p+".reload-dispatch.json" for p in ("forward","inverse")}
@@ -227,27 +230,38 @@ class Session:
         self.sock, self.process, self.budget = sock, process, budget
         self.bind_deadline = bind_deadline
         self.tx_end = None
+        self.tx_wall_end = None
         self.failed = False
         self.request_end = None
+        self.request_wall_end = None
 
     def remaining(self):
         left = self.budget()
         if self.tx_end is not None:
-            left = min(left, self.tx_end-time.monotonic())
+            left = min(left, self.tx_end-time.monotonic(),self.tx_wall_end-time.time())
         if self.request_end is not None:
-            left = min(left,self.request_end-time.monotonic())
+            left = min(left,self.request_end-time.monotonic(),self.request_wall_end-time.time())
         require(math.isfinite(left) and left > 0, "DB_R2_TRANSACTION_DEADLINE")
         return left
 
     def call(self, request):
         require(not self.failed, "DB_R2_SESSION_FAILED")
-        self.request_end = time.monotonic()+SQL_MILLISECONDS/1000
+        wall,mono=time.time(),time.monotonic()
+        self.request_end = mono+SQL_MILLISECONDS/1000
+        self.request_wall_end = wall+SQL_MILLISECONDS/1000
         try:
             if self.bind_deadline:
-                wall,mono=time.time(),time.monotonic()
+                # Separate phase, transaction and per-call absolute caps.
+                # No call may extend an earlier phase or transaction bound.
                 left=self.budget()
                 require(math.isfinite(left) and left>0,"DB_R3_CHILD_DEADLINE")
-                request={"request":request,"wall_end":wall+left,"mono_end":mono+left}
+                phase=[wall+left,mono+left]
+                tx_end=None if self.tx_end is None else [self.tx_wall_end,self.tx_end]
+                self.remaining()
+                effective=[min(phase[0],self.request_wall_end),min(phase[1],self.request_end)]
+                if tx_end is not None:effective=[min(a,b) for a,b in zip(effective,tx_end)]
+                request={"request":request,"phase_end":phase,"transaction_end":tx_end,
+                         "request_end":effective}
             _send(self.sock, request, self.remaining)
             reply = _recv(self.sock, self.remaining)
             require(type(reply) is dict and set(reply) == {"rows"}, "DB_R2_SQL_OUTCOME_UNCERTAIN")
@@ -256,7 +270,7 @@ class Session:
             self.failed = True
             raise Hold("DB_R2_SQL_OUTCOME_UNCERTAIN") from exc
         finally:
-            self.request_end = None
+            self.request_end = self.request_wall_end = None
 
     def execute(self, statement, args=None):
         # Five seconds remains a maximum, not an aggregate reservation per SQL.
@@ -266,6 +280,7 @@ class Session:
     def transaction(self):
         require(self.tx_end is None and self.budget() >= TRANSACTION_SECONDS,
                 "DB_R2_TRANSACTION_RESERVE")
+        self.tx_wall_end = time.time()+TRANSACTION_SECONDS
         self.tx_end = time.monotonic()+TRANSACTION_SECONDS
         try:
             self.call({"op":"begin"})
@@ -282,7 +297,7 @@ class Session:
             self.failed = True
             raise
         finally:
-            self.tx_end = None
+            self.tx_end = self.tx_wall_end = None
 
     def close(self):
         # A bounded graceful close, then exact owned process termination/reap.
@@ -561,23 +576,104 @@ def _acl_records(machine, db, phase, *, commit):
             "DB_R3_ACL_RECORD_DRIFT")
 
 
-def clamp_child_deadline(envelope, phase_end):
-    require(type(envelope) is dict and set(envelope)=={"request","wall_end","mono_end"}
-            and type(envelope["request"]) is dict
-            and all(type(envelope[k]) in (float,int) and math.isfinite(envelope[k])
-                    for k in ("wall_end","mono_end")),"DB_R3_CHILD_ENVELOPE")
-    phase_end[0]=min(phase_end[0],envelope["wall_end"])
-    phase_end[1]=min(phase_end[1],envelope["mono_end"])
-    require(time.time()<phase_end[0] and time.monotonic()<phase_end[1],"DB_R3_CHILD_DEADLINE")
-    return envelope["request"]
+class ChildDeadline:
+    """Separate persistent phase/transaction and non-sliding request limits.
+
+    The parent supplies absolute values, not durations to restart on receive.
+    The child further caps them using its own clocks; a new request can only
+    reset the per-request cap, not extend an active transaction or phase.
+    """
+    def __init__(self, phase_end):
+        self.phase_end=list(phase_end)
+        self.transaction_end=None
+        self.request_end=None
+
+    @staticmethod
+    def pair(value):
+        require(type(value) is list and len(value)==2 and
+                all(type(x) in (int,float) and math.isfinite(x) for x in value),
+                "DB_R3_CHILD_ENVELOPE")
+        return value
+
+    @staticmethod
+    def tighten(a,b):
+        return [min(x,y) for x,y in zip(a,b)]
+
+    def remaining(self, *, wall=None, mono=None):
+        wall=time.time() if wall is None else wall
+        mono=time.monotonic() if mono is None else mono
+        ends=[self.phase_end]
+        if self.transaction_end is not None:ends.append(self.transaction_end)
+        if self.request_end is not None:ends.append(self.request_end)
+        left=min(min(x-wall,y-mono) for x,y in ends)
+        require(math.isfinite(left) and left>0,"DB_R3_CHILD_DEADLINE")
+        return left
+
+    def receive(self,envelope):
+        require(self.request_end is None and type(envelope) is dict and
+                set(envelope)=={"request","phase_end","transaction_end","request_end"} and
+                type(envelope["request"]) is dict,"DB_R3_CHILD_ENVELOPE")
+        req=envelope["request"]
+        wall,mono=time.time(),time.monotonic()
+        self.phase_end=self.tighten(self.phase_end,self.pair(envelope["phase_end"]))
+        self.request_end=self.tighten(self.pair(envelope["request_end"]),
+                                     [wall+SQL_MILLISECONDS/1000,mono+SQL_MILLISECONDS/1000])
+        tx_end=envelope["transaction_end"]
+        if req=={"op":"begin"}:
+            require(self.transaction_end is None and tx_end is not None,"DB_R4_CHILD_TX_STATE")
+            self.transaction_end=self.tighten(self.pair(tx_end),
+                [wall+TRANSACTION_SECONDS,mono+TRANSACTION_SECONDS])
+        elif self.transaction_end is not None:
+            require(tx_end is not None,"DB_R4_CHILD_TX_STATE")
+            self.transaction_end=self.tighten(self.transaction_end,self.pair(tx_end))
+        else:
+            require(tx_end is None and req!={"op":"commit"},"DB_R4_CHILD_TX_STATE")
+        self.remaining(wall=wall,mono=mono)
+        return req
+
+    def finish(self,req):
+        # Only an acknowledged COMMIT releases the transaction limit. Failed
+        # transactions terminate the owned session; no retry or reconnect.
+        self.remaining()
+        if req=={"op":"commit"}:self.transaction_end=None
+        self.request_end=None
+
+
+def dispatch_timeout(remaining):
+    """Reserve a bounded positive server timeout within the actual request.
+    Half the remaining time is a conservative setup/guard/readback reserve.
+    A fixed 5s minimum would make a 5s end-to-end request impossible.
+    """
+    left=remaining()
+    millis=min(SQL_MILLISECONDS,math.floor(left*500))
+    require(millis>=1 and left>=millis/1000+DISPATCH_MARGIN_SECONDS,
+            "DB_R4_SQL_DISPATCH_DEADLINE")
+    return millis
+
+
+def bounded_mutation(db, sql, args, remaining, guard, *, in_tx, before_dispatch=None):
+    # Internal fixed SQL only, never exposed as a parent request. A shorter
+    # timeout cannot expand SQL permissions; the parent still owns process reap.
+    guard()
+    millis=dispatch_timeout(remaining)
+    db.execute("SELECT pg_catalog.set_config('statement_timeout', %s, %s)",
+               (str(millis)+"ms",in_tx))
+    require(remaining()>=millis/1000+DISPATCH_MARGIN_SECONDS,"DB_R4_SQL_DISPATCH_DEADLINE")
+    require(db.execute("SELECT setting::int, unit FROM pg_catalog.pg_settings WHERE name='statement_timeout'").fetchone()
+            == (millis,"ms"),"DB_R4_SQL_TIMEOUT_READBACK")
+    guard()
+    if before_dispatch is not None:before_dispatch()
+    require(remaining()>=millis/1000+DISPATCH_MARGIN_SECONDS,"DB_R4_SQL_DISPATCH_DEADLINE")
+    return db.execute(sql,args)
 
 
 def verify_child_commit(program, advisory, phase_guard, verify_acl, remaining):
     if program.phase is not None:
         require(advisory and phase_guard() == program.phase,"DB_R3_SQL_PHASE")
         verify_acl(program.phase)
-        require(phase_guard() == program.phase and remaining() >= SQL_MILLISECONDS/1000,
+        require(phase_guard() == program.phase and remaining()>2*DISPATCH_MARGIN_SECONDS,
                 "DB_R3_SQL_COMMIT_DEADLINE")
+    dispatch_timeout(remaining)
     program.commit()
     remaining()
 
@@ -604,22 +700,24 @@ def _session_child(fd, review_sha, checker_fd=None):
         # An absolute observation cap applies even during the read-only precheck.
         wall_end = min(machine.review["expires"],n.prearm.observation_epoch(machine.prearm_document)+60)
         mono_end = min(machine.deadline,time.monotonic()+wall_end-time.time())
-        phase_end = [wall_end,mono_end]
+        child_budget = ChildDeadline([wall_end,mono_end])
         def parent_guard():
             require(os.getppid() == parent_pid and authority.process_identity(parent_pid) == parent
                     and authority.lock_snapshot(parent_pid,paths) == locks
                     and ready.peer(checker,0) == checker_pid,"DB_R3_PARENT_DRIFT")
         def remaining():
-            left = min(phase_end[0]-time.time(),phase_end[1]-time.monotonic(),machine.require_budget())
+            left = min(child_budget.remaining(),machine.require_budget())
             require(left > 0,"DB_R3_CHILD_DEADLINE")
             return left
         def phase_guard():
+            wall,mono=time.time(),time.monotonic()
             parent_guard()
+            require(machine.load_review()==machine.review and
+                    machine.load_prearm()==machine.prearm_document,"DB_R4_SQL_TRUST_DRIFT")
             phase,left = _child_phase(machine,parent_pid,checker_pid)
-            # No sliding extension: bound every remaining SQL exchange to the
-            # root-attested phase, including time spent on independent checks.
-            phase_end[0] = min(phase_end[0],time.time()+left)
-            phase_end[1] = min(phase_end[1],time.monotonic()+left)
+            # Rebase from the instant BEFORE confirmation, never after slow I/O.
+            child_budget.phase_end=child_budget.tighten(child_budget.phase_end,[wall+left,mono+left])
+            parent_guard()
             remaining()
             return phase
         parent_guard()
@@ -634,8 +732,9 @@ def _session_child(fd, review_sha, checker_fd=None):
             advisory = False
             reload_sent = False
             while True:
-                req = clamp_child_deadline(_recv(channel,remaining),phase_end)
+                req = child_budget.receive(_recv(channel,remaining))
                 parent_guard()
+                remaining()
                 op = req.get("op")
                 rows = []
                 if req == {"op":"ready"}:
@@ -649,14 +748,23 @@ def _session_child(fd, review_sha, checker_fd=None):
                     advisory = False
                     db.execute("BEGIN")
                 elif req == {"op":"commit"}:
-                    verify_child_commit(program,advisory,phase_guard,
-                                        lambda phase:_acl_records(machine,db,phase,commit=True),remaining)
-                    db.execute("COMMIT")
+                    mutation_phase=program.phase
+                    def commit_guard():
+                        if mutation_phase is not None:
+                            require(phase_guard()==mutation_phase,"DB_R3_SQL_PHASE")
+                        else:parent_guard()
+                    def precommit():
+                        verify_child_commit(program,advisory,phase_guard,
+                            lambda phase:_acl_records(machine,db,phase,commit=True),remaining)
+                    bounded_mutation(db,"COMMIT",None,remaining,commit_guard,in_tx=True,
+                                     before_dispatch=precommit)
                 else:
                     require(op == "execute" and set(req) == {"op","sql","args"}
                             and type(req["sql"]) is str, "DB_R2_SESSION_PROTOCOL")
                     sql = req["sql"]
                     verified_sql(sql,req["args"],statements)
+                    mutation_phase=None
+                    before_dispatch=None
                     if sql == "SELECT pg_reload_conf()":
                         phase = phase_guard()
                         from . import md08_f5n_ownership as own
@@ -672,26 +780,36 @@ def _session_child(fd, review_sha, checker_fd=None):
                             "review_sha":review_sha,"phase":phase,
                             "intent_sha":ops.digest(own.read_record(machine.root,own.slot(phase,"reload","intent"))[0]),
                             "production_admission":"HOLD"}))
-                        _verify_reload_intent(machine,db,phase)
-                        require(phase_guard() == phase and remaining() >= SQL_MILLISECONDS/1000,
-                                "DB_R3_SQL_MUTATION_DEADLINE")
+                        def before_dispatch():
+                            _verify_reload_intent(machine,db,phase)
+                            require(phase_guard()==phase,"DB_R3_SQL_PHASE")
+                        mutation_phase=phase
                         reload_sent = True
                     elif any(sql in seq for seq in program.programs.values()):
                         phase = phase_guard()
                         require(advisory,"DB_R3_SQL_ADVISORY")
                         if program.index == 0:
-                            _acl_records(machine,db,phase,commit=False)
+                            def before_dispatch():
+                                _acl_records(machine,db,phase,commit=False)
+                                require(phase_guard()==phase,"DB_R3_SQL_PHASE")
                         program.statement(sql,phase)
-                        require(phase_guard() == phase and remaining() >= SQL_MILLISECONDS/1000,
-                                "DB_R3_SQL_MUTATION_DEADLINE")
+                        require(phase_guard() == phase,"DB_R3_SQL_PHASE")
+                        mutation_phase=phase
                     remaining()
-                    result = db.execute(sql,req["args"])
+                    if mutation_phase is not None:
+                        def mutation_guard():
+                            require(phase_guard()==mutation_phase,"DB_R3_SQL_PHASE")
+                        result=bounded_mutation(db,sql,req["args"],remaining,mutation_guard,in_tx=program.in_tx,
+                                                before_dispatch=before_dispatch)
+                    else:
+                        result = db.execute(sql,req["args"])
                     if result.description is not None:
                         rows = result.fetchall()
                     if sql == "SELECT pg_try_advisory_xact_lock(80505)":
                         require(program.in_tx and rows == [(True,)],"DB_R3_SQL_ADVISORY")
                         advisory = True
                 _send(channel, {"rows":rows}, remaining)
+                child_budget.finish(req)
 
 
 if __name__ == "__main__":

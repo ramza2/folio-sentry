@@ -1,4 +1,4 @@
-"""R3 candidate run authority: kernel lock ownership and root phase witness.
+"""R4 candidate run authority: kernel lock ownership and root phase witness.
 
 No approval issuance or active entry point. A phase witness is not an MD08
 approval; it can only attest to an already reserved DB-only attempt.
@@ -74,6 +74,12 @@ def read_root(review_sha, phase):
     return n._root_record(root_path(review_sha,phase))
 
 
+def verify_review_pins(machine):
+    from . import md08_f5d_site as site, md08_f5n_transition as n
+    require(site._root_pin(n.ANCHOR)==machine.review_sha and
+            site._root_pin(prearm.ANCHOR)==machine.prearm_sha,"DB_R4_ROOT_PIN_DRIFT")
+
+
 def state(machine, parent_pid, checker_pid, phase):
     """Compute exact independently verifiable phase witness material.
     Atomic root publication is separate; never create or consume approvals.
@@ -81,6 +87,7 @@ def state(machine, parent_pid, checker_pid, phase):
     from . import md08_f5n_transition as n, md08_f5n_deadline as d, md08_f5n_ready as ready
     from .md08_f5n_independent import _read_user
     require(phase in ready.PHASES, "DB_R3_PHASE")
+    verify_review_pins(machine)
     parent = process_identity(parent_pid)
     checker = process_identity(checker_pid)
     locks = lock_snapshot(parent_pid,lock_paths(machine.root,machine.paths))
@@ -133,6 +140,7 @@ def state(machine, parent_pid, checker_pid, phase):
                 (phase == "inverse" or absent(n.INVERSE)),"DB_R3_PHASE_DRIFT")
     finally:
         os.close(fd)
+    verify_review_pins(machine)
     require(process_identity(parent_pid) == parent and process_identity(checker_pid) == checker and
             lock_snapshot(parent_pid,lock_paths(machine.root,machine.paths)) == locks,
             "DB_R3_PARENT_DRIFT")
@@ -144,7 +152,18 @@ def state(machine, parent_pid, checker_pid, phase):
 
 
 def confirm(machine, parent_pid, checker_pid, phase):
+    # Root read can block, and the parent can lose a lock or be replaced
+    # during it. A pre-read snapshot by itself is never authorization.
+    wall,mono=time.time(),time.monotonic()
     expected, left = state(machine,parent_pid,checker_pid,phase)
     require(read_root(machine.review_sha,phase) == expected and left > 0,
             "DB_R3_ROOT_WITNESS")
+    wall2,mono2=time.time(),time.monotonic()
+    current, left2 = state(machine,parent_pid,checker_pid,phase)
+    require(current==expected,"DB_R4_ROOT_WITNESS_DRIFT")
+    # Both observations constrain the remaining authority. Account for all
+    # time during both reads, conservatively using pre-call timestamps.
+    now,mononow=time.time(),time.monotonic()
+    left=min(wall+left-now,mono+left-mononow,wall2+left2-now,mono2+left2-mononow)
+    require(left>0,"DB_R4_ROOT_WITNESS_DEADLINE")
     return left

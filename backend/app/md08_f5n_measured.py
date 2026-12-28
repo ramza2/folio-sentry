@@ -1,4 +1,4 @@
-"""R3 consumes independently reviewed original time and linked snapshot bytes.
+"""R4 consumes independently reviewed original time and linked snapshot bytes.
 
 No sample collector, clock substitution, approval writer, or publisher.
 Root pins in the existing readiness documents transitively bind these bytes.
@@ -12,10 +12,11 @@ from . import md08_f5d_ops as ops, md08_f5n_deadline as d
 from .md08_f5d_evidence import encode
 from .md08_f5d_transition import require
 
-TIMING_PURPOSE = "F5N_R3_REAL_PATH_TIMELINES_V1"
-REFRESH_PURPOSE = "F5N_R3_LINKED_SNAPSHOT_SOURCE_V1"
+TIMING_PURPOSE = "F5N_R4_REAL_PATH_TIMELINES_V1"
+REFRESH_PURPOSE = "F5N_R4_LINKED_SNAPSHOT_SOURCE_V1"
 SCENARIOS = {"forward_verified","forward_timeout_inverse_verified","commit_uncertain_inverse_verified"}
 BINDINGS = ("runtime_tree","checker_tree","acl_program","candidate_history")
+CLOCK_PAIR_TOLERANCE_SECONDS = .05  # capture skew only; never added to phase limits
 EVENTS = ("refresh","reserved","forward_work_end","forward_closed",
           "inverse_started","inverse_work_end","inverse_closed","final")
 
@@ -32,7 +33,7 @@ def timing_source(raw, summary):
     require(type(samples) is list and 3 <= len(samples) <= 100 and
             len(samples) == summary["sample_count"],"DB_R3_TIMING_SAMPLES")
     seen, scenarios = set(), set()
-    cutoff_clocks = set()
+    cutoff_sample = False
     maxima = dict.fromkeys(("forward","inverse","final","refresh_to_reserve"),0.)
     for sample in samples:
         require(type(sample) is dict and set(sample) == {"run","scenario","wall","mono"}
@@ -41,6 +42,7 @@ def timing_source(raw, summary):
         seen.add(sample["run"])
         scenarios.add(sample["scenario"])
         inverse = sample["scenario"] != "forward_verified"
+        cutoff_clocks = set()
         for clock in ("wall","mono"):
             events = sample[clock]
             names = set(EVENTS if inverse else tuple(k for k in EVENTS if not k.startswith("inverse")))
@@ -71,7 +73,15 @@ def timing_source(raw, summary):
             maxima["refresh_to_reserve"]=max(maxima["refresh_to_reserve"],reserved-refresh)
             maxima["forward"]=max(maxima["forward"],closed-reserved)
             maxima["final"]=max(maxima["final"],events["final"]-ic)
-    require(scenarios == SCENARIOS and cutoff_clocks == {"wall","mono"}
+        # Pair intervals AND offsets since refresh, within the SAME run.
+        # Do not pool near-cutoff evidence across two different samples.
+        wall,mono=sample["wall"],sample["mono"]
+        ordered=[k for k in EVENTS if k in wall]
+        require(all(abs((wall[b]-wall[a])-(mono[b]-mono[a]))<=CLOCK_PAIR_TOLERANCE_SECONDS
+                    for a,b in [(ordered[0],k) for k in ordered[1:]]+
+                               list(zip(ordered,ordered[1:]))),"DB_R4_TIMING_CLOCK_DRIFT")
+        if cutoff_clocks=={"wall","mono"}:cutoff_sample=True
+    require(scenarios == SCENARIOS and cutoff_sample
             and all(maxima[k] <= summary[k] for k in maxima),
             "DB_R3_TIMING_COVERAGE")
 
@@ -83,11 +93,13 @@ def _snapshot(capture):
             and capture["generation"] == capture["linked_generation"],"DB_R3_REFRESH_LINK")
     obs=json.loads(capture["observation_raw"])
     timestamp=datetime.fromisoformat(capture["observation"])
-    link=json.loads(capture["link_raw"])
-    from .md08_md06_ops_refresh import OPS_LINK_SCHEMA
-    require(type(link) is dict and link.get("schema") == OPS_LINK_SCHEMA
-            and link.get("projection_generation_id") == capture["linked_generation"]
-            and datetime.fromisoformat(link["observation_written_at"]) == timestamp,
+    from .md08_md06_ops_refresh import parse_ops_link, OpsRefreshError
+    try:
+        link=parse_ops_link(capture["link_raw"].encode())
+    except OpsRefreshError:
+        require(False,"DB_R3_REFRESH_LINK_BYTES")
+    require(link.projection_generation_id==capture["linked_generation"] and
+            link.observation_written_at==timestamp and link.written_at>=timestamp,
             "DB_R3_REFRESH_LINK_BYTES")
     require(type(obs) is dict and obs.get("schema") == "MD08C3_MD06_OBS_FILE_V1"
             and "KR" in obs and "US" in obs and timestamp.tzinfo is not None

@@ -206,3 +206,11 @@ root phase witness를 SQL 변경과 결합한다. 독립 시간 원본 및 MD06 
 전후 원본까지 재해시하므로 요약 영수증만으로 진입하지 않는다.
 기존 600초 우선권, DB-only 승인 분리, 일회성 실행과 소유권 원복은 유지한다.
 실측·독립 root 검토 미완료 및 비확정 서버 상태는 HOLD이며 gate는 OFF다.
+
+### MD08C5-F5N-R4-E-R4 — 최종 안전조건 후보 (OFF)
+
+[최종 안전조건 보완](MD08C5F5N_R4E_R4_FINAL_SAFETY.md)은 부모·자식 SQL
+phase/transaction/request 절대 기한, root witness 이후 실제 lock·pin 재확인,
+독립 시간 원본의 동일 실행 양쪽 시계 검증 및 MD06 링크 파서 일치를
+추가한다. 기존 기한, 원복 소유권, 일회성 승인과 600초 우선권을 유지한다.
+합성 회귀 테스트는 실운영 시간 보장을 의미하지 않으며 gate는 OFF다.

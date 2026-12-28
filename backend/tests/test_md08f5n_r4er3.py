@@ -186,7 +186,7 @@ class ChildTests(TestCase):
 
     def test_commit_no_time_left_after_acl_readback(self):
         with self.assertRaisesRegex(tx.Hold,"DB_R3_SQL_COMMIT_DEADLINE"):
-            d.verify_child_commit(self.program(),True,lambda:"forward",Mock(),lambda:4.999)
+            d.verify_child_commit(self.program(),True,lambda:"forward",Mock(),lambda:.099)
 
     def test_commit_catalog_mismatch_prevents_program_commit(self):
         program=self.program()
@@ -201,18 +201,23 @@ class ChildTests(TestCase):
         cb.assert_called_once_with("inverse");self.assertFalse(q.in_tx)
 
     def test_child_envelope_cannot_extend_deadline(self):
-        end=[1050,100]
+        end=d.ChildDeadline([1050,100])
         with patch.object(d.time,"time",return_value=1000),patch.object(d.time,"monotonic",return_value=50):
-            self.assertEqual(d.clamp_child_deadline({"request":{"op":"ready"},"wall_end":2000,"mono_end":900},end),
-                             {"op":"ready"})
-            self.assertEqual(end,[1050,100])
-            d.clamp_child_deadline({"request":{},"wall_end":1020,"mono_end":70},end)
-            self.assertEqual(end,[1020,70])
+            req={"op":"ready"}
+            self.assertEqual(end.receive({"request":req,"phase_end":[2000,900],
+                "transaction_end":None,"request_end":[2000,900]}),req)
+            self.assertEqual(end.phase_end,[1050,100])
+            self.assertEqual(end.request_end,[1005,55])
+            end.finish(req)
+            end.receive({"request":{},"phase_end":[1020,70],"transaction_end":None,
+                         "request_end":[2000,900]})
+            self.assertEqual(end.phase_end,[1020,70])
 
     def test_child_expired_envelope_no_operation(self):
         with patch.object(d.time,"time",return_value=1000),patch.object(d.time,"monotonic",return_value=50):
             with self.assertRaisesRegex(tx.Hold,"DB_R3_CHILD_DEADLINE"):
-                d.clamp_child_deadline({"request":{},"wall_end":1000,"mono_end":100},[1050,100])
+                d.ChildDeadline([1050,100]).receive({"request":{},"phase_end":[1000,100],
+                    "transaction_end":None,"request_end":[1005,55]})
 
     def test_hard_off_before_socket_db(self):
         with patch.object(d.socket,"socket") as sock:
@@ -282,7 +287,7 @@ class SourceTests(TestCase):
         summary,source=self.timing_fixture()
         sample=next(x for x in source["samples"] if x["scenario"]=="forward_timeout_inverse_verified")
         sample["mono"]["forward_work_end"]=25
-        with self.assertRaisesRegex(tx.Hold,"DB_R3_TIMING_COVERAGE"):self.check(summary,source)
+        with self.assertRaisesRegex(tx.Hold,"DB_R4_TIMING_CLOCK_DRIFT"):self.check(summary,source)
 
     def test_claimed_max_smaller_than_observed(self):
         summary,source=self.timing_fixture();summary["forward"]=20
@@ -305,7 +310,7 @@ class SourceTests(TestCase):
                     "observation_raw":json.dumps({"schema":"MD08C3_MD06_OBS_FILE_V1","written_at":stamp,
                          "KR":{},"US":{}}),
                     "link_raw":json.dumps({"schema":"MD08C4A_OPS_LINK_V1",
-                        "projection_generation_id":gen,"observation_written_at":stamp}),
+                        "projection_generation_id":gen,"observation_written_at":stamp,"written_at":stamp}),
                     "schedule":"{}","last_kr":"{}","last_us":"{}"}
         before,after=capture("old",990),capture("new",1000)
         proof={"prior_projection":m._snapshot(before),"projection":m._snapshot(after),
@@ -419,6 +424,7 @@ class RootWitnessIntegrationTests(TestCase):
                            (p.BUDGET_RECORD,self.common),(d.PHASE_RECORDS["forward"],self.record)):
             ops.once(root/name,encode(value))
         self.addCleanup(patch.stopall)
+        patch.object(n.site,"_root_pin",side_effect=lambda path: SHA if path==n.ANCHOR else PIN).start()
         patch.object(r,"load_timing",return_value=(PIN,{})).start()
         patch.object(r,"load_refresh",return_value=SHA).start()
         # Hosted CI and the local runner may have UID other than the production

@@ -157,6 +157,15 @@ def read_ops_link(kis_shared_dir: Path) -> OpsLink:
         raw = os.read(fd, MAX_LINK_BYTES + 1)
     finally:
         os.close(fd)
+    return parse_ops_link(raw)
+
+
+def parse_ops_link(raw: bytes) -> OpsLink:
+    """Exact existing on-disk link validation, reusable on archived bytes.
+
+    File ownership is validated by the caller (live reader or independent
+    archived-source pin); this helper performs no filesystem operations.
+    """
     if len(raw) > MAX_LINK_BYTES:
         raise OpsRefreshError("MD08_C4A_OPS_LINK_TOO_LARGE")
     try:

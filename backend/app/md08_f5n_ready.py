@@ -18,9 +18,9 @@ from . import md08_f5d_ops as ops, md08_f5d_site as site
 from .md08_f5d_evidence import encode
 from .md08_f5d_transition import Hold, require
 
-ANCHOR = Path("/etc/folio-sentry/f5n-db-r3-timing.sha256")
+ANCHOR = Path("/etc/folio-sentry/f5n-db-r4-timing.sha256")
 PURPOSE = "F5N_R2_INDEPENDENT_REAL_PATH_TIMING_V1"
-REFRESH_ANCHOR = Path("/etc/folio-sentry/f5n-db-r3-refresh.sha256")
+REFRESH_ANCHOR = Path("/etc/folio-sentry/f5n-db-r4-refresh.sha256")
 REFRESH_PURPOSE = "F5N_R2_INDEPENDENT_LINKED_REFRESH_V1"
 BINDINGS = ("runtime_tree","checker_tree","acl_program","candidate_history")
 PHASES = ("forward","inverse")
@@ -60,13 +60,13 @@ def load_timing(config, document):
     pin = site._root_pin(ANCHOR)
     if os.geteuid() == 0:
         from .md08_f5n_independent import _read_user
-        _, raw = _read_user(config/"r3-timing.json", 65536)
+        _, raw = _read_user(config/"r4-timing.json", 65536)
         require(ops.digest(raw) == pin, "DB_R2_TIMING_PIN")
     else:
-        raw = site.pinned(config/"r3-timing.json", pin)
+        raw = site.pinned(config/"r4-timing.json", pin)
     timing=validate_timing(raw,document)
     from .md08_f5n_measured import timing_source
-    timing_source(_read_pinned(config,"r3-timing-source.json",timing["source_receipt"]),timing)
+    timing_source(_read_pinned(config,"r4-timing-source.json",timing["source_receipt"]),timing)
     return pin,timing
 
 
@@ -114,13 +114,13 @@ def load_refresh(config, document):
     pin = site._root_pin(REFRESH_ANCHOR)
     if os.geteuid() == 0:
         from .md08_f5n_independent import _read_user
-        _, raw = _read_user(config/"r3-refresh.json",65536)
+        _, raw = _read_user(config/"r4-refresh.json",65536)
         require(ops.digest(raw) == pin,"DB_R2_REFRESH_PIN")
     else:
-        raw = site.pinned(config/"r3-refresh.json",pin)
+        raw = site.pinned(config/"r4-refresh.json",pin)
     proof=validate_refresh(raw,document)
     from .md08_f5n_measured import refresh_source
-    refresh_source(_read_pinned(config,"r3-refresh-source.json",proof["source_receipt"]),proof)
+    refresh_source(_read_pinned(config,"r4-refresh-source.json",proof["source_receipt"]),proof)
     return pin
 
 
