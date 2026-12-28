@@ -23,6 +23,7 @@ from .md08_f5d_evidence import encode, fingerprint
 from .md08_f5d_transition import require
 from . import md08_f5n_safety as safety
 from . import md08_f5n_ownership as ownership
+from . import md08_f5n_prearm as prearm
 
 PURPOSE = "MD08_F5N_DB_TRANSITION_ONLY"
 ANCHOR = Path("/etc/folio-sentry/f5n-db-transition.sha256")
@@ -35,7 +36,7 @@ ACL_INTENT = "f5n-db-transition.acl-intent.json"
 ACL_READY = "f5n-db-transition.acl-ready.json"
 ACL_COMMIT = "f5n-db-transition.acl-commit.json"
 ACL_INVERSE = "f5n-db-transition.acl-inverse.json"
-RECORDS = (ATTEMPT, RESULT, FORWARD, INVERSE, ACL_INTENT, ACL_READY, ACL_COMMIT, ACL_INVERSE) + ownership.RECORDS
+RECORDS = (ATTEMPT, RESULT, FORWARD, INVERSE, ACL_INTENT, ACL_READY, ACL_COMMIT, ACL_INVERSE) + ownership.RECORDS + tuple(prearm.REQUEST_NAMES.values()) + (prearm.BUDGET_RECORD,)
 # These are independent from the runtime review / owner / approval file names.
 DIGESTS = frozenset(("evidence", "prior_r4_journal", "baseline_catalog", "installed_catalog",
     "rollback_catalog", "baseline_hba", "baseline_tls", "candidate_hba", "candidate_tls",
@@ -179,6 +180,8 @@ class TransitionMachine:
         self.window_end = None
         self.window_monotonic_end = None
         self.history = None
+        self.prearm_document = None
+        self.prearm_sha = None
 
     def load_review(self):
         require(ops.hex64(self.review_sha) and site._root_pin(ANCHOR) == self.review_sha,
@@ -188,11 +191,35 @@ class TransitionMachine:
         require(encode(review) == data, "DB_REVIEW_CANONICAL")
         return validate_review(review, time.time())
 
+    def bind_prearm(self):
+        """Independent root review, before entering any mutation-capable path."""
+        self.prearm_sha = site._root_pin(prearm.ANCHOR)
+        self.prearm_document = self.load_prearm()
+        require(prearm.watchdog_identity(self.root.lstat()) ==
+                self.prearm_document["watchdog_identity"], "DB_WATCHDOG_PIN")
+        prearm.verify_runtime(self.prearm_document)
+
+    def load_prearm(self):
+        require(site._root_pin(prearm.ANCHOR) == self.prearm_sha, "DB_PREARM_TRUST")
+        raw = site.pinned(self.config/"prearm.json", self.prearm_sha)
+        document = json.loads(raw)
+        require(encode(document) == raw, "DB_PREARM_CANONICAL")
+        prearm.validate_prearm(document, self.review, self.review_sha)
+        evidence = site.pinned(self.config/"catalog-evidence.json", document["catalog_evidence"])
+        prearm.validate_catalog_evidence(evidence, document)
+        refresh = site.pinned(self.config/"md06-refresh.json", document["md06_refresh_receipt"])
+        prearm.validate_md06_refresh_receipt(refresh, document)
+        return document
+
     def check_trust(self):
         _runtime_off()
         require(time.monotonic() < self.deadline and self.load_review() == self.review,
                 "DB_REVIEW_DRIFT")
         self.require_budget()
+        if getattr(self, "prearm_document", None) is not None:
+            require(self.load_prearm() == self.prearm_document, "DB_PREARM_DRIFT")
+            require(prearm.watchdog_identity(self.root.lstat()) ==
+                    self.prearm_document["watchdog_identity"], "DB_WATCHDOG_PIN")
         evidence = site.pinned(self.config/"evidence.json", self.review["evidence"])
         facts = safety.verify_history(self.review, evidence)
         if self.history is not None:
@@ -216,7 +243,15 @@ class TransitionMachine:
         wall, mono = time.time(), time.monotonic()
         require(self.window_monotonic_end is not None, "DB_BUDGET_STATE")
         end = min(self.window_end, wall+min(self.deadline,self.window_monotonic_end)-mono)
-        self.budget = safety.TimeBudget.arm(end, wall=wall, monotonic=mono)
+        budget = safety.TimeBudget.arm(end, wall=wall, monotonic=mono)
+        prearm.require_full_window(budget, wall=wall, monotonic=mono)
+        self.budget = budget
+
+    def reserve_budget_record(self):
+        require(self.prearm_document is not None and self.budget is not None,
+                "DB_PREARM_REQUIRED")
+        rec = prearm.budget_record(self.review_sha, self.prearm_sha, self.budget)
+        ops.once(self.root/prearm.BUDGET_RECORD, encode(rec))
 
     def select_inverse(self):
         require(self.budget is not None, "DB_BUDGET_STATE")
@@ -255,6 +290,8 @@ class TransitionMachine:
             projection_dir=self.paths.md06_ro, kis_shared_dir=self.paths.kis_shared,
             now=datetime.now(timezone.utc), run_budget_seconds=90)
         require(snapshot_digest(snapshot) == self.review["projection"], "PROJECTION")
+        if getattr(self, "prearm_document", None) is not None:
+            prearm.verify_snapshot(self.prearm_document, snapshot, now=time.time())
         # Read-only list; never invoke the gated worker Docker transport.
         for label in ("folio.md08.f5d", "foliosentry.md08c4b=oneshot"):
             listed = subprocess.run(["/usr/bin/docker", "--host", "unix:///var/run/docker.sock",
@@ -622,7 +659,9 @@ class TransitionSite(tx.ConfigFiles):
         plan = plan_from_review(self.review, self.observation.config)
         self.certificate_and_route(plan)
         for phase in ("forward", "inverse"):
-            require(not os.path.lexists(_proof_path(self.machine.review_sha, phase)),
+            proof_path = _proof_path(self.machine.review_sha, phase)
+            require(not os.path.lexists(proof_path)
+                    and not os.path.lexists(proof_path.with_name(proof_path.name+".attempt")),
                     "DB_PROBE_REPLAY")
         with self.local_admin() as db, db.transaction():
             tx._admin(db)
@@ -690,7 +729,16 @@ class TransitionSite(tx.ConfigFiles):
             site._verify_peer(self.machine.db_ip, self.review["source"],
                               self.machine.reviewed_ca_for_probe(), self.review["leaf_sha256"],
                               timeout=self.machine.io_timeout)
-        limit = time.monotonic() + 5
+        request = prearm.phase_request(review=self.review, review_sha=self.machine.review_sha,
+            phase=self._phase, generation=generation, hba=hba, loaded=loaded,
+            started=self.started, budget=self.machine.budget)
+        prearm.validate_request(request, self.review, self.machine.review_sha, self._phase,
+                                now=time.time(), monotonic=time.monotonic())
+        budget_record = json.loads(ops.read(self.machine.root/prearm.BUDGET_RECORD))
+        prearm.verify_budget_record(budget_record, request, self.machine.review_sha,
+                                    self.machine.prearm_sha, self.machine.prearm_document)
+        ops.once(self.machine.root/prearm.REQUEST_NAMES[self._phase], encode(request))
+        limit = request["phase_monotonic_end"]
         while True:
             self.machine.require_budget()
             try:
@@ -699,6 +747,10 @@ class TransitionSite(tx.ConfigFiles):
             except FileNotFoundError:
                 require(time.monotonic() < limit, "DB_PROBE_MISSING")
                 time.sleep(.1)
+        require(ops.read(self.machine.root/prearm.REQUEST_NAMES[self._phase]) == encode(request),
+                "DB_PROBE_REQUEST_DRIFT")
+        prearm.verify_request_receipt(proof, request, self.review, self.machine.review_sha,
+            self._phase, now=time.time(), monotonic=time.monotonic())
         verify_receipt(proof, self.review, self.machine.review_sha, self._phase,
                        generation, hba, loaded, self.started, time.time())
         with self.local_admin() as db:
@@ -858,6 +910,7 @@ class TransitionSite(tx.ConfigFiles):
             require(loaded == generation and site.reload_epoch(db) == reload_time,
                     "DB_PROBE_GENERATION_DRIFT")
             self.record_acl_intent(db, plan, generation, reload_time)
+            self.machine.require_budget(prearm.work_envelope().forward)
             for statement in tx.INSTALL:
                 self.machine.require_budget(safety.SQL_STEP_SECONDS)
                 db.execute(statement)
@@ -908,6 +961,7 @@ class TransitionSite(tx.ConfigFiles):
                 db.execute(tx.REVOKE_GUARD)
                 self.machine.require_budget(safety.SQL_STEP_SECONDS)
                 inverse_record = self.record_acl_inverse()
+                self.machine.require_budget(prearm.work_envelope().inverse)
                 for statement in tx.REMOVE:
                     self.machine.require_budget(safety.SQL_STEP_SECONDS)
                     db.execute(statement)
@@ -947,6 +1001,7 @@ def execute_once(machine, boundary):
             nonlocal reserved
             require(not reserved and machine.quiet(), "DB_RESERVATION")
             machine.arm_budget()
+            machine.reserve_budget_record()
             # O_EXCL + fsync before the first possible DB/config mutation.
             ops.once(machine.root/ATTEMPT, encode({"purpose": PURPOSE,
                 "review_sha": machine.review_sha, "approval": machine.review["approval"],
@@ -994,6 +1049,10 @@ def apply_reviewed(review_sha):
     """Explicit DB-only entrypoint; absent separate root pin is default HOLD."""
     try:
         machine = TransitionMachine(review_sha)
+        # Existing per-statement limits cannot fit the 60s freshness window.
+        # Stop before checks that could write, before any reservation or root publication.
+        prearm.require_static_feasible()
+        machine.bind_prearm()
         return execute_once(machine, TransitionSite(machine))
     except Exception as exc:
         raise tx.Hold(error_code(exc)) from None
