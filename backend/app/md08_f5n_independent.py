@@ -310,7 +310,15 @@ def _bounded_work(work, expires, mono_end):
             digest=work()
             require(ops.hex64(digest),"DB_R2_CHECKER_OUTCOME")
             d._send(child,{"receipt":digest},remaining)
-        except BaseException:
+        except BaseException as exc:
+            try:
+                from .md08_f5n_r4g_checker import CleanupHold
+                failure={"failure":transition.error_code(exc)}
+                if isinstance(exc,CleanupHold):
+                    failure.update(primary=exc.primary_code,cleanup=list(exc.cleanup_codes))
+                d._send(child,failure,remaining)
+            except BaseException:
+                pass
             os._exit(1)
         os._exit(0)
     child.close()
@@ -321,6 +329,14 @@ def _bounded_work(work, expires, mono_end):
             done,status=os.waitpid(pid,os.WNOHANG)
             if done:
                 reaped=True
+                if os.WIFEXITED(status) and os.WEXITSTATUS(status)==1 and type(result) is dict:
+                    from .md08_f5n_r4g_checker import CleanupHold
+                    import re
+                    valid=lambda v:type(v) is str and re.fullmatch("[A-Z][A-Z0-9_]{0,63}",v)
+                    if set(result)=={"failure","primary","cleanup"} and valid(result["failure"]) and valid(result["primary"]) and type(result["cleanup"]) is list and all(valid(x) for x in result["cleanup"]):
+                        raise CleanupHold(transition.tx.Hold(result["primary"]) if result["primary"]!="NONE" else None,result["cleanup"])
+                    if set(result)=={"failure"} and valid(result["failure"]):
+                        raise transition.tx.Hold(result["failure"])
                 require(os.WIFEXITED(status) and os.WEXITSTATUS(status)==0
                         and type(result) is dict and set(result)=={"receipt"}
                         and ops.hex64(result["receipt"]),"DB_R3_CHECKER_WORKER")
@@ -360,8 +376,16 @@ def serve_reviewed_r2(review_sha, connect, listener, *, open_service=None, admin
     # connect now opens one local RO admin; all role openers and the separate
     # absence observer must reside in the same independently pinned checker tree.
     from . import md08_f5n_r4g_checker as check
-    for opener in (connect,open_service,admin_observer):
-        _verify_connector(opener)
+    from .md08_f5n_r4g_connect import Connections, MonitorClient
+    concrete = type(getattr(connect,"__self__",None)) is Connections
+    if concrete:
+        adapter=connect.__self__
+        require(connect==adapter.admin and open_service==adapter.service
+                and admin_observer==adapter.observer and adapter.review==review
+                and adapter.document==document,"R4G_CONNECT_BINDING")
+    else:
+        for opener in (connect,open_service,admin_observer):
+            _verify_connector(opener)
     timing_pin, _ = ready.load_timing(transition.REVIEW_DIR,document)
     refresh_pin = ready.load_refresh(transition.REVIEW_DIR,document)
     bound = ready.binding(review_sha,pin,document,timing_pin,refresh_pin)
@@ -507,6 +531,26 @@ def serve_reviewed_r2(review_sha, connect, listener, *, open_service=None, admin
         guard()
         return ops.digest(result)
 
+    from . import md08_f5n_r4g_sessions as sessions
+    # The parent owns one already established monitor through both phases.
+    # Never use its inherited driver fd in a forked child.
+    monitor=admin_observer(end)
+    try:
+        require(type(monitor) is MonitorClient,"R4G_CHECKER_BOUNDED_MONITOR_REQUIRED")
+        monitor_pid=check._driver_pid(monitor)
+        require(check._admin(monitor,review,remaining)==monitor_pid,"R4G_CHECKER_MONITOR")
+    except BaseException:
+        monitor.close()
+        raise
+    sequence=0
+    def owned_work(phase,operation,work, wall_end, mono_end):
+        nonlocal sequence
+        sequence+=1
+        # Root proof directory, separate from user-controlled watchdog.
+        monitor.tighten(mono_end,wall_end)
+        ledger=sessions.Ledger(path.parent/("r4g-"+review_sha+"-sessions-"+str(sequence)),
+                               review_sha,review["cluster"],phase,operation)
+        return sessions.guarded_work(ledger,monitor,review,work,wall_end,mono_end,_bounded_work)
     channels = {}
     try:
         for phase in ready.PHASES:
@@ -514,6 +558,18 @@ def serve_reviewed_r2(review_sha, connect, listener, *, open_service=None, admin
             channel, _ = listener.accept()
             channels[phase] = channel
             require(prearm._sig(info) == prearm._sig(path.lstat()),"DB_R2_CHECKER_SOCKET_DRIFT")
-        ready.serve_channels(channels,bound,authorize,publish,remaining=remaining,run=_bounded_work,catalog=catalog)
+        ready.serve_channels(channels,bound,authorize,publish,remaining=remaining,run=_bounded_work,catalog=catalog,run_scoped=owned_work)
     finally:
         for channel in channels.values(): channel.close()
+        monitor.close()
+
+
+def serve_concrete_r4g(review_sha, listener):
+    """Fixed reviewed adapter, no setup/launch/authorization side effect."""
+    from .md08_f5n_r4g_connect import Connections
+    from . import md08_f5n_deadline as d
+    require(d.LIVE_ENABLED,"DB_R2_LIVE_OFF")
+    review,document,_=_review(review_sha)
+    adapter=Connections(review,document)
+    return serve_reviewed_r2(review_sha,adapter.admin,listener,
+                             open_service=adapter.service,admin_observer=adapter.observer)

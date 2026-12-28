@@ -36,3 +36,15 @@
 - D04: 실제 root phase handler가 pinned admin/service/monitor 경로로 backend·MD06·backup과 relay/비교 기존 계정 세션을 검증하며 loaded generation과 동일한 PG 인지 주소를 묶는다. 기존 계정 접속으로 Writer 인증·잘못된 source 거부 PASS를 만들지 않는다. ACL COMMIT 이후와 제한적 역전환 이후 실제 독립 카탈로그 readback을 동일 phase channel의 별도 1회 요청으로 검증한다. 원본 proof, ACL ownership, wall/monotonic deadline, root receipt를 일치시켜야 한다. 실제 설치/접속·독립 production catalog pin·세 가지 실측은 미수행으로 HOLD다.
 
 기존 531개 회귀 및 PASS/HOLD 이력은 유지한다. 안전조건 25+25+5, refresh 5초, 60초 total 및 timer 600초, MD06 우선권과 기존 운영 경로 hard gates를 유지한다. 새 시험은 모의 파일/세션/오류 주입만 사용한다. 실제 격리·운영 변경, 승인·토큰 발급/소비, KIS, MD08 활성화, 과거 증적 변경/삭제, 병합을 수행하지 않는다.
+
+## R4-G-R2 — 실제 검증 실행·독립 증적 연결 보완 (미완료 경계 명시)
+
+기준 HEAD `57fc7ecb5224e3e17babd1ae91e0d226d7f6e908`. 기존 580개 집중 테스트/이전 CI 및 PASS·HOLD 이력은 유지한다.
+
+- D01-R1: `md08_f5n_r4g_lab`에 별도 namespace/manifest guard 이후 전용 Unix socket(55432), PG17, 실제 DB cluster·postmaster·PGDATA/config/HBA 경로 및 read-only 검증을 추가했다. 운영 SQL child나 LIVE_ENABLED 우회는 없다. **전체 격리 machine/config ACL·TLS·HBA/SQL mutation/inverse 및 MD06 source refresh를 연결하는 실제 provider는 아직 구현 완료되지 않았다.** 임의 외부 provider 실행으로 실측을 가장하지 않도록 `LAB_EXECUTION_READY=False`에서 실제 검증 실행을 차단한다.
+- D02-R1: validation 전용 manifest/예약/원본 capture/완료/독립 inventory를 묶는 `audit_validation_archive`를 추가했다. 원래 검증 전용 attempt 형식과 approval=None을 그대로 요구하며 운영 형식으로 대체하는 것을 금한다. 운영 archive와 검증 archive 경로/의미를 분리하고 HOLD 일관성 결과만 반환한다.
+- D02-R2: IPC 완료는 후보 fault일 뿐이다. 독립 archive는 same cluster/postmaster generation, 정확한 ACL intent SHA/XID, 별도 monitor의 실제 committed 상태, 오류~inverse 사이 wall/mono 증적을 추가로 요구한다. abort/unknown/다른 XID/late receipt는 HOLD다. 독립 PG 상태 관찰 primitive는 추가했으나 실제 fault injection 및 lost-ACK 관찰·archive 봉인 실행은 아직 없다.
+- D03-R1: root coordinator의 worker별 durable connect intent/PID와 parent 독립 부재 검사를 추가했다. child 단독 종료/boolean을 정리 증거로 보지 않고 미확정 open/PID/잔여/관찰 실패 시 양 phase를 중단한다. worker deadline 내부 250ms를 parent 검증에 예약하며, 외부 monitor는 고정 SQL만 허용하는 Unix IPC proxy로 I/O를 제한한다. 최초/cleanup redacted code를 별도 전송하고 원본 ledger와 absence receipt를 독립 archive에 묶을 수 있게 한다. 실제 monitor 설치, worker 강제 종료 시 실 PostgreSQL backend 회수 및 전체 기한 실측은 미검증이다. 파일시스템 I/O를 포함한 parent 경계가 실환경에서 제한 시간 내 완결되는지도 실측 전 HOLD다.
+- D04-R1: 기존 계정 전용 root connector와 고정 독립 monitor protocol, server-observed 주소 digest/cluster/loaded generation/PID/시간 결합을 추가했다. 실제 접속은 독립 root pin 및 LIVE_ENABLED 등 기존 gate 뒤에만 있다. 별도 monitor 소켓과 기존 비밀파일의 설치/발급은 하지 않으며 동일 호스트에서 비교 송신 주소 확보를 가정하지 않는다. 두 실제 주소의 PG 관측이 다르면 HOLD, Writer 로그인/차단 성공으로 승격하지 않는다. 실제 접속 및 root 배치는 별도 검토 필요.
+
+집중 검증: 기존 580 + 신규 34 = 614 PASS (offline mock/파일/worker fault injection). 기존 테스트 파일 변경 없음. 실제 PG17/Docker·운영 변경·KIS·토큰/승인 발급/소비·MD08 활성화·과거 증적 변경/삭제·PR 병합 없음. **이 단계는 일부 경계 개발이며 운영/격리 실측 완료나 병합 가능 판정이 아니다.**

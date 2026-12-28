@@ -29,6 +29,9 @@ MANIFEST = ROOT/"review.json"
 PROVIDER = RUNTIME/"checker"/"validation_adapter.py"
 SOCKET = Path("/run/f5n-r4g-validation/pg/.s.PGSQL.55432")
 PURPOSE = "F5N_R4G_ISOLATED_VALIDATION_ONLY_V1"
+# Full isolated ownership/config/SQL orchestration is not yet concrete.
+# Do not invoke an arbitrary provider against even a provisioned lab.
+LAB_EXECUTION_READY = False
 SCENARIOS = {"forward_verified","forward_timeout_inverse_verified","commit_uncertain_inverse_verified"}
 NAMESPACES = ("mnt","net","pid","user")
 FORBIDDEN = (Path("/home/ramza"),Path("/run/docker.sock"),Path("/var/run/docker.sock"),
@@ -147,6 +150,7 @@ def _worker(value, raw, pin, facts, run_dir):
     guard()
     provider = _load_provider(value)
     guard()
+
     with trace.collect() as capture:
         clock=capture.refresh_clock()
         # Fixed signature. No approval/production path or timing pin input.
@@ -229,6 +233,7 @@ def run_validation():
     value=validate_manifest(json.loads(raw),time.time())
     require(encode(value)==raw and ops.digest(raw)==pin,"R4G_VALIDATION_MANIFEST")
     facts=_guard_manifest(value,raw,pin,None)
+    require(LAB_EXECUTION_READY,"R4G_VALIDATION_CONCRETE_PATH_NOT_READY")
     root_parents(ROOT)
     require(stat.S_IMODE(ROOT.lstat().st_mode)==0o700,"R4G_VALIDATION_ROOT")
     with _exclusive():

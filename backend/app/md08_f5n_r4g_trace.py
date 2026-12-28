@@ -302,7 +302,7 @@ def review_candidates(candidates, document):
             "production_admission": "HOLD"}
 
 
-def _audit_phase_records(candidate, records, *, expected_pin, review, document, bound):
+def _audit_phase_records(candidate, records, *, expected_pin, review, document, bound, validation=None):
     """Cross-check separately archived original execution records, no issuance.
 
     The expected bundle digest must be independently reviewed outside the
@@ -334,8 +334,15 @@ def _audit_phase_records(candidate, records, *, expected_pin, review, document, 
             and ops.digest(encode(document)) == bound["prearm"]
             and ready.binding(run, bound["prearm"], document, bound["timing"],
                               bound["refresh_evidence"]) == bound, "R4G_RECORD_BINDING")
-    require(values[n.ATTEMPT] == {"purpose": n.PURPOSE, "review_sha": run,
-            "approval": review["approval"], "production_admission": "HOLD"}
+    if validation is None:
+        attempt={"purpose":n.PURPOSE,"review_sha":run,"approval":review["approval"],"production_admission":"HOLD"}
+    else:
+        from . import md08_f5n_r4g_validation as v
+        require(review["approval"] is None and validation["run"]==run
+                and validation["scenario"]==candidate["scenario"] and validation["purpose"]==v.PURPOSE,
+                "R4G_VALIDATION_RECORD_SCOPE")
+        attempt={"purpose":v.PURPOSE,"run":run,"scenario":candidate["scenario"],"production_admission":"HOLD"}
+    require(values[n.ATTEMPT] == attempt
             and values[n.FORWARD] == {"review_sha": run, "phase": "forward"}
             and (not inverse or values[n.INVERSE] == {"review_sha": run, "phase": "inverse"}),
             "R4G_RECORD_RESERVATION")
@@ -489,7 +496,7 @@ def _read_complete_archive(path, uid):
         os.close(fd)
 
 
-def _strict_records(candidate, records, *, review, document, bound):
+def _strict_records(candidate, records, *, review, document, bound, independent=False):
     """No subset-archive acceptance; all records must be from one stable scan."""
     import json
     from . import md08_f5n_transition as n, md08_f5n_deadline as d, md08_f5n_prearm as p
@@ -527,6 +534,10 @@ def _strict_records(candidate, records, *, review, document, bound):
     core = {n.ATTEMPT,n.FORWARD,n.RESULT,d.FINAL_RECORD,p.BUDGET_RECORD}
     if inverse:core.add(n.INVERSE)
     extras = {"capture.json","fault.json","inventory.json"}
+    if independent:
+        extras.add("session-ledger-bundle.json")
+        if scenario=="commit_uncertain_inverse_verified":
+            extras.add("pg-commit-observation.json")
     for phase in phases:
         core.update((d.PHASE_RECORDS[phase],p.REQUEST_NAMES[phase],phase+".root-proof",phase+".root-witness"))
         extras.add(phase+".root-proof-attempt")
@@ -550,7 +561,7 @@ def _strict_records(candidate, records, *, review, document, bound):
                     "production_admission":"HOLD"}, "R4G_COMPLETE_INVENTORY")
     for phase in phases:
         proof = values[phase+".root-proof"]
-        check.verify_peer_observation(proof)
+        check.verify_peer_observation(proof, review if independent else None)
         require(values[phase+".root-proof-attempt"] ==
                 {"purpose":p.PURPOSE,"review_sha":run,"phase":phase,
                  "request_sha":ops.digest(records[p.REQUEST_NAMES[phase]])},
@@ -627,6 +638,11 @@ def _strict_records(candidate, records, *, review, document, bound):
     if n.ACL_COMMIT in records:
         require(n.ACL_READY in records and records[n.ACL_COMMIT]==records[n.ACL_READY],
                 "R4G_ARCHIVE_ACL_COMMIT")
+    if independent:
+        verify_session_bundle(values["session-ledger-bundle.json"],candidate,values,review)
+    if independent and scenario=="commit_uncertain_inverse_verified":
+        verify_commit_observation(values["pg-commit-observation.json"], candidate, values[n.ACL_INTENT],
+                                  values["forward.root-proof"], review)
     if n.ACL_INVERSE in records:
         require(inverse and n.ACL_READY in records and values[n.ACL_INVERSE]==
                 {"ready":values[n.ACL_READY],"review_sha":run,"phase":"acl-inverse"},
@@ -647,8 +663,149 @@ def audit_archive(candidate, archive, *, expected_pin, review, document, bound):
             "R4G_ARCHIVE_SCOPE")
     records, pin = _read_complete_archive(path,0)
     require(ops.hex64(expected_pin) and pin==expected_pin, "R4G_ARCHIVE_PIN")
-    core = _strict_records(candidate,records,review=review,document=document,bound=bound)
+    core = _strict_records(candidate,records,review=review,document=document,bound=bound,independent=True)
     core_pin = ops.digest(encode({k:ops.digest(v) for k,v in core.items()}))
     result = _audit_phase_records(candidate,core,expected_pin=core_pin,review=review,document=document,bound=bound)
     return {**result,"bundle_sha256":pin,"fault_provenance":"INDEPENDENT_ARCHIVE_REVIEW_REQUIRED",
             "scope":"COMPLETE_ARCHIVE_CONSISTENCY_NOT_AUTHORIZATION"}
+
+
+def verify_commit_observation(observation, candidate, intent, proof, review):
+    """An IPC write is never a DB dispatch witness. Only an independently
+    observed committed XID on the same cluster before inverse may certify
+    this particular lost-ack sample. All other outcomes remain HOLD.
+    """
+    from .md08_f5n_transition import xid8
+    o=observation
+    require(type(o) is dict and set(o)=={"scope","cluster","generation","monitor_pid",
+            "xid","intent_sha","status","wall","mono","production_admission"}
+            and o["scope"]=="INDEPENDENT_PG_XACT_STATUS" and o["cluster"]==review["cluster"]
+            and o["generation"]==review["sql_generation"]
+            and o["intent_sha"]==ops.digest(encode(intent))
+            and o["xid"]==xid8(intent["xid"]) and o["status"]=="committed"
+            and type(o["monitor_pid"]) is int and o["monitor_pid"]>0
+            and o["monitor_pid"] not in {proof["peer_observation"]["observed"][k]
+                                        for k in ("admin_pid","relay_pid","comparison_pid")}
+            and all(type(o[k]) in (int,float) and math.isfinite(o[k])
+                and candidate[k]["forward_work_end"]<=o[k]<=candidate[k]["inverse_started"]
+                for k in ("wall","mono"))
+            and abs((o["wall"]-candidate["wall"]["forward_work_end"])-
+                    (o["mono"]-candidate["mono"]["forward_work_end"]))<=TOLERANCE
+            and o["production_admission"]=="HOLD","R4G_PG_COMMIT_NOT_WITNESSED")
+
+
+def audit_validation_archive(archive, *, expected_pin, review, document, bound):
+    """Read separately pinned original isolated records, not production review.
+
+    No manufacture of production-shaped reservation or approval. The manifest,
+    actual capture wrapper and completion must all match the independent scan.
+    """
+    import json
+    from pathlib import Path
+    from . import md08_f5n_r4g_validation as v
+    from . import md08_f5n_transition as n, md08_f5n_prearm as prearm
+    path=Path(archive)
+    require(path.parent==Path(ARCHIVE_ROOT) and path.name=="r4g-validation-independent-"+bound["review"],
+            "R4G_VALIDATION_ARCHIVE_SCOPE")
+    records,pin=_read_complete_archive(path,0)
+    require(ops.hex64(expected_pin) and pin==expected_pin,"R4G_ARCHIVE_PIN")
+    required={"validation-manifest.json","validation-reservation.json","validation-complete.json",
+              "validation-capture.json","validation-inventory.json"}
+    require(required<=set(records) and "validation-hold.json" not in records,"R4G_VALIDATION_ARCHIVE_RECORDS")
+    values={k:json.loads(records[k]) for k in required}
+    require(all(encode(values[k])==records[k] for k in required),"R4G_VALIDATION_ARCHIVE_CANONICAL")
+    inventory=values["validation-inventory.json"]
+    require(inventory=={"purpose":v.PURPOSE,"run":bound["review"],
+            "source_records":{k:ops.digest(raw) for k,raw in records.items() if k!="validation-inventory.json"},
+            "hold_and_late_records":"ABSENT_AT_INDEPENDENT_SOURCE_SCAN","production_admission":"HOLD"},
+            "R4G_VALIDATION_ARCHIVE_INVENTORY")
+    capture=values["validation-capture.json"]
+    manifest=values["validation-manifest.json"]
+    candidate=capture["candidate"]
+    run=bound["review"]
+    v.validate_manifest(manifest,manifest["timer_checked"])
+    prearm.validate_prearm(document,review,bound["review"])
+    manifest_sha=ops.digest(records["validation-manifest.json"])
+    require(review["approval"] is None and manifest["run"]==run==candidate["run"]
+            and manifest["cluster"]==review["cluster"]
+            and all(manifest[k]==document[k] for k in ("candidate_history","acl_program","runtime_tree"))
+            and manifest["scenario"]==candidate["scenario"]
+            and capture=={"purpose":v.PURPOSE,"scope":"ISOLATED_VALIDATION_CANDIDATE_ONLY",
+                "run":run,"candidate":candidate,"fault":capture["fault"],"manifest_sha":manifest_sha,
+                "production_admission":"HOLD"} and records["capture.json"]==encode(candidate)
+            and json.loads(records["fault.json"])["event"]==capture["fault"]
+            and manifest["timer_checked"]<=candidate["wall"]["refresh"]
+            and candidate["wall"]["final"]<manifest["expires"]
+            and manifest["timer_due"]-candidate["wall"]["final"]>=600,
+            "R4G_VALIDATION_ARCHIVE_BINDING")
+    require(values["validation-reservation.json"]=={"purpose":v.PURPOSE,"run":run,
+            "source":manifest_sha,"production_admission":"HOLD"}
+            and values["validation-complete.json"]=={"purpose":v.PURPOSE,"run":run,
+            "capture_sha":ops.digest(records["validation-capture.json"]),"production_admission":"HOLD"},
+            "R4G_VALIDATION_ARCHIVE_RESERVATION")
+    original={k:raw for k,raw in records.items() if k not in required}
+    core=_strict_records(candidate,original,review=review,document=document,bound=bound,independent=True)
+    core_pin=ops.digest(encode({k:ops.digest(raw) for k,raw in core.items()}))
+    result=_audit_phase_records(candidate,core,expected_pin=core_pin,review=review,
+                                document=document,bound=bound,validation=manifest)
+    return {**result,"scope":"ISOLATED_VALIDATION_ARCHIVE_CONSISTENCY_ONLY",
+            "bundle_sha256":pin,"production_admission":"HOLD"}
+
+
+def verify_session_bundle(bundle,candidate,values,review):
+    """Independently archived original ledger contents + parent absence receipt.
+    Missing/unknown sessions cannot be replaced by a reaped worker PID.
+    """
+    phases=("forward",) if candidate["scenario"]=="forward_verified" else ("forward","inverse")
+    require(type(bundle) is dict and set(bundle)=={"run","entries","production_admission"}
+            and bundle["run"]==candidate["run"] and bundle["production_admission"]=="HOLD"
+            and type(bundle["entries"]) is list,"R4G_SESSION_BUNDLE")
+    expected={(phase,op) for phase in phases for op in ("authorize","phase")}
+    expected.update((phase,"catalog") for phase in phases if phase=="inverse" or len(phases)==1)
+    seen=set();pins=set();monitor=None
+    for entry in bundle["entries"]:
+        require(type(entry) is dict and set(entry)=={"records","absence"},"R4G_SESSION_BUNDLE_ENTRY")
+        records,receipt=entry["records"],entry["absence"]
+        require(type(records) is dict and type(receipt) is dict
+                and set(receipt)=={"ledger_sha","content_sha","run","cluster","phase","operation","begun",
+                    "observed","pids","monitor_pid","scope","production_admission"}
+                and receipt["scope"]=="INDEPENDENT_SERVER_PID_ABSENCE"
+                and receipt["production_admission"]=="HOLD" and receipt["run"]==bundle["run"]
+                and receipt["cluster"]==review["cluster"] and ops.hex64(receipt["ledger_sha"])
+                and type(receipt["monitor_pid"]) is int and receipt["monitor_pid"]>0
+                and type(receipt["pids"]) is list and type(receipt["begun"]) in (float,int)
+                and type(receipt["observed"]) in (float,int),"R4G_SESSION_BUNDLE_RECEIPT")
+        phase,op=receipt["phase"],receipt["operation"]
+        key=(phase,op)
+        require(key in expected and key not in seen,"R4G_SESSION_BUNDLE_SCOPE")
+        seen.add(key)
+        require(receipt["ledger_sha"] not in pins,"R4G_SESSION_BUNDLE_REPLAY")
+        pins.add(receipt["ledger_sha"])
+        if monitor is None:monitor=receipt["monitor_pid"]
+        require(monitor==receipt["monitor_pid"] and
+                receipt["content_sha"]==ops.digest(encode({k:ops.digest(encode(v)) for k,v in records.items()})),
+                "R4G_SESSION_BUNDLE_PIN")
+        begin="reserved" if phase=="forward" else "inverse_started"
+        require(candidate["wall"][begin]<=receipt["begun"]<=receipt["observed"]<=candidate["wall"][phase+"_work_end"],
+                "R4G_SESSION_BUNDLE_TIME")
+        expected_record=lambda value:{"run":bundle["run"],"cluster":review["cluster"],"value":value,
+                                       "production_admission":"HOLD"}
+        require(records.get("start.json")==expected_record({"begun":receipt["begun"],"phase":phase,"operation":op}),
+                "R4G_SESSION_BUNDLE_START")
+        roles=() if op=="authorize" else ("admin",) if op=="catalog" else (
+            "admin","backend","md06","backup","relay","comparison")
+        names={"start.json"};pids={}
+        for i,role in enumerate(roles,1):
+            a,b=str(i)+"-intent.json",str(i)+"-pid.json"
+            names.update((a,b))
+            require(records.get(a)==expected_record({"role":role}) and b in records,"R4G_SESSION_BUNDLE_INTENT")
+            pid=records[b]["value"]["pid"]
+            require(type(pid) is int and pid>0 and pid not in pids.values() and pid!=monitor
+                    and records[b]==expected_record({"pid":pid}),"R4G_SESSION_BUNDLE_PID")
+            pids[role]=pid
+        require(set(records)==names and receipt["pids"]==sorted(pids.values()),"R4G_SESSION_BUNDLE_RECORDS")
+        if op=="phase":
+            peer=values[phase+".root-proof"]["peer_observation"]["observed"]
+            require([pids[k] for k in ("admin","relay","comparison")]==
+                    [peer[k] for k in ("admin_pid","relay_pid","comparison_pid")],"R4G_SESSION_BUNDLE_PEER")
+    require(seen==expected,"R4G_SESSION_BUNDLE_MISSING")

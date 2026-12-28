@@ -336,7 +336,7 @@ def connect_checker(machine):
         raise
 
 
-def serve_channels(channels, bound, authorize, publish, *, remaining, run, catalog=None):
+def serve_channels(channels, bound, authorize, publish, *, remaining, run, catalog=None, run_scoped=None):
     """Root coordinator. Accept exactly two streams from one kernel peer.
     A broken frame/late response closes only its own phase. An unreaped
     checker child is a global unsafe boundary and blocks further work.
@@ -384,24 +384,28 @@ def serve_channels(channels, bound, authorize, publish, *, remaining, run, catal
                         and mono<request["mono_end"]<=mono+5,"DB_R3_CHECKER_REQUEST_TIME")
                 expires=min(request["expires"],wall+remaining())
                 mono_end=min(request["mono_end"],mono+remaining())
+                def execute(work):
+                    return (run_scoped(phase,op,work,expires,mono_end) if run_scoped else
+                            run(work,expires,mono_end))
                 if op == "authorize":
                     require(phase not in authorized,"DB_R3_AUTH_REPLAY")
                     authorized.add(phase)
-                    digest = run(lambda:authorize(phase,request["request"],parent_pid),expires,mono_end)
+                    digest = execute(lambda:authorize(phase,request["request"],parent_pid))
                 elif op == "catalog":
                     require(catalog is not None and phase in used and phase not in catalog_used,
                             "R4G_CATALOG_REPLAY")
                     catalog_used.add(phase)
-                    digest = run(lambda:catalog(phase,request["request"],parent_pid),expires,mono_end)
+                    digest = execute(lambda:catalog(phase,request["request"],parent_pid))
                 else:
                     require(op == "phase" and phase in authorized and phase not in used,
                             "DB_R2_CHECKER_PHASE")
                     used.add(phase)
-                    digest = run(lambda:publish(phase,request["request"],parent_pid),expires,mono_end)
+                    digest = execute(lambda:publish(phase,request["request"],parent_pid))
                 require(ops.hex64(digest),"DB_R2_CHECKER_OUTCOME")
                 deadline._send(sock,{"op":op,"phase":phase,"request":request["request"],"receipt":digest},bounded(.2))
             except Exception as exc:
                 # Never send an ambiguous late frame on the inverse stream.
                 active.pop(phase).close()
-                if isinstance(exc,Hold) and str(exc) == "DB_R2_CHECKER_UNREAPED":
+                if isinstance(exc,Hold) and str(exc) in ("DB_R2_CHECKER_UNREAPED",
+                        "R4G_CHECKER_SESSIONS_UNRESOLVED"):
                     raise

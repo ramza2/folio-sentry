@@ -123,8 +123,12 @@ def _sessions(review, end, open_admin, open_service, admin_observer, *, peers=Fa
     admin = admin_pid = None
     admin_valid = False
 
+    from .md08_f5n_r4g_sessions import ACTIVE
+    ledger = ACTIVE.get()
+
     def enter(factory, *args):
         guard()
+        slot = ledger.intent(args[0] if args else "admin") if ledger else None
         try:
             cm = factory(*args, end)
             db = cm.__enter__()
@@ -139,6 +143,7 @@ def _sessions(review, end, open_admin, open_service, admin_observer, *, peers=Fa
             raise
         require(pid not in pids, "R4G_CHECKER_DUPLICATE_PID")
         pids.add(pid)
+        if ledger: ledger.connected(slot,pid)
         return db, pid
 
     def close_one(cm):
@@ -183,7 +188,7 @@ def _sessions(review, end, open_admin, open_service, admin_observer, *, peers=Fa
             failures.append("ADMIN_IDENTITY_UNKNOWN")
         while owned:
             close_one(owned.pop())
-        if admin_pid is not None:
+        if admin_pid is not None and ledger is None:
             try:
                 guard()
                 monitor = admin_observer(end)
@@ -264,7 +269,12 @@ def peer_observation(admin, allowed_client, comparison_client, review, *, compar
     require(len({admin_pid, first, second}) == 3 and site.loaded_metadata(admin) == before
             and _admin(admin, review, guard) == admin_pid, "R4G_PEER_DRIFT")
     guard()
+    from .md08_f5d_evidence import encode
     return {"scope": "AUTHENTICATED_EXISTING_SERVICE_PEER_ONLY", "distinct_pg_seen": True,
+            "observed": {"cluster": review["cluster"], "loaded": list(before),
+                "admin_pid": admin_pid, "relay_pid": first, "comparison_pid": second,
+                "relay_sha": ops.digest(encode(source)), "comparison_sha": ops.digest(encode(other)),
+                "observed_wall": time.time()},
             "writer_authentication": "NOT_TESTED", "wrong_source_denial": "NOT_TESTED",
             "production_admission": "HOLD"}
 
@@ -340,8 +350,27 @@ def verify_catalog_receipt(receipt, request, review):
     return receipt
 
 
-def verify_peer_observation(proof):
-    require(proof.get("peer_observation") == {
-        "scope": "AUTHENTICATED_EXISTING_SERVICE_PEER_ONLY", "distinct_pg_seen": True,
+def verify_peer_observation(proof, review=None):
+    value=proof.get("peer_observation")
+    legacy={"scope": "AUTHENTICATED_EXISTING_SERVICE_PEER_ONLY", "distinct_pg_seen": True,
         "writer_authentication": "NOT_TESTED", "wrong_source_denial": "NOT_TESTED",
-        "production_admission": "HOLD"}, "R4G_PEER_RECEIPT")
+        "production_admission": "HOLD"}
+    require(type(value) is dict and {k:v for k,v in value.items() if k!="observed"}==legacy,
+            "R4G_PEER_RECEIPT")
+    if review is None and "observed" not in value:
+        # Legacy historical shape only, not an independent measured review.
+        return
+    from .md08_f5d_evidence import encode
+    o=value.get("observed")
+    require(type(o) is dict and set(o)=={"cluster","loaded","admin_pid","relay_pid","comparison_pid",
+            "relay_sha","comparison_sha","observed_wall"} and review is not None
+            and o["cluster"]==review["cluster"]==proof["cluster"]
+            and o["loaded"]==[proof["generation"],proof["hba"],proof["reload"]]
+            and o["relay_sha"]==ops.digest(encode(review["source"]))
+            and o["comparison_sha"]==ops.digest(encode(_comparison(review)))
+            and o["relay_sha"]!=o["comparison_sha"]
+            and all(type(o[k]) is int and o[k]>0 for k in ("admin_pid","relay_pid","comparison_pid"))
+            and len({o[k] for k in ("admin_pid","relay_pid","comparison_pid")})==3
+            and type(o["observed_wall"]) in (int,float)
+            and proof["started"]<=o["observed_wall"]<=proof["observed"],
+            "R4G_PEER_SERVER_WITNESS")
