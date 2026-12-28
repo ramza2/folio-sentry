@@ -118,6 +118,15 @@ def verify_publication_pins(pins):
             "DB_R5_PUBLICATION_PIN_DRIFT")
 
 
+def verify_publication_owners(machine,witness,parent_pid,checker_pid):
+    """Kernel lock/process identity is not a filesystem mutation event."""
+    require(witness["checker_pid"]==checker_pid and
+            process_identity(parent_pid)==witness["parent"] and
+            process_identity(checker_pid)==witness["checker"] and
+            lock_snapshot(parent_pid,lock_paths(machine.root,machine.paths))==witness["locks"],
+            "DB_R6_PUBLICATION_OWNER_DRIFT")
+
+
 def state(machine, parent_pid, checker_pid, phase):
     """Compute exact independently verifiable phase witness material.
     Atomic root publication is separate; never create or consume approvals.

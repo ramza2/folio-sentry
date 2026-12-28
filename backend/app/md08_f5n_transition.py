@@ -268,7 +268,8 @@ class TransitionMachine:
                 projection_dir=self.paths.md06_ro,kis_shared_dir=self.paths.kis_shared,
                 now=datetime.now(timezone.utc),run_budget_seconds=90)
             ready.verify_live_refresh(self.config,self.prearm_document,self.latest_snapshot,
-                self.paths.kis_shared,self.deadline_ready.bound["refresh_evidence"])
+                self.paths.kis_shared,self.deadline_ready.bound["refresh_evidence"],
+                guard=self.require_budget)
             # Do not allow ping or final checks to shift time outside the fresh window.
             self.budget = ready.final_window(self.prearm_document,self.latest_snapshot,
                 now=time.time(),mono=time.monotonic(),wall_end=end,
@@ -349,7 +350,8 @@ class TransitionMachine:
             prearm.verify_snapshot(self.prearm_document, snapshot, now=time.time())
         if isinstance(getattr(self,"deadline_ready",None),ready.Checker):
             ready.verify_live_refresh(self.config,self.prearm_document,snapshot,
-                self.paths.kis_shared,self.deadline_ready.bound["refresh_evidence"])
+                self.paths.kis_shared,self.deadline_ready.bound["refresh_evidence"],
+                guard=self.require_budget)
         # Read-only list; never invoke the gated worker Docker transport.
         for label in ("folio.md08.f5d", "foliosentry.md08c4b=oneshot"):
             listed = subprocess.run(["/usr/bin/docker", "--host", "unix:///var/run/docker.sock",
@@ -611,6 +613,47 @@ class TransitionSite(tx.ConfigFiles):
         self._owned_config().published(path.name, raw, info)
         self.machine.require_budget()
 
+    @contextmanager
+    def _publication_guard(self,path,staged):
+        if not isinstance(getattr(self.machine,"deadline_ready",None),ready.Checker):
+            yield lambda:None
+            return
+        from . import md08_f5n_fence as fence
+        from .md08_md06_ops_refresh import OPS_LINK_FILENAME
+        from .md08_md06_observation_writer import HOST_OBSERVATION_FILENAME
+        seal=getattr(self,"_publication_witness",None)
+        require(seal is not None,"DB_R5_PUBLICATION_WITNESS")
+        witness,identity,pins=seal
+        paths=[pin for pin,_ in pins]+[authority.root_path(self.machine.review_sha,self._phase)]
+        paths+=list(authority.lock_paths(self.machine.root,self.machine.paths))
+        paths.extend(self.machine.paths.kis_shared/name for name in
+                     (OPS_LINK_FILENAME,HOST_OBSERVATION_FILENAME))
+        # All config/intent and review-directory changes are relevant;
+        # root anchor and lock directories are name-filtered.
+        directories=(path.parent,self.machine.root,self.machine.config)
+        try:
+            with fence.watch(paths,directories,guard=self.machine.require_budget) as check:
+                # Revalidate all owned files and authority after registration,
+                # covering any change between intent and the fence.
+                self._inflight=staged
+                try:self._verify_config_snapshot()
+                finally:self._inflight=None
+                current,left=authority.state(self.machine,os.getpid(),
+                    self.machine.deadline_ready.pid,self._phase)
+                require(current==witness and left>0,"DB_R6_PUBLICATION_AUTHORITY")
+                ready.verify_live_refresh(self.machine.config,self.machine.prearm_document,
+                    self.machine.latest_snapshot,self.machine.paths.kis_shared,
+                    witness["binding"]["refresh_evidence"],guard=self.machine.require_budget)
+                def final_check():
+                    # FLOCK release does not generate an inotify event.
+                    # Confirm current owners again under the same event fence.
+                    authority.verify_publication_owners(self.machine,witness,os.getpid(),
+                        self.machine.deadline_ready.pid)
+                    check()
+                yield final_check
+        finally:
+            self._publication_witness=None
+
     def _before_publish(self):
         if isinstance(getattr(self.machine,"deadline_ready",None),ready.Checker):
             seal=getattr(self,"_publication_witness",None)
@@ -619,9 +662,6 @@ class TransitionSite(tx.ConfigFiles):
             require(witness["phase"]==self._phase and
                     witness["binding"]["review"]==self.machine.review_sha,
                     "DB_R5_PUBLICATION_WITNESS")
-            # The full independent check preceded the final config CAS.
-            # Only the last witness identity check here, not a slow SQL or
-            # metadata inventory after checking the staged/current inodes.
             authority.verify_publication_pins(pins)
             authority.verify_witness_identity(self.machine.review_sha,self._phase,identity)
             self._publication_witness=None

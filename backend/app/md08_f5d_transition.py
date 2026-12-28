@@ -251,8 +251,13 @@ class ConfigFiles:
         return None
 
     def _before_publish(self):
-        """Optional final local deadline check; never perform extra I/O here."""
+        """Optional final authority/deadline check before the last local CAS."""
         return None
+
+    def _publication_guard(self, path, staged):
+        # Legacy behavior remains gated/off; F5N overrides the final fence.
+        from contextlib import nullcontext
+        return nullcontext(lambda:None)
 
     def _swap(self, path, old, new, expected):
         import os
@@ -283,15 +288,19 @@ class ConfigFiles:
                 finally:
                     self._inflight = None
                 self._prepare_publication(path, old, new, before, after)
-                parent_matches(path.parent, parent, policy)
-                current, info = read_file(parent, path.name, policy)
-                staged, staged_info = read_file(parent, name, policy)
-                require(current == old and file_identity(info) == file_identity(before)
-                        and staged == new and file_identity(staged_info) == file_identity(after)
-                        and os.path.samestat(identity, staged_info), "CONFIG_RACE")
-                parent_matches(path.parent, parent, policy)
-                self._before_publish()
-                os.replace(name, path.name, src_dir_fd=parent, dst_dir_fd=parent)
+                with self._publication_guard(path,name) as final_check:
+                    # Complete authority IO before the final local CAS. The
+                    # F5N fence observes changes to BOTH sides throughout.
+                    self._before_publish()
+                    parent_matches(path.parent, parent, policy)
+                    current, info = read_file(parent, path.name, policy)
+                    staged, staged_info = read_file(parent, name, policy)
+                    require(current == old and file_identity(info) == file_identity(before)
+                            and staged == new and file_identity(staged_info) == file_identity(after)
+                            and os.path.samestat(identity, staged_info), "CONFIG_RACE")
+                    parent_matches(path.parent, parent, policy)
+                    final_check()
+                    os.replace(name, path.name, src_dir_fd=parent, dst_dir_fd=parent)
                 os.fsync(parent)
                 written, published = read_file(parent, path.name, policy)
                 # rename can change ctime, but never inode identity.

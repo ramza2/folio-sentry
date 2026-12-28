@@ -1,4 +1,4 @@
-"""R4-E-R5 candidate: common monotonic/wall deadline, owned session and host reads.
+"""R4-E-R6 candidate: common monotonic/wall deadline, owned session and host reads.
 
 The live entry remains hard OFF until independent real-path timing/readiness
 evidence has been reviewed. No environment or CLI override exists.
@@ -413,10 +413,11 @@ def backend_absent(machine, pid):
         guard()
         # libpq allows only whole-second connect timeouts (minimum 2s).
         # The owned worker and outer absolute window are the tighter cap.
+        initial=dispatch_timeout(remaining)
         with psycopg.connect(host=prep.admin_socket(),port=5432,user="folio",dbname="folio",
                 passfile="/dev/null",connect_timeout=2,autocommit=True,
-                options=startup_options(remaining)) as raw:
-            db=SQLBoundary(raw,remaining,guard)
+                options=startup_options(remaining,cap=initial)) as raw:
+            db=SQLBoundary(raw,remaining,guard,initial_timeout=initial)
             require(raw.info.server_version//10000==17 and
                     fingerprint(prep.sql_postmaster_generation(db,machine.review["cluster"]))==
                     machine.review["sql_generation"],"DB_R5_CLEANUP_GENERATION")
@@ -732,9 +733,10 @@ def dispatch_timeout(remaining):
     return millis
 
 
-def bounded_mutation(db, sql, args, remaining, guard, *, in_tx, before_dispatch=None):
-    """Compatibility adapter; never maintain a second raw dispatch path."""
-    boundary=SQLBoundary(db,remaining,guard)
+def bounded_mutation(db, sql, args, remaining, guard, *, in_tx, initial_timeout,
+                     before_dispatch=None):
+    """Compatibility adapter with explicit already-established server cap."""
+    boundary=SQLBoundary(db,remaining,guard,initial_timeout=initial_timeout)
     boundary.in_tx=in_tx
     return boundary.execute(sql,args,before_dispatch=before_dispatch)
 
@@ -744,25 +746,34 @@ READ_TIMEOUT_SQL="SELECT setting::int, unit FROM pg_catalog.pg_settings WHERE na
 LEGACY_LOCAL_TIMEOUT="SET LOCAL statement_timeout='5s'"
 
 
-def startup_options(remaining):
-    return OPTIONS.replace("statement_timeout=5000",
-                           "statement_timeout="+str(dispatch_timeout(remaining)),1)
+def startup_options(remaining, *, cap=None):
+    millis=dispatch_timeout(remaining) if cap is None else cap
+    require(type(millis) is int and 0 < millis <= SQL_MILLISECONDS and
+            remaining()>=millis/1000+DISPATCH_MARGIN_SECONDS,
+            "DB_R6_SQL_STARTUP_CAP")
+    return OPTIONS.replace("statement_timeout=5000","statement_timeout="+str(millis),1)
 
 
 class SQLBoundary:
-    """Only raw driver boundary in the owned SQL child.
-    Every domain statement, including nested guard/readback, uses the same
-    absolute deadline. Fixed timeout control SQL is checked before/after
-    each call; the parent owns transport timeout and absence confirmation.
+    """Only raw driver boundary, including the timeout-control SQL itself.
+
+    The SET command starts with the PREVIOUS server cap. Never send it if
+    that already-active cap cannot fit the current request. The startup
+    cap is supplied from the exact connection options, not guessed. Keep
+    the session cap separately from the transaction-local cap; COMMIT
+    restores the former. Fail closed on any uncertain driver/guard outcome.
     """
-    def __init__(self,raw,remaining,guard):
+    def __init__(self,raw,remaining,guard,*,initial_timeout):
+        require(type(initial_timeout) is int and 0 < initial_timeout <= SQL_MILLISECONDS,
+                "DB_R6_SQL_INITIAL_CAP")
         self.raw,self.remaining,self.guard=raw,remaining,guard
         self.in_tx=False
-        self.timeout=None
+        self.session_timeout=self.timeout=initial_timeout
+        self.failed=False
 
-    def _cover(self,millis):
-        require(self.remaining()>=millis/1000+DISPATCH_MARGIN_SECONDS,
-                "DB_R4_SQL_DISPATCH_DEADLINE")
+    def _cover(self,millis,code="DB_R4_SQL_DISPATCH_DEADLINE"):
+        require(type(millis) is int and 0<millis<=SQL_MILLISECONDS and
+                self.remaining()>=millis/1000+DISPATCH_MARGIN_SECONDS,code)
 
     def _readback(self):
         self._cover(self.timeout)
@@ -773,14 +784,29 @@ class SQLBoundary:
     def _prepare(self):
         self.guard()
         millis=dispatch_timeout(self.remaining)
-        self.remaining()
-        self.raw.execute(SET_TIMEOUT_SQL,(str(millis)+"ms",self.in_tx))
+        # Control SQL is dispatched under its old cap until PostgreSQL
+        # processes SET. A shorter requested cap is not proof of safety.
+        self._cover(self.timeout,"DB_R6_SQL_PREVIOUS_CAP")
+        row=self.raw.execute(SET_TIMEOUT_SQL,(str(millis)+"ms",self.in_tx)).fetchone()
+        expected={str(millis)+"ms"}
+        if millis%1000==0:expected.add(str(millis//1000)+"s")
+        require(type(row) is tuple and len(row)==1 and type(row[0]) is str
+                and row[0] in expected,"DB_R6_SQL_SET_RECEIPT")
         self.timeout=millis
+        if not self.in_tx:self.session_timeout=millis
         self._readback()
         self.guard()
         self._cover(self.timeout)
 
     def execute(self,sql,args=None,*,guard=None,before_dispatch=None):
+        require(not self.failed,"DB_R6_SQL_BOUNDARY_FAILED")
+        try:
+            return self._execute(sql,args,guard,before_dispatch)
+        except BaseException:
+            self.failed=True
+            raise
+
+    def _execute(self,sql,args,guard,before_dispatch):
         if sql=="BEGIN":
             require(not self.in_tx,"DB_R5_SQL_TX")
         elif sql=="COMMIT" or sql==LEGACY_LOCAL_TIMEOUT:
@@ -790,27 +816,24 @@ class SQLBoundary:
         self._prepare()
         phase_guard()
         if before_dispatch is not None:
-            # Guard SQL itself uses this same boundary and can only consume
-            # the remaining time. Its timeout may have tightened: verify
-            # its actual current setting rather than using a stale outer cap.
             before_dispatch()
+            require(not self.failed,"DB_R6_SQL_BOUNDARY_FAILED")
             self._readback()
             phase_guard()
         self._cover(self.timeout)
         if sql==LEGACY_LOCAL_TIMEOUT:
-            # The reviewed legacy 5s cap is a maximum, never reset an
-            # already shorter transaction/request cap to 5s.
             require(self.in_tx and args is None,"DB_R5_LOCAL_TIMEOUT_SCOPE")
             return None
         result=self.raw.execute(sql,args)
         self.remaining()
         if sql=="BEGIN":
-            require(not self.in_tx,"DB_R5_SQL_TX")
             self.in_tx=True
         elif sql=="COMMIT":
-            require(self.in_tx,"DB_R5_SQL_TX")
             self.in_tx=False
-            self.timeout=None
+            # PG restores the non-local setting after a successful COMMIT.
+            # The next control command is governed by THIS cap, not the
+            # smaller final transaction-local setting.
+            self.timeout=self.session_timeout
         return result
 
 
@@ -870,10 +893,11 @@ def _session_child(fd, review_sha, checker_fd=None):
         parent_guard()
         require(child_budget.receive(_recv(channel,remaining))=={"op":"ready"},"DB_R5_READY_FIRST")
         parent_guard()
+        initial=dispatch_timeout(remaining)
         with psycopg.connect(host=prep.admin_socket(), port=5432,user="folio",dbname="folio",
                 passfile="/dev/null",connect_timeout=min(3,max(2,int(remaining()))),
-                autocommit=True,options=startup_options(remaining)) as raw:
-            db=SQLBoundary(raw,remaining,parent_guard)
+                autocommit=True,options=startup_options(remaining,cap=initial)) as raw:
+            db=SQLBoundary(raw,remaining,parent_guard,initial_timeout=initial)
             require(raw.info.server_version//10000 == 17 and
                     fingerprint(prep.sql_postmaster_generation(db,machine.review["cluster"])) ==
                     machine.review["sql_generation"],"DB_R3_SQL_GENERATION")

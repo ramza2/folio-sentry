@@ -148,8 +148,19 @@ def read_ops_link(kis_shared_dir: Path) -> OpsLink:
     return read_ops_link_source(kis_shared_dir)[0]
 
 
+def ops_link_identity(info: os.stat_result) -> tuple:
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+            info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
 def read_ops_link_source(kis_shared_dir: Path) -> tuple[OpsLink, bytes]:
-    """Validated stable source bytes, also used by independent DB review."""
+    """Validated stable source bytes; preserve the existing reader API."""
+    link,raw,_ = read_ops_link_snapshot(kis_shared_dir)
+    return link,raw
+
+
+def read_ops_link_snapshot(kis_shared_dir: Path) -> tuple[OpsLink, bytes, tuple]:
+    """Exact byte and physical identity snapshot of the same opened source."""
     path = _ops_link_path(Path(kis_shared_dir))
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -160,17 +171,24 @@ def read_ops_link_source(kis_shared_dir: Path) -> tuple[OpsLink, bytes]:
         if not private_mode(info, stat.S_ISREG, 0o600) or info.st_nlink != 1:
             raise OpsRefreshError("MD08_C4A_OPS_LINK_PERMS_INVALID")
         raw = os.read(fd, MAX_LINK_BYTES + 1)
-        def signature(st):
-            return (st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid,
-                    st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
-        if (len(raw) != info.st_size or signature(info) != signature(os.fstat(fd))
-                or signature(info) != signature(path.lstat())):
+        signature=ops_link_identity(info)
+        if (len(raw) != info.st_size or signature != ops_link_identity(os.fstat(fd))
+                or signature != ops_link_identity(path.lstat())):
             raise OpsRefreshError("MD08_C4A_OPS_LINK_RACE")
     except OSError as exc:
         raise OpsRefreshError("MD08_C4A_OPS_LINK_INVALID") from exc
     finally:
         os.close(fd)
-    return parse_ops_link(raw), raw
+    return parse_ops_link(raw), raw, signature
+
+
+def verify_ops_link_identity(kis_shared_dir: Path, expected: tuple) -> None:
+    path=_ops_link_path(Path(kis_shared_dir))
+    try:
+        if path.resolve(strict=True)!=path or ops_link_identity(path.lstat())!=expected:
+            raise OpsRefreshError("MD08_C4A_OPS_LINK_RACE")
+    except OSError as exc:
+        raise OpsRefreshError("MD08_C4A_OPS_LINK_RACE") from exc
 
 
 def parse_ops_link(raw: bytes) -> OpsLink:

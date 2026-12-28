@@ -28,6 +28,7 @@ class FakeDriver:
         self.calls.append((sql,args,self.timeout))
         if sql==d.SET_TIMEOUT_SQL:
             self.timeout=int(args[0][:-2])
+            self.rows=(args[0],)
         elif sql==d.READ_TIMEOUT_SQL:
             self.rows=(5000 if self.wrong_readback else self.timeout,"ms")
         else:
@@ -45,8 +46,9 @@ class SQLBoundaryTests(TestCase):
     def setUp(self):
         self.clock=[.25]
         self.raw=FakeDriver(self.clock)
+        self.raw.timeout=100
         self.guard=Mock()
-        self.db=d.SQLBoundary(self.raw,lambda:self.clock[0],self.guard)
+        self.db=d.SQLBoundary(self.raw,lambda:self.clock[0],self.guard,initial_timeout=100)
 
     def domain(self):
         return [c for c in self.raw.calls if c[0] not in (d.SET_TIMEOUT_SQL,d.READ_TIMEOUT_SQL)]
@@ -73,22 +75,24 @@ class SQLBoundaryTests(TestCase):
         with self.assertRaises(tx.Hold):d.startup_options(lambda:.01)
 
     def test_internal_nested_query_shrinks_timeout(self):
-        self.clock[0]=2.
+        self.clock[0]=.6
         self.db.execute("BEGIN")
+        self.clock[0]=2.
         def nested():
-            self.clock[0]=.4
+            self.clock[0]=1.2
             self.db.execute("SELECT catalog_guard")
         self.db.execute("COMMIT",before_dispatch=nested)
-        self.assertEqual([c[2] for c in self.domain()],[1000,200,200])
+        self.assertEqual([c[2] for c in self.domain()],[300,600,600])
         self.assertFalse(self.db.in_tx)
-        self.assertIsNone(self.db.timeout)
+        self.assertEqual(self.db.timeout,300)
 
     def test_nested_guard_timeout_blocks_outer_mutation(self):
-        self.clock[0]=2.
+        self.clock[0]=.6
         self.db.execute("BEGIN")
+        self.clock[0]=2.
         self.raw.delay["SELECT catalog_guard"]=.8
         def nested():
-            self.clock[0]=.4
+            self.clock[0]=1.2
             self.db.execute("SELECT catalog_guard")
         with self.assertRaises(TimeoutError):self.db.execute("COMMIT",before_dispatch=nested)
         self.assertNotIn("COMMIT",[c[0] for c in self.domain()])
@@ -102,7 +106,8 @@ class SQLBoundaryTests(TestCase):
 
     def test_invalid_transaction_no_raw_dispatch(self):
         with self.assertRaises(tx.Hold):self.db.execute("COMMIT")
-        with self.assertRaises(tx.Hold):self.db.execute(d.LEGACY_LOCAL_TIMEOUT)
+        another=d.SQLBoundary(self.raw,lambda:self.clock[0],self.guard,initial_timeout=100)
+        with self.assertRaises(tx.Hold):another.execute(d.LEGACY_LOCAL_TIMEOUT)
         self.assertEqual(self.raw.calls,[])
 
     def test_raw_late_reply_rejected(self):
@@ -255,8 +260,15 @@ class LinkIntegrityTests(TestCase):
         self.pin="a"*64
 
     def check(self,reads,pins=None):
-        with patch.object(r,"load_refresh_evidence",return_value=(self.pin,ops.digest(self.raw))),patch.object(link,"read_ops_link_source",side_effect=reads),patch.object(r.site,"_root_pin",side_effect=pins or [self.pin,self.pin]):
-            return r.verify_live_refresh(None,None,self.snapshot,None,self.pin)
+        with tempfile.TemporaryDirectory() as directory:
+            base=Path(directory)
+            source=base/link.OPS_LINK_FILENAME
+            source.write_bytes(self.raw);source.chmod(0o600)
+            anchor=base/"pin";anchor.write_text(self.pin)
+            identity=link.ops_link_identity(source.lstat())
+            snapshots=[(*item,identity) for item in reads]
+            with patch.object(r,"REFRESH_ANCHOR",anchor),patch.object(r,"load_refresh_evidence",return_value=(self.pin,ops.digest(self.raw))),patch.object(link,"read_ops_link_snapshot",side_effect=snapshots),patch.object(r.site,"_root_pin",side_effect=pins or [self.pin,self.pin]):
+                return r.verify_live_refresh(base,None,self.snapshot,base,self.pin)
 
     def test_exact_current_bytes_pass(self):
         self.assertTrue(self.check([(self.link,self.raw)]*2))
@@ -296,14 +308,20 @@ class ChildConnectionTests(TestCase):
         raw.execute=execute
         raw.close=Mock()
         raw.delay["SELECT 1"]=.4
-        driver=MagicMock();driver.connect.return_value.__enter__.return_value=raw
+        driver=MagicMock()
+        connection=MagicMock();connection.__enter__.return_value=raw
+        def connect(**kwargs):
+            raw.timeout=int(kwargs["options"].split("statement_timeout=")[1].split()[0])
+            return connection
+        driver.connect.side_effect=connect
         machine=Mock(review={"expires":1060.,"cluster":"123","sql_generation":fingerprint(sqlgen)},
                      deadline=160.,require_budget=Mock(return_value=60.))
         machine.load_prearm.return_value={}
         def envelope(request,end):
             return {"request":request,"phase_end":[1060.,160.],"transaction_end":None,
                     "request_end":[wall+end,mono+end]}
-        frames=[envelope({"op":"ready"} if ready_first else {"op":"close"},1.)]
+        ready_seconds=.2 if query and not wrong_pid else 1.
+        frames=[envelope({"op":"ready"} if ready_first else {"op":"close"},ready_seconds)]
         if query:frames.append(envelope({"op":"execute","sql":"SELECT 1","args":None},.25))
         else:frames.append(envelope({"op":"close"},1.))
         with ExitStack() as st:
@@ -333,7 +351,8 @@ class ChildConnectionTests(TestCase):
                 d._session_child(1,"a"*64,2)
                 self.assertEqual(send.call_args_list[0].args[1],{"rows":[(132,)]})
                 raw.close.assert_called_once()
-            if ready_first:self.assertIn("statement_timeout=500",driver.connect.call_args.kwargs["options"])
+            if ready_first:self.assertIn("statement_timeout="+("100" if query and not wrong_pid else "500"),
+                                          driver.connect.call_args.kwargs["options"])
 
     def test_ready_before_connection(self):self.child(ready_first=False)
     def test_actual_readonly_child_dispatch_short_request(self):self.child()
@@ -357,7 +376,12 @@ class BackendObservationTests(TestCase):
             if "pg_stat_activity" in sql:raw.rows=(absent,)
             return result
         raw.execute=execute
-        driver=MagicMock();driver.connect.return_value.__enter__.return_value=raw
+        driver=MagicMock()
+        connection=MagicMock();connection.__enter__.return_value=raw
+        def connect(**kwargs):
+            raw.timeout=int(kwargs["options"].split("statement_timeout=")[1].split()[0])
+            return connection
+        driver.connect.side_effect=connect
         machine=Mock(review={"cluster":"123","sql_generation":fingerprint(sqlgen)},
                      review_sha="a"*64,prearm_document={})
         machine.load_review.return_value=machine.review

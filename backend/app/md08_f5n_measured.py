@@ -1,4 +1,4 @@
-"""R5 consumes independently reviewed original time and linked snapshot bytes.
+"""R6 consumes independently reviewed original time and linked snapshot bytes.
 
 No sample collector, clock substitution, approval writer, or publisher.
 Root pins in the existing readiness documents transitively bind these bytes.
@@ -12,8 +12,8 @@ from . import md08_f5d_ops as ops, md08_f5n_deadline as d
 from .md08_f5d_evidence import encode
 from .md08_f5d_transition import require
 
-TIMING_PURPOSE = "F5N_R5_REAL_PATH_TIMELINES_V1"
-REFRESH_PURPOSE = "F5N_R5_LINKED_SNAPSHOT_SOURCE_V1"
+TIMING_PURPOSE = "F5N_R6_REAL_PATH_TIMELINES_V1"
+REFRESH_PURPOSE = "F5N_R6_LINKED_SNAPSHOT_SOURCE_V1"
 SCENARIOS = {"forward_verified","forward_timeout_inverse_verified","commit_uncertain_inverse_verified"}
 BINDINGS = ("runtime_tree","checker_tree","acl_program","candidate_history")
 CLOCK_PAIR_TOLERANCE_SECONDS = .05  # capture skew only; never added to phase limits

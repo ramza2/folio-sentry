@@ -127,8 +127,8 @@ class ParentChildDeadlineTests(TestCase):
 
 class MutationDispatchTests(TestCase):
     def test_shortened_timeout_and_guard_before_exact_sql(self):
-        db=Mock();db.execute.return_value.fetchone.return_value=(1000,"ms");guard=Mock();final=Mock()
-        d.bounded_mutation(db,"COMMIT",None,lambda:2.,guard,in_tx=True,before_dispatch=final)
+        db=Mock();db.execute.return_value.fetchone.side_effect=[("1s",),(1000,"ms"),(1000,"ms")];guard=Mock();final=Mock()
+        d.bounded_mutation(db,"COMMIT",None,lambda:2.,guard,in_tx=True,initial_timeout=100,before_dispatch=final)
         self.assertEqual(db.execute.call_args_list[0].args,
             ("SELECT pg_catalog.set_config('statement_timeout', %s, %s)",("1000ms",True)))
         self.assertEqual(db.execute.call_args_list[1].args,("SELECT setting::int, unit FROM pg_catalog.pg_settings WHERE name='statement_timeout'",))
@@ -136,42 +136,42 @@ class MutationDispatchTests(TestCase):
         self.assertGreaterEqual(guard.call_count,2);final.assert_called_once()
 
     def test_no_mutation_if_setup_or_final_guard_consumes_remaining(self):
-        db=Mock();guard=Mock()
+        db=Mock();db.execute.return_value.fetchone.return_value=("1s",);guard=Mock()
         with self.assertRaisesRegex(tx.Hold,"DB_R4_SQL_DISPATCH_DEADLINE"):
-            d.bounded_mutation(db,"COMMIT",None,Mock(side_effect=[2.,2.,.9]),guard,in_tx=True)
+            d.bounded_mutation(db,"COMMIT",None,Mock(side_effect=[2.,2.,.9]),guard,in_tx=True,initial_timeout=100)
         self.assertEqual(db.execute.call_count,1)
 
     def test_final_ownership_drift_blocks_dispatch(self):
-        db=Mock();db.execute.return_value.fetchone.return_value=(1000,"ms");guard=Mock()
+        db=Mock();db.execute.return_value.fetchone.side_effect=[("1s",),(1000,"ms"),(1000,"ms")];guard=Mock()
         with self.assertRaises(tx.Hold):
-            d.bounded_mutation(db,"COMMIT",None,lambda:2.,guard,in_tx=True,
+            d.bounded_mutation(db,"COMMIT",None,lambda:2.,guard,in_tx=True,initial_timeout=100,
                                before_dispatch=Mock(side_effect=tx.Hold("DRIFT")))
         self.assertEqual(db.execute.call_count,2)
 
     def test_root_pin_loss_after_timeout_setup_blocks_dispatch(self):
-        db=Mock();db.execute.return_value.fetchone.return_value=(1000,"ms");guard=Mock(side_effect=[None,None,tx.Hold("DB_R4_ROOT_PIN_DRIFT")])
+        db=Mock();db.execute.return_value.fetchone.side_effect=[("1s",),(1000,"ms"),(1000,"ms")];guard=Mock(side_effect=[None,None,tx.Hold("DB_R4_ROOT_PIN_DRIFT")])
         with self.assertRaises(tx.Hold):
-            d.bounded_mutation(db,"SELECT pg_reload_conf()",None,lambda:2.,guard,in_tx=False)
+            d.bounded_mutation(db,"SELECT pg_reload_conf()",None,lambda:2.,guard,in_tx=False,initial_timeout=100)
         self.assertEqual(db.execute.call_count,2)
 
     def test_timeout_readback_mismatch_blocks_dispatch(self):
         for row in (None,(5000,"ms"),(1000,"s"),(0,"ms")):
             with self.subTest(row=row):
-                db=Mock();db.execute.return_value.fetchone.return_value=row
+                db=Mock();db.execute.return_value.fetchone.side_effect=[("1s",),row]
                 with self.assertRaisesRegex(tx.Hold,"DB_R4_SQL_TIMEOUT_READBACK"):
-                    d.bounded_mutation(db,"COMMIT",None,lambda:2.,Mock(),in_tx=True)
+                    d.bounded_mutation(db,"COMMIT",None,lambda:2.,Mock(),in_tx=True,initial_timeout=100)
                 self.assertEqual(db.execute.call_count,2)
 
     def test_timeout_setting_failure_no_dispatch(self):
         db=Mock();db.execute.side_effect=TimeoutError()
         with self.assertRaises(TimeoutError):
-            d.bounded_mutation(db,"COMMIT",None,lambda:2.,Mock(),in_tx=True)
+            d.bounded_mutation(db,"COMMIT",None,lambda:2.,Mock(),in_tx=True,initial_timeout=100)
         self.assertEqual(db.execute.call_count,1)
 
     def test_impossible_short_request_no_sql_even_timeout_setup(self):
         db=Mock()
         with self.assertRaises(tx.Hold):
-            d.bounded_mutation(db,"COMMIT",None,lambda:.04,Mock(),in_tx=True)
+            d.bounded_mutation(db,"COMMIT",None,lambda:.04,Mock(),in_tx=True,initial_timeout=100)
         db.execute.assert_not_called()
 
     def test_timeout_never_exceeds_previous_server_limit(self):
@@ -332,5 +332,5 @@ class OriginalEvidenceTests(TestCase):
                 with self.assertRaisesRegex(link.OpsRefreshError,"MD08_C4A_OPS_LINK_INVALID"):parser(arg)
 
     def test_new_separate_root_anchor_locations(self):
-        self.assertEqual(r.ANCHOR.name,"f5n-db-r5-timing.sha256")
-        self.assertEqual(r.REFRESH_ANCHOR.name,"f5n-db-r5-refresh.sha256")
+        self.assertEqual(r.ANCHOR.name,"f5n-db-r6-timing.sha256")
+        self.assertEqual(r.REFRESH_ANCHOR.name,"f5n-db-r6-refresh.sha256")
