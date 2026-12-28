@@ -409,6 +409,31 @@ def config_generation(db):
     require(len(row) == 7 and ops.hex64(row[4]) and ops.hex64(row[5]), "GENERATION")
     return fingerprint([*row[:2], *row[3:]])
 
+def loaded_metadata(db):
+    """R2: one statement for all three existing loaded HBA/TLS observations.
+    Identical fingerprint inputs; no omitted rows, NULL conversion or sorting
+    change. Independent readbacks are still required at the existing boundaries.
+    """
+    row = db.execute("""SELECT extract(epoch FROM pg_postmaster_start_time())::text,
+        extract(epoch FROM (pg_stat_file(current_setting('hba_file'))).modification)::text,
+        pg_conf_load_time() >= (pg_stat_file(current_setting('hba_file'))).modification
+        AND pg_conf_load_time() >= (pg_stat_file(%s)).modification,
+        extract(epoch FROM (pg_stat_file(%s)).modification)::text,
+        encode(sha256(pg_read_binary_file(current_setting('hba_file'),0,1048577)),'hex'),
+        encode(sha256(pg_read_binary_file(%s,0,1048577)),'hex'),
+        extract(epoch FROM pg_conf_load_time())::text,
+        (SELECT json_agg(json_build_array(type,database,user_name,address,netmask,auth_method,options)
+                         ORDER BY rule_number) FROM pg_hba_file_rules),
+        extract(epoch FROM pg_conf_load_time())::float8
+        """, (str(prep.TLS),str(prep.TLS),str(prep.TLS))).fetchone()
+    require(type(row) is tuple and len(row) == 9 and row[2] is True
+            and ops.hex64(row[4]) and ops.hex64(row[5]), "DB_R2_LOADED_GENERATION")
+    require(type(row[7]) is list and len(row[7]) > 0
+            and all(type(r) is list and len(r) == 7 for r in row[7])
+            and type(row[8]) in (int,float) and row[8] > 0, "DB_R2_LOADED_HBA")
+    return fingerprint([*row[:2], *row[3:7]]), fingerprint(row[7]), row[8]
+
+
 
 class MaintenanceSite(tx.ConfigFiles):
     """Config helper for pre-provisioned files only. No implicit copy or restart."""

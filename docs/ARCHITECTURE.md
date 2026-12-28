@@ -176,3 +176,59 @@ ACL install/inverse transaction seal로 결합한다. 원복은 검증된 변경
 HOLD한다. ACL COMMIT 직전 실제 파일 및 durable intent/ready/inverse 기록을
 재확인하고 미확정 상태에서는 transaction abort한다. 기존 승인 분리,
 600초/60초, 보호 경계와 과거 증적은 변경하지 않는다.
+
+### MD08C5-F5N-R4-E-R1 — 전체 기한 및 독립 pre-arm 결합
+
+[독립 pre-arm 계약](MD08C5F5N_R4E_R1_PREARM.md)은 기존 DB-only 전환에 전체
+forward/원복 SQL workload, 공통 wall/monotonic budget, root-pinned ACL·후보
+런타임·MD06 갱신 증적 및 실제 phase checker의 일회성 요청/영수증을 결합한다.
+기존 60초 freshness/600초 priority/25초 inverse reserve를 유지하면 현재
+27+15개의 5초 SQL 경로는 전체 예산을 충족하지 못한다. 실제 진입점은
+예약 또는 변경 전에 HOLD하며 기존 안전조건을 완화하지 않는다.
+지속 가능한 전체 기한 설계 및 독립 운영 증적 검토 이전까지 활성화는 OFF다.
+
+### MD08C5-F5N-R4-E-R2 — 전체 기한 실행 엔진 후보 (OFF)
+
+[전체 기한 후보 엔진](MD08C5F5N_R4E_R2_DEADLINE.md)은 기존 DB-only 전환
+상태기계의 모든 소유권·원복 조건을 유지하고, 전용 PG17 transaction/IPC
+제한과 공통 forward 25초·inverse 25초·최종 5초 예산, systemd/metadata
+일괄 조회, 실제 root checker rendezvous와 phase 기한 binding 및 MD06
+세대/관측 시각 갱신의 독립 pin을 추가한다. 현재는 합성 회귀 검증만 완료했으며
+실측 없이 활성화하지 않는다. 후보 gate와 기존 운영/runtime gate는 OFF,
+production admission은 HOLD를 유지한다.
+
+### MD08C5-F5N-R4-E-R3 — 장애 복구 및 독립 권한 후보 (OFF)
+
+[최종 장애 복구 후보](MD08C5F5N_R4E_R3_RECOVERY.md)는 기존 25+25+5초
+공통 예산 내에서 각 25초에 23초 작업·2초 종료 인계를 예약하고,
+forward/inverse 독립 IPC, root 소유 자식 회수, 실제 kernel flock 및
+root phase witness를 SQL 변경과 결합한다. 독립 시간 원본 및 MD06 갱신
+전후 원본까지 재해시하므로 요약 영수증만으로 진입하지 않는다.
+기존 600초 우선권, DB-only 승인 분리, 일회성 실행과 소유권 원복은 유지한다.
+실측·독립 root 검토 미완료 및 비확정 서버 상태는 HOLD이며 gate는 OFF다.
+
+### MD08C5-F5N-R4-E-R4 — 최종 안전조건 후보 (OFF)
+
+[최종 안전조건 보완](MD08C5F5N_R4E_R4_FINAL_SAFETY.md)은 부모·자식 SQL
+phase/transaction/request 절대 기한, root witness 이후 실제 lock·pin 재확인,
+독립 시간 원본의 동일 실행 양쪽 시계 검증 및 MD06 링크 파서 일치를
+추가한다. 기존 기한, 원복 소유권, 일회성 승인과 600초 우선권을 유지한다.
+합성 회귀 테스트는 실운영 시간 보장을 의미하지 않으며 gate는 OFF다.
+
+### MD08C5-F5N-R4-E-R6 — 최종 변경 경계 후보 (OFF)
+
+[최종 변경 경계](MD08C5F5N_R4E_R6_CHANGE_FENCE.md)는 SQL 제어문 이전 cap,
+config 교체 전 읽기 전용 변경 감시와 실제 lock/owner 재검증, MD06 링크의
+원문·identity·독립 root pin 결합을 추가한다. 기존 600초 우선권과 25+25+5초
+예산, DB 전용 일회 승인 및 원복 소유권을 유지한다. 감시 경계는 비협력적
+privileged writer에 대한 원자적 다중 리소스 CAS가 아니며 실제 MiniPC 실측과
+독립 검토 이전까지 gate OFF 및 admission HOLD를 유지한다.
+
+### MD08C5-F5N-R4-E-R7 — MD06 전체 원본 변경 경계 후보 (OFF)
+
+[전체 원본 변경 경계](MD08C5F5N_R4E_R7_MD06_SOURCE_FENCE.md)는 독립
+R7 source pin에 manifest를 추가하고 Projection 네 원본과 Observation·
+Ops Link를 동일한 감시 범위로 결합한다. Quiet/arm 및 설정 교체 전
+마지막 원본 identity 검사, kernel lock 소유권 검사 및 큐 확인을 유지한다.
+기존 기한과 원복 소유권을 변경하지 않으며 실측 및 독립 검토 전까지
+gate OFF / admission HOLD를 유지한다.

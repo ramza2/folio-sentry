@@ -90,7 +90,11 @@ def transition_config_access(machine, **kwargs):
     token = _METADATA_REVIEW.set(True)
     timeout_token = _METADATA_TIMEOUT.set(machine.io_timeout)
     try:
-        return verify_config_access(machine, **kwargs)
+        result = verify_config_access(machine, **kwargs)
+        from .md08_f5n_ready import Checker
+        if isinstance(getattr(machine,"deadline_ready",None),Checker):
+            machine.require_budget()
+        return result
     finally:
         _METADATA_TIMEOUT.reset(timeout_token)
         _METADATA_REVIEW.reset(token)
@@ -148,7 +152,7 @@ class ConfigObservation:
         return self.policy, self.generation, self.volume
 
 
-def database_generation(machine, policy):
+def database_generation(machine, policy, *, initial=None):
     """Corroborate and retain the exact postmaster process/namespace generation."""
     from .md08_f5i_access import proc_status, corroborate_uid
     require(_metadata_allowed(), "OFF")
@@ -157,14 +161,15 @@ def database_generation(machine, policy):
     fmt = ('{"id":{{json .Id}},"image":{{json .Image}},"pid":{{json .State.Pid}},'
            '"running":{{json .State.Running}},"started":{{json .State.StartedAt}},'
            '"privileged":{{json .HostConfig.Privileged}},"pid_mode":{{json .HostConfig.PidMode}}}')
-    def identity():
-        obj = _docker_json("inspect", "--type=container", "--format", fmt, cid)
+    def identity(observed=None):
+        obj = (_docker_json("inspect", "--type=container", "--format", fmt, cid)
+               if observed is None else observed)
         require(obj["id"] == cid and obj["image"] == DB_IMAGE and obj["running"] is True
                 and obj["privileged"] is False and obj["pid_mode"] in ("", "private")
                 and type(obj["pid"]) is int and obj["pid"] > 1
                 and isinstance(obj["started"], str) and bool(obj["started"]), "DB_PID_IDENTITY")
         return obj
-    first = identity()
+    first = identity(initial)
     pid = first["pid"]
     prefix = f"/proc/{pid}/"
     start = _process_start(pid)
@@ -196,8 +201,15 @@ def verify_config_access(machine, *, key=False, inflight=None, expected=None):
                                   file_identity, CONFIG_NAMES)
     policy = config_access_policy(machine)
     # Do not replace or skip the existing PGDATA / RO / daemon checks.
-    volume = inspect_database(machine)
-    generation = database_generation(machine, policy)
+    from .md08_f5n_ready import Checker
+    combined = isinstance(getattr(machine,"deadline_ready",None),Checker)
+    if combined:
+        container, process = combined_metadata(machine)
+        volume = inspect_database(machine, observed=container)
+        generation = database_generation(machine, policy, initial=process)
+    else:
+        volume = inspect_database(machine)
+        generation = database_generation(machine, policy)
     names = set(CONFIG_NAMES)
     if inflight is not None:
         require(type(inflight) is str and re.fullmatch(r"\.md08-[0-9a-f]{32}", inflight) is not None,
@@ -239,11 +251,17 @@ def verify_config_access(machine, *, key=False, inflight=None, expected=None):
         require(int(owner) == generation.uid and int(mode, 8) == 0o600
                 and int(kind, 16) == stat.S_IFREG | 0o600 and int(links) == 1
                 and 0 < int(size) <= 65536, "DB_KEY_METADATA")
-    require(inspect_database(machine) == volume, "CONFIG_MOUNT_DRIFT")
+    if combined:
+        container, process = combined_metadata(machine)
+        require(inspect_database(machine, observed=container) == volume, "CONFIG_MOUNT_DRIFT")
+    else:
+        require(inspect_database(machine) == volume, "CONFIG_MOUNT_DRIFT")
     require(snapshot() == observed, "CONFIG_OBSERVATION_DRIFT")
     # The same CID/volume can survive a restart. Re-observe the actual
     # process after the slow ACL/key/mount checks, not only before them.
-    require(database_generation(machine, policy) == generation, "DB_GENERATION_DRIFT")
+    final_generation = (database_generation(machine,policy,initial=process) if combined
+                        else database_generation(machine,policy))
+    require(final_generation == generation, "DB_GENERATION_DRIFT")
     return ConfigObservation(policy, generation, volume, *observed)
 
 
@@ -537,7 +555,24 @@ def _docker_json(*args):
     return json.loads(out.stdout)
 
 
-def inspect_database(machine):
+def combined_metadata(machine):
+    """R2: one fixed, field-limited inspect for mount and process start.
+    Both consumers still run their original guards and later identity checks.
+    """
+    require(_metadata_allowed() and ops.hex64(machine.review["db_cid"]),"DB_CID")
+    fmt = ('{"Id":{{json .Id}},"Image":{{json .Image}},"Config":{"Labels":{{json .Config.Labels}}},'
+           '"State":{"Running":{{json .State.Running}},"Health":{"Status":{{json .State.Health.Status}}}},'
+           '"NetworkSettings":{"Networks":{{json .NetworkSettings.Networks}}},"Mounts":{{json .Mounts}},'
+           '"ExplicitMounts":{{json .HostConfig.Mounts}},'
+           '"pid":{{json .State.Pid}},"started":{{json .State.StartedAt}},'
+           '"privileged":{{json .HostConfig.Privileged}},"pid_mode":{{json .HostConfig.PidMode}}}')
+    obj = _docker_json("inspect","--type=container","--format",fmt,machine.review["db_cid"])
+    process = {"id":obj["Id"],"image":obj["Image"],"running":obj["State"]["Running"],
+               **{k:obj[k] for k in ("pid","started","privileged","pid_mode")}}
+    return obj, process
+
+
+def inspect_database(machine, *, observed=None):
     """Local, read-only container and volume metadata; no DB files or secrets."""
     require(_metadata_allowed(), "OFF")
     cid = machine.review["db_cid"]
@@ -546,7 +581,8 @@ def inspect_database(machine):
            '"State":{"Running":{{json .State.Running}},"Health":{"Status":{{json .State.Health.Status}}}},'
            '"NetworkSettings":{"Networks":{{json .NetworkSettings.Networks}}},"Mounts":{{json .Mounts}},'
            '"ExplicitMounts":{{json .HostConfig.Mounts}}}')
-    obj = _docker_json("inspect", "--type=container", "--format", fmt, cid)
+    obj = (_docker_json("inspect", "--type=container", "--format", fmt, cid)
+           if observed is None else observed)
     result = docker_map(obj, cid, machine.db_ip)
     mount = pgdata_mount(obj["Mounts"])
     # Reject volume subpaths and alternate explicit mount targets.
