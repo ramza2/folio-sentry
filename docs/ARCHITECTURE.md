@@ -223,3 +223,12 @@ config 교체 전 읽기 전용 변경 감시와 실제 lock/owner 재검증, MD
 예산, DB 전용 일회 승인 및 원복 소유권을 유지한다. 감시 경계는 비협력적
 privileged writer에 대한 원자적 다중 리소스 CAS가 아니며 실제 MiniPC 실측과
 독립 검토 이전까지 gate OFF 및 admission HOLD를 유지한다.
+
+### MD08C5-F5N-R4-E-R7 — MD06 전체 원본 변경 경계 후보 (OFF)
+
+[전체 원본 변경 경계](MD08C5F5N_R4E_R7_MD06_SOURCE_FENCE.md)는 독립
+R7 source pin에 manifest를 추가하고 Projection 네 원본과 Observation·
+Ops Link를 동일한 감시 범위로 결합한다. Quiet/arm 및 설정 교체 전
+마지막 원본 identity 검사, kernel lock 소유권 검사 및 큐 확인을 유지한다.
+기존 기한과 원복 소유권을 변경하지 않으며 실측 및 독립 검토 전까지
+gate OFF / admission HOLD를 유지한다.

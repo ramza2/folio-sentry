@@ -18,9 +18,9 @@ from . import md08_f5d_ops as ops, md08_f5d_site as site
 from .md08_f5d_evidence import encode
 from .md08_f5d_transition import Hold, require
 
-ANCHOR = Path("/etc/folio-sentry/f5n-db-r6-timing.sha256")
+ANCHOR = Path("/etc/folio-sentry/f5n-db-r7-timing.sha256")
 PURPOSE = "F5N_R2_INDEPENDENT_REAL_PATH_TIMING_V1"
-REFRESH_ANCHOR = Path("/etc/folio-sentry/f5n-db-r6-refresh.sha256")
+REFRESH_ANCHOR = Path("/etc/folio-sentry/f5n-db-r7-refresh.sha256")
 REFRESH_PURPOSE = "F5N_R2_INDEPENDENT_LINKED_REFRESH_V1"
 BINDINGS = ("runtime_tree","checker_tree","acl_program","candidate_history")
 PHASES = ("forward","inverse")
@@ -60,13 +60,13 @@ def load_timing(config, document):
     pin = site._root_pin(ANCHOR)
     if os.geteuid() == 0:
         from .md08_f5n_independent import _read_user
-        _, raw = _read_user(config/"r6-timing.json", 65536)
+        _, raw = _read_user(config/"r7-timing.json", 65536)
         require(ops.digest(raw) == pin, "DB_R2_TIMING_PIN")
     else:
-        raw = site.pinned(config/"r6-timing.json", pin)
+        raw = site.pinned(config/"r7-timing.json", pin)
     timing=validate_timing(raw,document)
     from .md08_f5n_measured import timing_source
-    timing_source(_read_pinned(config,"r6-timing-source.json",timing["source_receipt"]),timing)
+    timing_source(_read_pinned(config,"r7-timing-source.json",timing["source_receipt"]),timing)
     return pin,timing
 
 
@@ -118,47 +118,74 @@ def load_refresh_evidence(config, document):
     pin = site._root_pin(REFRESH_ANCHOR)
     if os.geteuid() == 0:
         from .md08_f5n_independent import _read_user
-        _, raw = _read_user(config/"r6-refresh.json",65536)
+        _, raw = _read_user(config/"r7-refresh.json",65536)
         require(ops.digest(raw) == pin,"DB_R2_REFRESH_PIN")
     else:
-        raw = site.pinned(config/"r6-refresh.json",pin)
+        raw = site.pinned(config/"r7-refresh.json",pin)
     proof=validate_refresh(raw,document)
-    from .md08_f5n_measured import refresh_source
-    link_digest=refresh_source(_read_pinned(config,"r6-refresh-source.json",proof["source_receipt"]),proof)
-    return pin,link_digest
+    from .md08_f5n_measured import refresh_source_digests
+    source_digests=refresh_source_digests(_read_pinned(config,"r7-refresh-source.json",proof["source_receipt"]),proof)
+    return pin,source_digests
 
 
-def verify_live_refresh(config,document,snapshot,kis_shared_dir,expected_pin,*,guard=lambda:None):
-    """Bind archived bytes, exact live inode and root pin throughout final IO.
+@contextmanager
+def live_refresh_guard(config,document,snapshot,projection_dir,kis_shared_dir,expected_pin,
+                       *,guard=lambda:None,extra_paths=(),extra_directories=()):
+    """One monitored scope from full live source verification to final use.
 
-    Preserve legacy projection digest and readers. A read-only change fence
-    catches changes to either source while inspecting the other, including
-    same-bytes replacement and mutate/restore. No in-run refresh or retry.
+    The independent R7 source pin includes the manifest and all five other
+    original files. Register before rereading *any* live source. Callers may
+    extend this same fence over config, root witnesses and locks, not adopt a
+    later generation. All reads are bounded; no refresh or retry is performed.
     """
-    from . import md08_f5n_fence as fence
-    from .md08_md06_ops_refresh import (OPS_LINK_FILENAME,read_ops_link_snapshot,
-                                       verify_ops_link_identity)
-    source_path=Path(kis_shared_dir)/OPS_LINK_FILENAME
-    with fence.watch((source_path,REFRESH_ANCHOR),(config,),guard=guard) as check:
-        pin,digest=load_refresh_evidence(config,document)
+    from . import md08_f5n_fence as fence, md08_f5n_md06 as md06
+    projection_dir,kis_shared_dir=Path(projection_dir),Path(kis_shared_dir)
+    require(projection_dir!=kis_shared_dir and projection_dir!=config,
+            "DB_R7_SOURCE_SCOPE")
+    paths=(*md06.shared_paths(kis_shared_dir),REFRESH_ANCHOR,*extra_paths)
+    directories=(projection_dir,config,*extra_directories)
+    with fence.watch(paths,directories,guard=guard) as check:
+        guard()
+        pin,digests=load_refresh_evidence(config,document)
         require(pin==expected_pin,"DB_R5_REFRESH_PIN_DRIFT")
         root_identity=fence.identity(REFRESH_ANCHOR.lstat())
-        first=read_ops_link_snapshot(kis_shared_dir)
-        link,raw,identity=first
-        require(link==snapshot.ops_link and link.written_at==snapshot.observation_written_at
-                and link.observation_written_at==snapshot.observation_written_at
-                and ops.digest(raw)==digest,"DB_R5_LIVE_LINK_DRIFT")
-        require(site._root_pin(REFRESH_ANCHOR)==pin and
-                read_ops_link_snapshot(kis_shared_dir)==first and
-                site._root_pin(REFRESH_ANCHOR)==pin,"DB_R5_LIVE_LINK_RACE")
-        # The final root-pin read cannot invalidate the just-verified source
-        # without that change being detected. Conversely source validation
-        # cannot silently invalidate the pinned root/evidence.
-        require(fence.identity(REFRESH_ANCHOR.lstat())==root_identity,
-                "DB_R6_REFRESH_PIN_IDENTITY")
-        verify_ops_link_identity(kis_shared_dir,identity)
-        check()
-    return True
+        now=time.time()
+        prearm.verify_snapshot(document,snapshot,now=now)
+        md06.verify_freshness(snapshot,now)
+        first=md06.capture(projection_dir,kis_shared_dir,snapshot,digests,guard)
+        require(site._root_pin(REFRESH_ANCHOR)==pin,"DB_R5_LIVE_LINK_RACE")
+        # The second read must be exactly the same six originals, not merely
+        # the same parsed generation or the same reserialized data.
+        require(md06.capture(projection_dir,kis_shared_dir,snapshot,digests,guard,
+                             expected=first)==first
+                and site._root_pin(REFRESH_ANCHOR)==pin,"DB_R5_LIVE_LINK_RACE")
+        used=False
+        def final_check(*,before_drain=None):
+            nonlocal used
+            require(not used,"DB_R7_SOURCE_CHECK_REUSE")
+            used=True
+            guard()
+            require(fence.identity(REFRESH_ANCHOR.lstat())==root_identity,
+                    "DB_R6_REFRESH_PIN_IDENTITY")
+            now=time.time()
+            prearm.verify_snapshot(document,snapshot,now=now)
+            md06.verify_freshness(snapshot,now)
+            md06.verify_identities(projection_dir,kis_shared_dir,first,guard)
+            # The R6 kernel FLOCK check must remain after the new MD06
+            # filesystem IO: lock release itself emits no inotify event.
+            if before_drain is not None:
+                before_drain()
+            check()
+            return True
+        yield final_check
+
+
+def verify_live_refresh(config,document,snapshot,kis_shared_dir,expected_pin,
+                        *,projection_dir,guard=lambda:None):
+    """Read-only single-use acceptance of all current MD06 originals."""
+    with live_refresh_guard(config,document,snapshot,projection_dir,kis_shared_dir,
+                            expected_pin,guard=guard) as check:
+        return check()
 
 
 def binding(review_sha, prearm_sha, document, timing_sha, refresh_sha):

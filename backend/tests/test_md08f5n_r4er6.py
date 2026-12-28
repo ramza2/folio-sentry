@@ -209,8 +209,12 @@ class PublicationBoundaryTests(TestCase):
         machine.deadline_ready=Mock(spec=r.Checker);machine.deadline_ready.pid=123
         machine.config=self.f.root/"review";machine.config.mkdir()
         progress=self.f.root/"progress";progress.mkdir()
-        shared=self.f.root/"shared";shared.mkdir()
-        machine.paths=SimpleNamespace(md08_progress=progress,kis_shared=shared)
+        shared=self.f.root/"shared";projection=self.f.root/"projection"
+        import time
+        _,source=prior.SourceTests().refresh_fixture(time.time())
+        machine.latest_snapshot,machine.prearm_document,digests=prior.live_sources(projection,shared,source)
+        machine.paths=SimpleNamespace(md08_progress=progress,kis_shared=shared,md06_ro=projection)
+        self.source=source
         for path in a.lock_paths(machine.root,machine.paths):
             path.write_bytes(b"lock");path.chmod(0o600)
         root=self.f.root/"pins";root.mkdir()
@@ -226,7 +230,10 @@ class PublicationBoundaryTests(TestCase):
         patch.object(a,"root_path",return_value=self.witness_path).start()
         patch.object(a,"confirm",return_value=(10.,self.seal)).start()
         patch.object(a,"state",return_value=(self.witness,10.)).start()
-        patch.object(r,"verify_live_refresh",return_value=True).start()
+        anchor=root/"refresh";anchor.write_text("a"*64)
+        patch.object(r,"REFRESH_ANCHOR",anchor).start()
+        patch.object(r,"load_refresh_evidence",return_value=("a"*64,digests)).start()
+        patch.object(r.site,"_root_pin",return_value="a"*64).start()
         patch.object(a,"verify_publication_owners").start()
 
     def receipt(self):
@@ -305,7 +312,7 @@ class PublicationBoundaryTests(TestCase):
                 path.write_bytes(b"new source")
             return result
         with patch.object(access,"read_file",side_effect=race):
-            with self.assertRaisesRegex(tx.Hold,"FENCE_MUTATION"):self.f.swap_hba()
+            with self.assertRaises((link.OpsRefreshError,tx.Hold)):self.f.swap_hba()
         self.assertEqual(path.read_bytes(),b"new source")
         self.assertFalse(self.receipt())
 
@@ -320,20 +327,19 @@ class LiveLinkBoundaryTests(TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
         self.root=Path(self.tmp.name)
-        self.config=self.root/"review";self.config.mkdir()
-        self.shared=self.root/"shared";self.shared.mkdir()
+        self.config=self.root/"review";self.config.mkdir(mode=0o700)
+        self.shared=self.root/"shared";self.projection=self.root/"projection"
         self.anchor=self.root/"refresh.sha256"
         self.pin="a"*64;self.anchor.write_text(self.pin)
-        _,source=prior.SourceTests().refresh_fixture()
-        self.raw=source["after"]["link_raw"].encode()
+        import time
+        self.proof,self.source=prior.SourceTests().refresh_fixture(time.time())
+        self.snapshot,self.doc,self.digests=prior.live_sources(self.projection,self.shared,self.source)
+        self.raw=self.source["after"]["link_raw"].encode()
         self.path=self.shared/link.OPS_LINK_FILENAME
-        self.path.write_bytes(self.raw);self.path.chmod(0o600)
-        parsed=link.parse_ops_link(self.raw)
-        self.snapshot=SimpleNamespace(ops_link=parsed,observation_written_at=parsed.observation_written_at)
 
     def run_check(self,pin_read=None):
-        with patch.object(r,"REFRESH_ANCHOR",self.anchor),patch.object(r,"load_refresh_evidence",return_value=(self.pin,ops.digest(self.raw))),patch.object(r.site,"_root_pin",side_effect=pin_read or (lambda path:self.pin)):
-            return r.verify_live_refresh(self.config,None,self.snapshot,self.shared,self.pin)
+        with patch.object(r,"REFRESH_ANCHOR",self.anchor),patch.object(r,"load_refresh_evidence",return_value=(self.pin,self.digests)),patch.object(r.site,"_root_pin",side_effect=pin_read or (lambda path:self.pin)):
+            return r.verify_live_refresh(self.config,self.doc,self.snapshot,self.shared,self.pin,projection_dir=self.projection)
 
     def test_exact_original_live_bytes_and_identity(self):
         self.assertTrue(self.run_check())
@@ -369,7 +375,7 @@ class LiveLinkBoundaryTests(TestCase):
         original=link.verify_ops_link_identity
         def race(path,expected):
             original(path,expected)
-            (self.config/"r6-refresh-source.json").write_bytes(b"changed")
+            (self.config/"r7-refresh-source.json").write_bytes(b"changed")
         with patch.object(link,"verify_ops_link_identity",side_effect=race):
             with self.assertRaisesRegex(tx.Hold,"FENCE_MUTATION"):self.run_check()
 

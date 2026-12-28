@@ -303,16 +303,23 @@ class SourceTests(TestCase):
         with patch.object(r.site,"_root_pin",return_value=ops.digest(raw)),patch.object(r.os,"geteuid",return_value=1000),patch.object(r.site,"pinned",return_value=raw),patch.object(r,"_read_pinned",side_effect=FileNotFoundError):
             with self.assertRaises(FileNotFoundError):r.load_timing(Path("/synthetic"),document())
 
-    def refresh_fixture(self):
+    def refresh_fixture(self,epoch=1000):
         def capture(gen,sec):
             stamp=datetime.fromtimestamp(sec,timezone.utc).isoformat()
-            return {"generation":gen,"linked_generation":gen,"observation":stamp,
+            item={"generation":gen,"linked_generation":gen,"observation":stamp,
                     "observation_raw":json.dumps({"schema":"MD08C3_MD06_OBS_FILE_V1","written_at":stamp,
                          "KR":{},"US":{}}),
                     "link_raw":json.dumps({"schema":"MD08C4A_OPS_LINK_V1",
                         "projection_generation_id":gen,"observation_written_at":stamp,"written_at":stamp}),
                     "schedule":"{}","last_kr":"{}","last_us":"{}"}
-        before,after=capture("old",990),capture("new",1000)
+            from app.md08_md06_ro_projection import GENERATION_SCHEMA, POLICY_VERSION
+            item["manifest_raw"]=json.dumps({"schema":GENERATION_SCHEMA,"policy_version":POLICY_VERSION,
+                "generation_id":gen,"written_at":stamp,"files":{
+                    name:ops.digest(item[key].encode()) for name,key in (
+                        ("md06-schedule.json","schedule"),("md06-last-KR.json","last_kr"),
+                        ("md06-last-US.json","last_us"))}})
+            return item
+        before,after=capture("old",epoch-10),capture("new",epoch)
         proof={"prior_projection":m._snapshot(before),"projection":m._snapshot(after),
                "prior_generation":"old","generation":"new","prior_observation":before["observation"],
                "observation":after["observation"],"refresh":PIN}
@@ -472,3 +479,34 @@ class RootWitnessIntegrationTests(TestCase):
         with n.existing_locks(self.locks):
             ops.once(self.machine.root/n.INVERSE,encode({"review_sha":SHA,"phase":"inverse"}))
             with self.assertRaisesRegex(tx.Hold,"DB_R3_PHASE"):self.witness()
+
+
+def live_sources(projection,shared,source):
+    """Six exact temporary source files plus a worker-style validated snapshot."""
+    from app.md08_c4b_oneshot import LinkedOpsSnapshot, snapshot_digest
+    from app.md08_md06_ro_projection import ProjectionGeneration, GENERATION_NAME, REQUIRED_NAMES
+    from app.md08_md06_ops_refresh import OPS_LINK_FILENAME, parse_ops_link
+    from app.md08_md06_observation_writer import HOST_OBSERVATION_FILENAME
+    for path in (projection,shared):
+        path.mkdir(mode=0o700,exist_ok=True)
+    item=source["after"]
+    files={GENERATION_NAME:item["manifest_raw"].encode(),
+           "md06-schedule.json":item["schedule"].encode(),
+           "md06-last-KR.json":item["last_kr"].encode(),
+           "md06-last-US.json":item["last_us"].encode(),
+           HOST_OBSERVATION_FILENAME:item["observation_raw"].encode(),
+           OPS_LINK_FILENAME:item["link_raw"].encode()}
+    for name,raw in files.items():
+        path=(shared if name in (HOST_OBSERVATION_FILENAME,OPS_LINK_FILENAME) else projection)/name
+        path.write_bytes(raw);path.chmod(0o600)
+    digests=m.capture_digests(item)
+    payloads={name:files[name] for name in REQUIRED_NAMES}
+    gen=ProjectionGeneration(item["generation"],
+         datetime.fromisoformat(json.loads(item["manifest_raw"])["written_at"]),
+         {name:digests[name] for name in REQUIRED_NAMES},True,payloads)
+    parsed=parse_ops_link(files[OPS_LINK_FILENAME])
+    snapshot=LinkedOpsSnapshot(gen,parsed,parsed.observation_written_at,files[HOST_OBSERVATION_FILENAME],
+                 files["md06-schedule.json"],files["md06-last-KR.json"],files["md06-last-US.json"])
+    doc={"projection":snapshot_digest(snapshot),"md06_generation":gen.generation_id,
+         "md06_observation":snapshot.observation_written_at.isoformat()}
+    return snapshot,doc,digests

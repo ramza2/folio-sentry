@@ -1,4 +1,4 @@
-"""R6 consumes independently reviewed original time and linked snapshot bytes.
+"""R7 consumes independently reviewed original time and linked snapshot bytes.
 
 No sample collector, clock substitution, approval writer, or publisher.
 Root pins in the existing readiness documents transitively bind these bytes.
@@ -10,10 +10,10 @@ from datetime import datetime
 
 from . import md08_f5d_ops as ops, md08_f5n_deadline as d
 from .md08_f5d_evidence import encode
-from .md08_f5d_transition import require
+from .md08_f5d_transition import Hold, require
 
-TIMING_PURPOSE = "F5N_R6_REAL_PATH_TIMELINES_V1"
-REFRESH_PURPOSE = "F5N_R6_LINKED_SNAPSHOT_SOURCE_V1"
+TIMING_PURPOSE = "F5N_R7_REAL_PATH_TIMELINES_V1"
+REFRESH_PURPOSE = "F5N_R7_LINKED_SNAPSHOT_SOURCE_V1"
 SCENARIOS = {"forward_verified","forward_timeout_inverse_verified","commit_uncertain_inverse_verified"}
 BINDINGS = ("runtime_tree","checker_tree","acl_program","candidate_history")
 CLOCK_PAIR_TOLERANCE_SECONDS = .05  # capture skew only; never added to phase limits
@@ -86,9 +86,45 @@ def timing_source(raw, summary):
             "DB_R3_TIMING_COVERAGE")
 
 
+def projection_manifest(raw, generation_id, digests):
+    """Validate the exact archived/live generation manifest against all payloads."""
+    from .md08_md06_ro_projection import (GENERATION_SCHEMA, POLICY_VERSION,
+                                           REQUIRED_NAMES, MAX_FILE_BYTES)
+    require(type(raw) is bytes and 0 < len(raw) <= MAX_FILE_BYTES,
+            "DB_R7_MANIFEST_SIZE")
+    try:
+        manifest=json.loads(raw)
+    except (ValueError,UnicodeError) as exc:
+        raise Hold("DB_R7_MANIFEST_INVALID") from exc
+    require(type(manifest) is dict and set(manifest)==
+            {"schema","policy_version","generation_id","written_at","files"}
+            and manifest["schema"]==GENERATION_SCHEMA
+            and manifest["policy_version"]==POLICY_VERSION
+            and manifest["generation_id"]==generation_id
+            and set(digests)==set(REQUIRED_NAMES) and manifest["files"]==digests,
+            "DB_R7_MANIFEST_BINDING")
+    try:
+        written=datetime.fromisoformat(manifest["written_at"])
+    except (TypeError,ValueError,OverflowError) as exc:
+        raise Hold("DB_R7_MANIFEST_CLOCK") from exc
+    require(written.tzinfo is not None and written.utcoffset() is not None,
+            "DB_R7_MANIFEST_CLOCK")
+    return written
+
+
+def capture_digests(capture):
+    from .md08_md06_ro_projection import GENERATION_NAME
+    from .md08_md06_ops_refresh import OPS_LINK_FILENAME
+    from .md08_md06_observation_writer import HOST_OBSERVATION_FILENAME
+    return {name:ops.digest(capture[key].encode()) for name,key in (
+        (GENERATION_NAME,"manifest_raw"),("md06-schedule.json","schedule"),
+        ("md06-last-KR.json","last_kr"),("md06-last-US.json","last_us"),
+        (HOST_OBSERVATION_FILENAME,"observation_raw"),(OPS_LINK_FILENAME,"link_raw"))}
+
+
 def _snapshot(capture):
     require(type(capture) is dict and set(capture) == {"generation","linked_generation",
-            "observation","observation_raw","link_raw","schedule","last_kr","last_us"},"DB_R3_REFRESH_CAPTURE")
+            "observation","observation_raw","link_raw","schedule","last_kr","last_us","manifest_raw"},"DB_R3_REFRESH_CAPTURE")
     require(all(type(v) is str and 0 < len(v) <= 65536 for v in capture.values())
             and capture["generation"] == capture["linked_generation"],"DB_R3_REFRESH_LINK")
     obs=json.loads(capture["observation_raw"])
@@ -107,13 +143,23 @@ def _snapshot(capture):
             "DB_R3_REFRESH_OBSERVATION")
     for name in ("schedule","last_kr","last_us"):
         require(type(json.loads(capture[name])) is dict,"DB_R3_REFRESH_PAYLOAD")
+    from .md08_md06_ro_projection import REQUIRED_NAMES, MAX_FILE_BYTES
+    from .md08_c4b_oneshot import MAX_OBS_BYTES
+    require(len(capture["observation_raw"].encode())<=MAX_OBS_BYTES and all(
+        len(capture[k].encode())<=MAX_FILE_BYTES for k in ("schedule","last_kr","last_us")),
+        "DB_R7_CAPTURE_SIZE")
+    digests=capture_digests(capture)
+    projection_manifest(capture["manifest_raw"].encode(),capture["generation"],
+                        {name:digests[name] for name in REQUIRED_NAMES})
+    # Keep the historical projection digest contract; the root-pinned R7
+    # original source receipt additionally binds the exact manifest/link bytes.
     material=b"|".join([capture[k].encode() for k in
               ("generation","linked_generation","observation","schedule","last_kr","last_us")]
               +[hashlib.sha256(capture["observation_raw"].encode()).digest()])
     return ops.digest(material)
 
 
-def refresh_source(raw, proof):
+def refresh_source_digests(raw, proof):
     source=json.loads(raw)
     require(type(source) is dict and encode(source)==raw and ops.digest(raw)==proof["source_receipt"]
             and set(source)=={"purpose","before","after","refresh"}
@@ -124,4 +170,10 @@ def refresh_source(raw, proof):
         require(_snapshot(capture)==proof[prefix+"projection"]
                 and capture["generation"]==proof[prefix+"generation"]
                 and capture["observation"]==proof[prefix+"observation"],"DB_R3_REFRESH_SOURCE_BINDING")
-    return ops.digest(source["after"]["link_raw"].encode())
+    return capture_digests(source["after"])
+
+
+def refresh_source(raw, proof):
+    """Preserve the legacy independent link-digest API; R7 uses all six digests."""
+    from .md08_md06_ops_refresh import OPS_LINK_FILENAME
+    return refresh_source_digests(raw,proof)[OPS_LINK_FILENAME]

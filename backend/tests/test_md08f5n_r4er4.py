@@ -332,5 +332,5 @@ class OriginalEvidenceTests(TestCase):
                 with self.assertRaisesRegex(link.OpsRefreshError,"MD08_C4A_OPS_LINK_INVALID"):parser(arg)
 
     def test_new_separate_root_anchor_locations(self):
-        self.assertEqual(r.ANCHOR.name,"f5n-db-r6-timing.sha256")
-        self.assertEqual(r.REFRESH_ANCHOR.name,"f5n-db-r6-refresh.sha256")
+        self.assertEqual(r.ANCHOR.name,"f5n-db-r7-timing.sha256")
+        self.assertEqual(r.REFRESH_ANCHOR.name,"f5n-db-r7-refresh.sha256")

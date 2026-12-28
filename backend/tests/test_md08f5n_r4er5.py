@@ -253,7 +253,8 @@ class LinkIntegrityTests(TestCase):
         self.assertEqual(m.refresh_source(encode(source),proof),ops.digest(source["after"]["link_raw"].encode()))
 
     def setUp(self):
-        proof,self.source=prior.SourceTests().refresh_fixture()
+        import time
+        proof,self.source=prior.SourceTests().refresh_fixture(time.time())
         self.raw=self.source["after"]["link_raw"].encode()
         self.link=link.parse_ops_link(self.raw)
         self.snapshot=SimpleNamespace(ops_link=self.link,observation_written_at=self.link.observation_written_at)
@@ -262,13 +263,14 @@ class LinkIntegrityTests(TestCase):
     def check(self,reads,pins=None):
         with tempfile.TemporaryDirectory() as directory:
             base=Path(directory)
-            source=base/link.OPS_LINK_FILENAME
-            source.write_bytes(self.raw);source.chmod(0o600)
+            projection=base/"projection";shared=base/"shared"
+            snapshot,doc,digests=prior.live_sources(projection,shared,self.source)
+            source=shared/link.OPS_LINK_FILENAME
             anchor=base/"pin";anchor.write_text(self.pin)
             identity=link.ops_link_identity(source.lstat())
             snapshots=[(*item,identity) for item in reads]
-            with patch.object(r,"REFRESH_ANCHOR",anchor),patch.object(r,"load_refresh_evidence",return_value=(self.pin,ops.digest(self.raw))),patch.object(link,"read_ops_link_snapshot",side_effect=snapshots),patch.object(r.site,"_root_pin",side_effect=pins or [self.pin,self.pin]):
-                return r.verify_live_refresh(base,None,self.snapshot,base,self.pin)
+            with patch.object(r,"REFRESH_ANCHOR",anchor),patch.object(r,"load_refresh_evidence",return_value=(self.pin,digests)),patch.object(link,"read_ops_link_snapshot",side_effect=snapshots),patch.object(r.site,"_root_pin",side_effect=pins or [self.pin,self.pin]):
+                return r.verify_live_refresh(base,doc,snapshot,shared,self.pin,projection_dir=projection)
 
     def test_exact_current_bytes_pass(self):
         self.assertTrue(self.check([(self.link,self.raw)]*2))
