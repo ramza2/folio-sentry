@@ -177,7 +177,7 @@ def schedule(*, timeout):
     return units, before + run_bounded(jobs_cmd, timeout=timeout).splitlines()
 
 
-def _send(sock, obj, remaining):
+def _send(sock, obj, remaining, *, on_dispatched=None):
     raw = json.dumps(obj, ensure_ascii=True, allow_nan=False,
                      separators=(",", ":")).encode("ascii")
     require(0 < len(raw) <= FRAME_CAP, "DB_R2_FRAME_SIZE")
@@ -187,6 +187,9 @@ def _send(sock, obj, remaining):
         n = sock.send(data)
         require(n > 0, "DB_R2_SESSION_EOF")
         data = data[n:]
+    # Preserve full-frame dispatch even if the final deadline check raises.
+    if on_dispatched is not None:
+        on_dispatched()
     remaining()
 
 
@@ -252,6 +255,9 @@ class Session:
         self.request_wall_end = wall+SQL_MILLISECONDS/1000
         original_op = request.get("op")
         dispatched = False
+        def mark_dispatched():
+            nonlocal dispatched
+            dispatched = True
         try:
             if self.bind_deadline:
                 # Separate phase, transaction and per-call absolute caps.
@@ -265,19 +271,22 @@ class Session:
                 if tx_end is not None:effective=[min(a,b) for a,b in zip(effective,tx_end)]
                 request={"request":request,"phase_end":phase,"transaction_end":tx_end,
                          "request_end":effective}
-            _send(self.sock, request, self.remaining)
+            _send(self.sock, request, self.remaining, on_dispatched=mark_dispatched)
             dispatched = True
             reply = _recv(self.sock, self.remaining)
             require(type(reply) is dict and set(reply) == {"rows"}, "DB_R2_SQL_OUTCOME_UNCERTAIN")
             result = Result(reply["rows"])
             self.remaining()
+            if original_op == "commit":
+                from .md08_f5n_r4g_trace import note
+                note("session_commit_ack", self)
             return result
         except Exception as exc:
             from .md08_f5n_r4g_trace import note
             note("session_failure", self, original_op == "commit" and dispatched,
                  original_op != "commit" and (isinstance(exc, TimeoutError) or
                     (isinstance(exc, Hold) and str(exc) in
-                    ("DB_PHASE_DEADLINE", "DB_R2_TRANSACTION_DEADLINE"))))
+                    ("DB_PHASE_DEADLINE", "DB_R2_TRANSACTION_DEADLINE"))), original_op)
             self.failed = True
             raise Hold("DB_R2_SQL_OUTCOME_UNCERTAIN") from exc
         finally:

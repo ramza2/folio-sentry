@@ -345,7 +345,7 @@ def _bounded_work(work, expires, mono_end):
             require(reaped,"DB_R2_CHECKER_UNREAPED")
 
 
-def serve_reviewed_r2(review_sha, connect, listener):
+def serve_reviewed_r2(review_sha, connect, listener, *, open_service=None, admin_observer=None):
     """Independent root launch API for the candidate engine. No automatic
     launcher/install, no approval issuance. A root-owned exact listener must
     already be provided by the separately reviewed deployment.
@@ -357,7 +357,11 @@ def serve_reviewed_r2(review_sha, connect, listener):
     require(os.geteuid() == 0 and ops.hex64(review_sha), "DB_OBSERVER_SCOPE")
     review, document, pin = _review(review_sha)
     prearm.verify_runtime(document)
-    _verify_connector(connect)
+    # connect now opens one local RO admin; all role openers and the separate
+    # absence observer must reside in the same independently pinned checker tree.
+    from . import md08_f5n_r4g_checker as check
+    for opener in (connect,open_service,admin_observer):
+        _verify_connector(opener)
     timing_pin, _ = ready.load_timing(transition.REVIEW_DIR,document)
     refresh_pin = ready.load_refresh(transition.REVIEW_DIR,document)
     bound = ready.binding(review_sha,pin,document,timing_pin,refresh_pin)
@@ -411,11 +415,20 @@ def serve_reviewed_r2(review_sha, connect, listener):
         # This entire callback already runs in the single bounded worker.
         # Do not fork a grandchild or leave a connector after worker termination.
         started=time.time()
-        with connect(request["phase_monotonic_end"]) as (admin,connections):
-            proof=transition.independent_receipt(review,review_sha,phase,admin,connections,started)
+        with check.reviewed_connections(review,request["phase_monotonic_end"],
+                connect,open_service,admin_observer,peers=True) as (admin,connections):
+            proof=transition.independent_receipt(review,review_sha,phase,admin,
+                {role:connections[role] for role in check.ROLES},started)
             transition.verify_receipt(proof,review,review_sha,phase,request["generation"],
                     request["hba"],request["reload"],request["phase_started"],time.time())
+            proof["peer_observation"] = check.peer_observation(admin,connections["relay"],
+                connections["comparison"],review,comparison_address=check._comparison(review),
+                begun=started,guard=lambda:check._remaining(request["phase_monotonic_end"],request["expires"]),
+                expected_loaded=(proof["generation"],proof["hba"],proof["reload"]))
         authority.confirm(machine,parent_pid,checker_pid,phase)
+        proof["observed"] = time.time()
+        transition.verify_receipt(proof,review,review_sha,phase,request["generation"],
+                    request["hba"],request["reload"],request["phase_started"],time.time())
         proof["request_sha"] = expected
         require(_review(review_sha) == (review,document,pin)
                 and _phase_records(review,review_sha,phase,pin,document,r2_bound=bound,checker_pid=checker_pid) == request,
@@ -428,6 +441,72 @@ def serve_reviewed_r2(review_sha, connect, listener):
         prearm.verify_request_receipt(proof,request,review,review_sha,phase,
             now=time.time(),monotonic=time.monotonic())
         return ops.digest(raw)
+    def catalog(phase, expected, parent_pid):
+        """One additional independent readback AFTER ACL commit/reload. No SQL mutation."""
+        authority.confirm(machine,parent_pid,checker_pid,phase)
+        require(_review(review_sha) == (review,document,pin), "R4G_CATALOG_REVIEW_DRIFT")
+        path = WATCHDOG/check.CATALOG_REQUESTS[phase]
+        phase_path = WATCHDOG/d.PHASE_RECORDS[phase]
+        req, raw = _read_user(path)
+        phase_record, phase_raw = _read_user(phase_path)
+        proof, proof_identity = transition._root_record_snapshot(transition._proof_path(review_sha,phase))
+        require(expected == ops.digest(raw), "R4G_CATALOG_REQUEST_PIN")
+        check.validate_catalog_request(req,phase,review_sha,review,proof,phase_record,
+                                       now=time.time(),mono=time.monotonic())
+        def acl_state():
+            if phase == "forward":
+                intent, intent_raw = _read_user(WATCHDOG/transition.ACL_INTENT,65536)
+                approved, ready_raw = _read_user(WATCHDOG/transition.ACL_READY,65536)
+                committed, commit_raw = _read_user(WATCHDOG/transition.ACL_COMMIT,65536)
+                require(intent["review_sha"] == review_sha and approved == committed
+                        and approved["intent"] == ops.digest(intent_raw)
+                        and intent["installed_catalog"] == review["installed_catalog"]
+                        and req["loaded"] == [intent["generation"],intent["hba"],intent["reload"]],
+                        "R4G_CATALOG_ACL_COMMIT")
+                return (intent_raw,ready_raw,commit_raw)
+            inverse = WATCHDOG/transition.ACL_INVERSE
+            if os.path.lexists(inverse):
+                value, data = _read_user(inverse,65536)
+                intent, intent_raw = _read_user(WATCHDOG/transition.ACL_INTENT,65536)
+                approved, ready_raw = _read_user(WATCHDOG/transition.ACL_READY,65536)
+                require(req["expected"] == "inverse" and value ==
+                        {"ready":approved,"review_sha":review_sha,"phase":"acl-inverse"}
+                        and intent["review_sha"] == review_sha
+                        and approved["intent"] == ops.digest(intent_raw)
+                        and intent["baseline_catalog"] == review["baseline_catalog"]
+                        and intent["installed_catalog"] == review["installed_catalog"],
+                        "R4G_CATALOG_ACL_INVERSE")
+                return (data,intent_raw,ready_raw)
+            require(req["expected"] == "baseline", "R4G_CATALOG_ACL_INVERSE")
+            return ()
+        state = acl_state()
+        def guard():
+            return check._remaining(req["mono_end"],req["expires"])
+        guard()
+        out = check.catalog_path(review_sha,phase)
+        require(not os.path.lexists(out),"R4G_CATALOG_REPLAY")
+        _publish_once(out.parent,out.name+".attempt",encode({
+            "purpose":check.CATALOG_PURPOSE,"run":review_sha,"phase":phase,
+            "request_sha":expected,"production_admission":"HOLD"}),uid=0)
+        guard()
+        with check.reviewed_connections(review,req["mono_end"],connect,open_service,
+                                        admin_observer,catalog_only=True) as (admin,connections):
+            observation = check.catalog_observation(admin,review,req["expected"],guard)
+        from .md08_f5n_r4g_trace import pair
+        seen_wall,seen_mono = pair()
+        receipt = check.catalog_receipt(req,observation,seen_wall,seen_mono)
+        check.verify_catalog_receipt(receipt,req,review)
+        authority.confirm(machine,parent_pid,checker_pid,phase)
+        require(_review(review_sha) == (review,document,pin)
+                and _read_user(path) == (req,raw) and _read_user(phase_path) == (phase_record,phase_raw)
+                and transition._root_record_snapshot(transition._proof_path(review_sha,phase)) ==
+                (proof,proof_identity) and acl_state() == state,"R4G_CATALOG_REQUEST_DRIFT")
+        guard()
+        result = encode(receipt)
+        _publish_once(out.parent,out.name,result,uid=0)
+        guard()
+        return ops.digest(result)
+
     channels = {}
     try:
         for phase in ready.PHASES:
@@ -435,6 +514,6 @@ def serve_reviewed_r2(review_sha, connect, listener):
             channel, _ = listener.accept()
             channels[phase] = channel
             require(prearm._sig(info) == prearm._sig(path.lstat()),"DB_R2_CHECKER_SOCKET_DRIFT")
-        ready.serve_channels(channels,bound,authorize,publish,remaining=remaining,run=_bounded_work)
+        ready.serve_channels(channels,bound,authorize,publish,remaining=remaining,run=_bounded_work,catalog=catalog)
     finally:
         for channel in channels.values(): channel.close()

@@ -237,3 +237,5 @@ gate OFF / admission HOLD를 유지한다.
 - R4-F-R2 준비 저널의 원본 pin/6개 교환·보존과 실제 R7 timing/refresh 증적을 엄격히 분리한다.
 - 실제 실행 경계 passive timing capture, 별도 검토용 record/proof 검증, 독립 RO 서비스 세션의 소유 PID 및 종료 확인을 추가한다. 출력은 unreviewed/consistency-only HOLD 후보이며 root pin, Writer LOGIN, approval 또는 운영 실행 경로를 발행하지 않는다.
 - 상세: [R4-G 독립 시간·접속 검증](MD08C5F5N_R4G_INDEPENDENT_MEASUREMENT.md).
+
+- R4-G-R1: 최초 시간 관찰을 위해 운영 승인/기한 pin과 분리된 후보 검증 계약을 추가한다. 별도 root-pinned 물리 검증 provider/runtime과 선재 독립 monitor가 없으면 실행 불가이며, production timing/approval의 우회 경로가 아니다. 전체 원본 archive 및 COMMIT dispatch 결합, 실제 연결 PID 정리·후속 ACL 카탈로그 1회 독립 readback을 운영 전환 경로에 적용한다. 기존 OFF 및 600초·MD06 우선권 유지. 실제 provider 배치·PG17 실측·운영 접속 및 root pin 발행은 HOLD. 상세: [R4-G-R1](MD08C5F5N_R4G_INDEPENDENT_MEASUREMENT.md#r4-g-r1--실행-경계-및-증적-결합-보완-draft-운영-off).

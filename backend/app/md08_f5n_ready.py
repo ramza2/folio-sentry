@@ -229,6 +229,7 @@ class Checker:
         self.used = set()
         self.authorized = set()
         self.failed = set()
+        self.catalog_used = set()
 
     def _close_phase(self, phase):
         self.failed.add(phase)
@@ -288,6 +289,18 @@ class Checker:
             return value
         return self._request("phase",phase,ops.digest(encode(request)),left)
 
+    def catalog(self, phase, request):
+        require(phase in PHASES and phase in self.used and phase not in self.catalog_used
+                and not (phase == "forward" and "inverse" in self.authorized),
+                "R4G_CATALOG_REPLAY")
+        self.catalog_used.add(phase)
+        def left():
+            value = min(self.remaining(), request["expires"]-time.time(),
+                        request["mono_end"]-time.monotonic())
+            require(value > 0, "R4G_CATALOG_DEADLINE")
+            return value
+        return self._request("catalog", phase, ops.digest(encode(request)), left)
+
     def close(self):
         for sock in self.channels.values():
             sock.close()
@@ -323,7 +336,7 @@ def connect_checker(machine):
         raise
 
 
-def serve_channels(channels, bound, authorize, publish, *, remaining, run):
+def serve_channels(channels, bound, authorize, publish, *, remaining, run, catalog=None):
     """Root coordinator. Accept exactly two streams from one kernel peer.
     A broken frame/late response closes only its own phase. An unreaped
     checker child is a global unsafe boundary and blocks further work.
@@ -334,7 +347,7 @@ def serve_channels(channels, bound, authorize, publish, *, remaining, run):
     require(len(parent_pids) == 1,"DB_R3_CHECKER_PEER")
     parent_pid = parent_pids.pop()
     ready_count = dict.fromkeys(PHASES,0)
-    authorized, used = set(), set()
+    authorized, used, catalog_used = set(), set(), set()
     active = dict(channels)
     def bounded(seconds):
         end = time.monotonic()+seconds
@@ -375,6 +388,11 @@ def serve_channels(channels, bound, authorize, publish, *, remaining, run):
                     require(phase not in authorized,"DB_R3_AUTH_REPLAY")
                     authorized.add(phase)
                     digest = run(lambda:authorize(phase,request["request"],parent_pid),expires,mono_end)
+                elif op == "catalog":
+                    require(catalog is not None and phase in used and phase not in catalog_used,
+                            "R4G_CATALOG_REPLAY")
+                    catalog_used.add(phase)
+                    digest = run(lambda:catalog(phase,request["request"],parent_pid),expires,mono_end)
                 else:
                     require(op == "phase" and phase in authorized and phase not in used,
                             "DB_R2_CHECKER_PHASE")

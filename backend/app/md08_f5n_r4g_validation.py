@@ -1,0 +1,273 @@
+"""Separate validation-only execution boundary, never a production entrypoint.
+
+Uses the shared R7 orchestration in a separately, independently provisioned
+isolated runtime. Does not install/start a lab, issue any approval, construct
+credentials, or load/produce production timing/refresh anchors. No CLI override.
+"""
+from contextlib import contextmanager
+import importlib.util
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import time
+
+from . import md08_f5n_deadline as d, md08_f5n_transition as n
+from . import md08_f5n_prearm as p, md08_f5n_r4g_trace as trace
+from . import md08_f5d_ops as ops, md08_f5d_site as site
+from .md08_f5d_evidence import encode
+from .md08_f5d_transition import require
+from . import md08_f5d_transition as tx
+
+ROOT = Path("/var/lib/folio-sentry/f5n-r4g-validation")
+RUNTIME = Path("/opt/folio-sentry/f5n-r4g-validation")
+ANCHOR = Path("/etc/folio-sentry/f5n-r4g-validation.sha256")
+MANIFEST = ROOT/"review.json"
+PROVIDER = RUNTIME/"checker"/"validation_adapter.py"
+SOCKET = Path("/run/f5n-r4g-validation/pg/.s.PGSQL.55432")
+PURPOSE = "F5N_R4G_ISOLATED_VALIDATION_ONLY_V1"
+SCENARIOS = {"forward_verified","forward_timeout_inverse_verified","commit_uncertain_inverse_verified"}
+NAMESPACES = ("mnt","net","pid","user")
+FORBIDDEN = (Path("/home/ramza"),Path("/run/docker.sock"),Path("/var/run/docker.sock"),
+             Path("/var/lib/docker"),Path("/run/md08-progress"),n.ANCHOR,p.ANCHOR,Path("/opt/folio-sentry/f5n-db-runtime"),
+             Path("/etc/folio-sentry/f5n-db-r7-timing.sha256"),Path("/etc/folio-sentry/f5n-db-r7-refresh.sha256"))
+FIELDS = {"purpose","run","scenario","expires","runtime_tree","provider_sha","namespaces",
+          "host_namespaces","mount_sha","cluster","candidate_history","acl_program",
+          "initial_state_sha","timer_checked","timer_due","timer_margin_seconds","production_admission"}
+
+
+def _read(path, cap):
+    require(path.resolve(strict=True)==path,"R4G_VALIDATION_PATH")
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_NOATIME|os.O_CLOEXEC)
+    try:
+        st=os.fstat(fd)
+        require(stat.S_ISREG(st.st_mode) and st.st_uid==0 and st.st_nlink==1
+                and not st.st_mode&0o022 and 0<st.st_size<=cap,"R4G_VALIDATION_FILE")
+        with os.fdopen(os.dup(fd),"rb") as stream:
+            raw=stream.read(cap+1)
+        require(len(raw)==st.st_size and p._sig(st)==p._sig(os.fstat(fd))==p._sig(path.lstat()),
+                "R4G_VALIDATION_FILE_DRIFT")
+        return raw
+    finally:os.close(fd)
+
+
+def _kernel_facts():
+    # Kernel namespace/mount facts, not caller-provided flags. Only loopback
+    # is allowed; a dedicated local PG socket is the sole intended DB route.
+    namespaces={key:os.readlink("/proc/self/ns/"+key) for key in NAMESPACES}
+    status=Path("/proc/self/status").read_text()
+    caps={k:v.strip() for line in status.splitlines() if ":" in line
+          for k,v in [line.split(":",1)]}
+    require(all(int(caps[k],16)==0 for k in ("CapInh","CapPrm","CapEff","CapBnd","CapAmb"))
+            and caps["NoNewPrivs"]=="1","R4G_VALIDATION_CAPABILITIES")
+    require(set(os.listdir("/sys/class/net"))=={"lo"},"R4G_VALIDATION_NETWORK")
+    mount=Path("/proc/self/mountinfo").read_bytes()
+    require(0<len(mount)<=1048576,"R4G_VALIDATION_MOUNT_CAP")
+    require(not any(os.path.lexists(x) for x in FORBIDDEN),"R4G_VALIDATION_PRODUCTION_PATH")
+    socket=SOCKET.lstat()
+    require(SOCKET.resolve(strict=True)==SOCKET and stat.S_ISSOCK(socket.st_mode)
+            and socket.st_uid==70,"R4G_VALIDATION_SOCKET")
+    return namespaces,ops.digest(mount),(socket.st_dev,socket.st_ino,socket.st_uid)
+
+
+def validate_manifest(value, now):
+    require(type(value) is dict and set(value)==FIELDS and value["purpose"]==PURPOSE
+            and value["production_admission"]=="HOLD" and value["scenario"] in SCENARIOS,
+            "R4G_VALIDATION_SCOPE")
+    require(all(ops.hex64(value[x]) for x in ("run","runtime_tree","provider_sha","mount_sha",
+                "candidate_history","acl_program","initial_state_sha"))
+            and value["candidate_history"]==p.CANDIDATE_HISTORY
+            and value["acl_program"]==p.sql_program_pin(),"R4G_VALIDATION_PINS")
+    require(type(value["expires"]) is int and 60<value["expires"]-now<=600
+            and type(value["timer_margin_seconds"]) is int and value["timer_margin_seconds"]>=600
+            and type(value["timer_checked"]) is int and type(value["timer_due"]) is int
+            and 0<=now-value["timer_checked"]<=5
+            and value["timer_due"]-value["timer_checked"]==value["timer_margin_seconds"]
+            and value["timer_due"]-now>=600,
+            "R4G_VALIDATION_WINDOW")
+    require(type(value["cluster"]) is str and re.fullmatch("[1-9][0-9]{0,19}",value["cluster"]) is not None,
+            "R4G_VALIDATION_CLUSTER")
+    for name in ("namespaces","host_namespaces"):
+        require(type(value[name]) is dict and set(value[name])==set(NAMESPACES)
+                and all(type(v) is str and re.fullmatch(k+r":\[[0-9]+\]",v)
+                        for k,v in value[name].items()),"R4G_VALIDATION_NAMESPACE")
+    require(all(value["namespaces"][k]!=value["host_namespaces"][k] for k in NAMESPACES),
+            "R4G_VALIDATION_HOST_NAMESPACE")
+    return value
+
+
+def _guard_manifest(value, raw, pin, initial):
+    require(ops.ENABLED is False and not d.LIVE_ENABLED and not n.tx.TRANSITION_ENABLED
+            and os.geteuid()==0 and sys.flags.isolated==1 and sys.dont_write_bytecode
+            and Path(sys.prefix)==RUNTIME/"venv" and Path(__file__).resolve().is_relative_to(RUNTIME)
+            and not any(k.startswith("PG") for k in os.environ),"R4G_VALIDATION_OFF_OR_RUNTIME")
+    require(site._root_pin(ANCHOR)==pin and _read(MANIFEST,65536)==raw
+            and ops.digest(raw)==pin,"R4G_VALIDATION_REVIEW_DRIFT")
+    require(time.time()<value["expires"] and value["timer_due"]-time.time()>=600,
+            "R4G_VALIDATION_EXPIRED")
+    facts=_kernel_facts()
+    require(facts[0]==value["namespaces"] and facts[1]==value["mount_sha"]
+            and (initial is None or initial==facts),"R4G_VALIDATION_BOUNDARY_DRIFT")
+    return facts
+
+
+def _verify_provider(value):
+    require(bool(os.statvfs(RUNTIME).f_flag & os.ST_RDONLY), "R4G_VALIDATION_RUNTIME_RO")
+    require(p.immutable_tree(RUNTIME)==value["runtime_tree"]
+            and ops.digest(_read(PROVIDER,1048576))==value["provider_sha"],
+            "R4G_VALIDATION_PROVIDER_PIN")
+
+
+def _load_provider(value):
+    _verify_provider(value)
+    spec=importlib.util.spec_from_file_location("_f5n_r4g_reviewed_validation_adapter",PROVIDER)
+    require(spec is not None and spec.loader is not None,"R4G_VALIDATION_PROVIDER")
+    module=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    require(callable(getattr(module,"build",None)),"R4G_VALIDATION_PROVIDER")
+    return module
+
+
+def _attempt(machine, manifest):
+    ops.once(machine.root/n.ATTEMPT,encode({"purpose":PURPOSE,"run":manifest["run"],
+             "scenario":manifest["scenario"],"production_admission":"HOLD"}))
+
+
+def _worker(value, raw, pin, facts, run_dir):
+    """The provider supplies the concrete isolated PG17 boundary, not clocks
+    or results. Its immutable independently reviewed code is required to use
+    real R7 ownership/SQL/session/checker primitives. Physical provisioning
+    and equivalence to production are separate evidence, never assumed here.
+    """
+    def guard():
+        _guard_manifest(value,raw,pin,facts)
+    guard()
+    provider = _load_provider(value)
+    guard()
+    with trace.collect() as capture:
+        clock=capture.refresh_clock()
+        # Fixed signature. No approval/production path or timing pin input.
+        lab=provider.build(run_dir,SOCKET,value,clock)
+        # Once the provider returns ownership, close even on a failed precheck.
+        # A failed build has unknown ownership and is never reported clean.
+        primary=None
+        try:
+            machine,boundary=lab.machine,lab.boundary
+            require(type(machine) is not n.TransitionMachine and not isinstance(machine,n.TransitionMachine)
+                    and not isinstance(boundary,n.TransitionSite) and machine.root==run_dir
+                    and boundary.machine is machine and machine.review_sha==value["run"]
+                    and machine.review.get("approval") is None,"R4G_VALIDATION_MACHINE")
+            before,after,document,proof,source=lab.refresh_material
+            require(document["runtime_tree"]==value["runtime_tree"]
+                    and document["candidate_history"]==value["candidate_history"]
+                    and document["acl_program"]==value["acl_program"],"R4G_VALIDATION_SOURCE_BINDING")
+            capture.bind_refresh(before,after,document,proof,source)
+            require(machine.prearm_document==document and lab.initial_state_sha()==value["initial_state_sha"]
+                    and lab.cluster()==value["cluster"],"R4G_VALIDATION_BASELINE")
+            guard()
+            def final_history(m):
+                m.budget.final_guard()
+                guard()
+                require(lab.verify_final_history() is True,"R4G_VALIDATION_HISTORY")
+                m.budget.final_guard()
+            outcome=n._execute_once(machine,boundary,lambda m:_attempt(m,value),final_history)
+        except BaseException as exc:
+            primary=exc
+            raise
+        finally:
+            try:
+                lab.close()
+                require(lab.residual_sessions_absent() is True,"R4G_VALIDATION_RESIDUE")
+            except BaseException:
+                if primary is not None:
+                    raise tx.Hold("R4G_VALIDATION_PRIMARY_AND_CLEANUP") from primary
+                raise
+        guard()
+        trace.note("complete",machine,outcome)
+        candidate=capture.candidate()
+        require(candidate["scenario"]==value["scenario"],"R4G_VALIDATION_SCENARIO")
+        guard()
+        machine.budget.final_guard()
+        # Separate scope cannot be supplied to production timing_source or
+        # root review. Preserve the raw capture without promoting it.
+        result={"purpose":PURPOSE,"scope":"ISOLATED_VALIDATION_CANDIDATE_ONLY","run":value["run"],
+                "candidate":candidate,"fault":capture.fault_capture(),"manifest_sha":pin,
+                "production_admission":"HOLD"}
+        data=encode(result)
+        ops.once(run_dir/"validation-capture.json",data)
+        machine.budget.final_guard()
+        return ops.digest(data)
+
+
+@contextmanager
+def _exclusive():
+    path=ROOT/"validation.lock"
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+    try:
+        ops.private(os.fstat(fd))
+        require(p._sig(os.fstat(fd))==p._sig(path.lstat()),"R4G_VALIDATION_LOCK_IDENTITY")
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        require(p._sig(os.fstat(fd))==p._sig(path.lstat()),"R4G_VALIDATION_LOCK_IDENTITY")
+        yield
+        require(p._sig(os.fstat(fd))==p._sig(path.lstat()),"R4G_VALIDATION_LOCK_IDENTITY")
+    finally:
+        os.close(fd)
+
+
+def run_validation():
+    """No production authorization consumed. A pre-existing separate root
+    manifest and pre-provisioned namespace/runtime are required. One durable
+    reservation precedes the owned bounded worker; never retry or erase HOLD.
+    """
+    from .md08_f5n_independent import _bounded_work, root_parents
+    require(os.geteuid()==0 and not d.LIVE_ENABLED,"R4G_VALIDATION_OFF_OR_RUNTIME")
+    pin=site._root_pin(ANCHOR)
+    raw=_read(MANIFEST,65536)
+    value=validate_manifest(json.loads(raw),time.time())
+    require(encode(value)==raw and ops.digest(raw)==pin,"R4G_VALIDATION_MANIFEST")
+    facts=_guard_manifest(value,raw,pin,None)
+    root_parents(ROOT)
+    require(stat.S_IMODE(ROOT.lstat().st_mode)==0o700,"R4G_VALIDATION_ROOT")
+    with _exclusive():
+        # An earlier unresolved reservation (including killed worker) is HOLD.
+        for prior in ROOT.glob("run-*"):
+            require(prior.is_dir() and not prior.is_symlink()
+                    and (prior/"validation-complete.json").is_file()
+                    and not (prior/"validation-complete.json").is_symlink()
+                    and not os.path.lexists(prior/"validation-hold.json"),"R4G_VALIDATION_PRIOR_UNRESOLVED")
+        _verify_provider(value)
+        _guard_manifest(value,raw,pin,facts)
+        run_dir=ROOT/("run-"+value["run"])
+        # O_EXCL semantics on directory; never reuse or repair an earlier run.
+        run_dir.mkdir(mode=0o700)
+        ops.sync(ROOT)
+        ops.once(run_dir/"validation-reservation.json",encode({"purpose":PURPOSE,
+                  "run":value["run"],"source":pin,"production_admission":"HOLD"}))
+        # A blocked worker cannot extend the measured run. The outer deadline
+        # starts before refresh; it is more conservative than the inner 60s.
+        wall,mono=time.time(),time.monotonic()
+        expires=min(value["expires"],wall+60)
+        try:
+            digest=_bounded_work(lambda:_worker(value,raw,pin,facts,run_dir),
+                                 expires,mono+(expires-wall))
+            require(time.time()<expires and time.monotonic()<mono+(expires-wall),
+                    "R4G_VALIDATION_READBACK_LATE")
+            require(digest==ops.digest(ops.read(run_dir/"validation-capture.json",limit=65536)),
+                    "R4G_VALIDATION_CAPTURE_DRIFT")
+            _guard_manifest(value,raw,pin,facts)
+            require(time.time()<expires and time.monotonic()<mono+(expires-wall),
+                    "R4G_VALIDATION_READBACK_LATE")
+            ops.once(run_dir/"validation-complete.json",encode({"purpose":PURPOSE,"run":value["run"],
+                     "capture_sha":digest,"production_admission":"HOLD"}))
+            require(time.time()<expires and time.monotonic()<mono+(expires-wall),
+                    "R4G_VALIDATION_READBACK_LATE")
+        except Exception as exc:
+            ops.once(run_dir/"validation-hold.json",encode({"purpose":PURPOSE,
+                "run":value["run"],"code":n.error_code(exc),"cleanup":"INDEPENDENT_REVIEW_REQUIRED",
+                "production_admission":"HOLD","automatic_retry":False}))
+            raise
+        return {"scope":"ISOLATED_VALIDATION_CANDIDATE_ONLY","capture_sha":digest,
+                "production_admission":"HOLD"}

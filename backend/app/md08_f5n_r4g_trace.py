@@ -43,6 +43,8 @@ class Trace:
         self.invalid = False
         self.phase = None
         self.failure = None
+        self.fault = None
+        self.acl_commit_session = None
         self.open_sessions = set()
         self.sessions = {"forward": 0, "inverse": 0}
         self.outcome = None
@@ -116,12 +118,26 @@ class Trace:
     def session_closed(self, session):
         require(id(session) in self.open_sessions, "R4G_SESSION_ID")
         self.open_sessions.remove(id(session))
+        if self.acl_commit_session == id(session):
+            self.acl_commit_session = None
 
-    def session_failure(self, session, commit_dispatched, timeout):
+    def session_commit_ack(self,session):
+        if self.acl_commit_session==id(session):
+            self.acl_commit_session=None
+
+    def acl_commit_expected(self, session):
+        require(self.phase == "forward" and id(session) in self.open_sessions
+                and self.acl_commit_session is None, "R4G_ACL_COMMIT_SESSION")
+        self.acl_commit_session = id(session)
+
+    def session_failure(self, session, commit_dispatched, timeout, operation=None):
         if self.phase == "forward" and id(session) in self.open_sessions:
             require(self.failure is None, "R4G_MULTIPLE_FAILURES")
             self.failure = (pair(), "COMMIT_UNCERTAIN" if commit_dispatched else
                             "TIMEOUT" if timeout else "OTHER")
+            self.fault = {"operation": operation, "fully_dispatched_commit": commit_dispatched,
+                          "timeout": timeout, "acl_commit": id(session) == self.acl_commit_session,
+                          "wall": self.failure[0][0], "mono": self.failure[0][1]}
 
     def forward_end(self, machine, code=None):
         require(self.phase == "forward" and not self.open_sessions
@@ -167,6 +183,11 @@ class Trace:
         self.final_receipts = {"result": ops.digest(result), "observation": ops.digest(final)}
         self.finished = True
 
+    def fault_capture(self):
+        require(self.finished and not self.invalid, "R4G_TRACE_INCOMPLETE")
+        return {"scope":"UNREVIEWED_FAULT_CAPTURE", "run":self.run,
+                "fault":self.fault, "production_admission":"HOLD"}
+
     def candidate(self):
         """No ready-schema output or root publication, even on success."""
         from . import md08_f5n_measured as measured
@@ -183,7 +204,10 @@ class Trace:
                     and self.phase == "inverse" and self.sessions["inverse"] > 0, "R4G_SCENARIO")
             scenario = {"TIMEOUT": "forward_timeout_inverse_verified",
                         "COMMIT_UNCERTAIN": "commit_uncertain_inverse_verified"}.get(self.failure[1])
-            require(scenario is not None, "R4G_SCENARIO")
+            require(scenario is not None and self.fault is not None
+                    and (scenario != "commit_uncertain_inverse_verified" or
+                         self.fault["acl_commit"] and self.fault["operation"] == "commit"),
+                    "R4G_SCENARIO")
         names = tuple(k for k in measured.EVENTS if scenario != "forward_verified" or not k.startswith("inverse"))
         require(tuple(self.wall) == tuple(self.mono) == names, "R4G_TRACE_EVENTS")
         return {"purpose": PURPOSE, "scope": "UNREVIEWED_CAPTURE", "production_admission": "HOLD",
@@ -278,7 +302,7 @@ def review_candidates(candidates, document):
             "production_admission": "HOLD"}
 
 
-def audit_records(candidate, records, *, expected_pin, review, document, bound):
+def _audit_phase_records(candidate, records, *, expected_pin, review, document, bound):
     """Cross-check separately archived original execution records, no issuance.
 
     The expected bundle digest must be independently reviewed outside the
@@ -392,7 +416,7 @@ def _review_package(bundles, historical_r2):
     require(type(bundles) is list and 3 <= len(bundles) <= 100, "R4G_SAMPLE_COUNT")
     candidates, verified = [], []
     for b in bundles:
-        require(type(b) is dict and set(b) == {"candidate","records","expected_pin","review",
+        require(type(b) is dict and set(b) == {"candidate","archive","expected_pin","review",
                 "document","bound","refresh_proof","refresh_source","catalog_evidence","refresh_receipt"},
                 "R4G_PACKAGE_FIELDS")
         candidate, doc, review, bound = (b[k] for k in ("candidate","document","review","bound"))
@@ -406,7 +430,7 @@ def _review_package(bundles, historical_r2):
         prearm.validate_catalog_evidence(b["catalog_evidence"], doc)
         prearm.validate_md06_refresh_receipt(b["refresh_receipt"], doc)
         m.refresh_source_digests(b["refresh_source"], proof)
-        verified.append(audit_records(candidate, b["records"], expected_pin=b["expected_pin"],
+        verified.append(audit_archive(candidate, b["archive"], expected_pin=b["expected_pin"],
                                       review=review, document=doc, bound=bound))
         candidates.append(candidate)
     timing = review_candidates(candidates, bundles[0]["document"])
@@ -420,3 +444,211 @@ def review_package(bundles):
     """Fixed historical pin must be independently re-read, not passed in."""
     from .md08_f5n_r4g_history import review_r2
     return _review_package(bundles, review_r2())
+
+
+# A sealed root-owned archival copy is separate from the measured process.
+# The pin includes every directory entry, its metadata, the exact candidate,
+# the independently recorded fault and complete ownership/late inventory.
+ARCHIVE_ROOT = "/home/ramza/.foliosentry-archive/evidence"
+ARCHIVE_PURPOSE = "F5N_R4G_INDEPENDENT_COMPLETE_ARCHIVE_V1"
+
+
+def _read_complete_archive(path, uid):
+    import stat
+    from pathlib import Path
+    from .md08_f5n_r4g_history import signature
+    path = Path(path)
+    require(path.is_absolute() and path.resolve(strict=True) == path, "R4G_ARCHIVE_PATH")
+    fd = os.open(path, os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_NOATIME|os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        require(st.st_uid == uid and stat.S_IMODE(st.st_mode) == 0o700, "R4G_ARCHIVE_OWNER")
+        names = sorted(os.listdir(fd))
+        require(0 < len(names) <= 64, "R4G_ARCHIVE_COUNT")
+        records, inventory = {}, {}
+        for name in names:
+            f = os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NOATIME|os.O_NONBLOCK|os.O_CLOEXEC,dir_fd=fd)
+            with os.fdopen(f,"rb") as stream:
+                first = os.fstat(stream.fileno())
+                require(stat.S_ISREG(first.st_mode) and first.st_uid == uid and first.st_nlink == 1
+                        and stat.S_IMODE(first.st_mode) == 0o600 and 0 < first.st_size <= 65536,
+                        "R4G_ARCHIVE_FILE")
+                raw = stream.read(65537)
+                ident = signature(first)
+                require(len(raw)==first.st_size and ident==signature(os.fstat(stream.fileno()))
+                        ==signature(os.stat(name,dir_fd=fd,follow_symlinks=False)), "R4G_ARCHIVE_RACE")
+                records[name] = raw
+                inventory[name] = [list(ident),ops.digest(raw)]
+        require(names == sorted(os.listdir(fd)) and signature(st) == signature(os.fstat(fd))
+                == signature(path.lstat()), "R4G_ARCHIVE_RACE")
+        for name, entry in inventory.items():
+            require(entry[0] == list(signature(os.stat(name,dir_fd=fd,follow_symlinks=False))),
+                    "R4G_ARCHIVE_RACE")
+        return records, ops.digest(encode({"directory":list(signature(st)), "files":inventory}))
+    finally:
+        os.close(fd)
+
+
+def _strict_records(candidate, records, *, review, document, bound):
+    """No subset-archive acceptance; all records must be from one stable scan."""
+    import json
+    from . import md08_f5n_transition as n, md08_f5n_deadline as d, md08_f5n_prearm as p
+    from . import md08_f5n_ownership as own, md08_f5n_r4g_checker as check
+    from .md08_f5d_evidence import fingerprint
+    scenario, run = candidate["scenario"], candidate["run"]
+    inverse = scenario != "forward_verified"
+    phases = ("forward","inverse") if inverse else ("forward",)
+    require(records.get("capture.json") == encode(candidate) and d.LATE_RECORD not in records,
+            "R4G_ARCHIVE_CAPTURE_OR_LATE")
+    fault = json.loads(records["fault.json"])
+    require(encode(fault) == records["fault.json"] and type(fault) is dict
+            and set(fault) == {"purpose","run","scenario","capture_sha","event","observer","production_admission"}
+            and fault["purpose"] == ARCHIVE_PURPOSE and fault["run"] == run and fault["scenario"] == scenario
+            and fault["capture_sha"] == ops.digest(records["capture.json"])
+            and fault["production_admission"] == "HOLD"
+            and fault["observer"] == document["checker_tree"],
+            "R4G_ARCHIVE_FAULT_BINDING")
+    event = fault["event"]
+    if inverse:
+        require(type(event) is dict and set(event) == {"operation","fully_dispatched_commit","timeout","acl_commit","wall","mono"}
+                and event["wall"] == candidate["wall"]["forward_work_end"]
+                and event["mono"] == candidate["mono"]["forward_work_end"]
+                and all(type(event[k]) is bool for k in ("fully_dispatched_commit","timeout","acl_commit")),
+                "R4G_ARCHIVE_FAULT_TIME")
+        if scenario == "commit_uncertain_inverse_verified":
+            require(event["operation"] == "commit" and event["fully_dispatched_commit"] is True
+                    and event["acl_commit"] is True, "R4G_ARCHIVE_COMMIT_FAULT")
+        else:
+            require(scenario == "forward_timeout_inverse_verified" and event["operation"] != "commit"
+                    and event["timeout"] is True and event["fully_dispatched_commit"] is False,
+                    "R4G_ARCHIVE_TIMEOUT_FAULT")
+    else:
+        require(event is None, "R4G_ARCHIVE_UNEXPECTED_FAULT")
+    core = {n.ATTEMPT,n.FORWARD,n.RESULT,d.FINAL_RECORD,p.BUDGET_RECORD}
+    if inverse:core.add(n.INVERSE)
+    extras = {"capture.json","fault.json","inventory.json"}
+    for phase in phases:
+        core.update((d.PHASE_RECORDS[phase],p.REQUEST_NAMES[phase],phase+".root-proof",phase+".root-witness"))
+        extras.add(phase+".root-proof-attempt")
+        for kind in ("hba","tls","reload"):
+            extras.update((own.slot(phase,kind,"intent"),own.slot(phase,kind,"receipt")))
+        extras.add(d.RELOAD_DISPATCH[phase])
+        # Forward catalog proof follows confirmed COMMIT. An uncertain
+        # forward may have no post-ACL observation; inverse always has one.
+        if phase == "inverse" or not inverse:
+            extras.update((check.CATALOG_REQUESTS[phase],phase+".root-catalog",phase+".root-catalog-attempt"))
+    acl_optional = {n.ACL_INTENT,n.ACL_READY,n.ACL_COMMIT,n.ACL_INVERSE}
+    acl_present = set(records)&acl_optional
+    extras.update(acl_present)
+    require(set(records)==core|extras, "R4G_COMPLETE_RECORD_SET")
+    values = {k:json.loads(v) for k,v in records.items()}
+    require(all(encode(v)==records[k] for k,v in values.items()), "R4G_COMPLETE_CANONICAL")
+    inv = values["inventory.json"]
+    require(inv == {"purpose":ARCHIVE_PURPOSE,"run":run,
+                    "source_records":{k:ops.digest(v) for k,v in records.items() if k!="inventory.json"},
+                    "late_record":"ABSENT_AT_INDEPENDENT_SOURCE_SCAN",
+                    "production_admission":"HOLD"}, "R4G_COMPLETE_INVENTORY")
+    for phase in phases:
+        proof = values[phase+".root-proof"]
+        check.verify_peer_observation(proof)
+        require(values[phase+".root-proof-attempt"] ==
+                {"purpose":p.PURPOSE,"review_sha":run,"phase":phase,
+                 "request_sha":ops.digest(records[p.REQUEST_NAMES[phase]])},
+                "R4G_ARCHIVE_PROOF_ATTEMPT")
+        witness=values[phase+".root-witness"]
+        import uuid
+        for identity in (witness["parent"],witness["checker"]):
+            require(type(identity) is dict and set(identity)=={"pid","start","boot"}
+                    and type(identity["pid"]) is int and identity["pid"]>0
+                    and type(identity["start"]) is str and identity["start"].isdigit()
+                    and int(identity["start"])>0 and str(uuid.UUID(identity["boot"]))==identity["boot"],
+                    "R4G_ARCHIVE_PROCESS_IDENTITY")
+        require(witness["parent"]["pid"]!=witness["checker"]["pid"]
+                and witness["parent"]["boot"]==witness["checker"]["boot"]
+                and type(witness["locks"]) is list and len(witness["locks"])==3
+                and all(type(x) is list and len(x)==3 and all(type(v) is int and v>=0 for v in x)
+                        and x[1]>0 and x[2]>0 for x in witness["locks"])
+                and len({tuple(x[:2]) for x in witness["locks"]})==3,
+                "R4G_ARCHIVE_LOCKS")
+        for kind in ("hba","tls","reload"):
+            intent=values[own.slot(phase,kind,"intent")]
+            receipt=values[own.slot(phase,kind,"receipt")]
+            require(intent["phase"]==receipt["phase"]==phase
+                    and intent["binding"]==receipt["binding"]==
+                    {"review_sha":run,"db_cid":review["db_cid"],"sql_generation":review["sql_generation"]},
+                    "R4G_ARCHIVE_CONFIG_BINDING")
+            payload={k:v for k,v in intent.items() if k not in ("binding","phase")}
+            require(receipt["intent"] == fingerprint(payload), "R4G_ARCHIVE_CONFIG_INTENT")
+            if kind=="reload":
+                require(receipt["generation"] == proof["generation"] and receipt["epoch"] == proof["reload"]
+                        and receipt["files"] == intent["files"]
+                        and values[d.RELOAD_DISPATCH[phase]] ==
+                        {"review_sha":run,"phase":phase,"intent_sha":ops.digest(records[own.slot(phase,kind,"intent")]),
+                         "production_admission":"HOLD"}, "R4G_ARCHIVE_RELOAD")
+            else:
+                require(intent["file"]==receipt["file"]==("pg_hba.conf" if kind=="hba" else "md08-tls.conf")
+                        and receipt["published"][0]==intent["staged"][0]
+                        and receipt["published"][1][:-1]==intent["staged"][1][:-1]
+                        and intent["staged"][0]==review[("candidate_" if phase=="forward" else "baseline_")+kind],
+                        "R4G_ARCHIVE_CONFIG_OWNER")
+        if phase=="inverse" or not inverse:
+            req = values[check.CATALOG_REQUESTS[phase]]
+            check.validate_catalog_request(req,phase,run,review,proof,values[d.PHASE_RECORDS[phase]],
+                                           now=req["requested"],mono=req["requested_mono"])
+            catalog = values[phase+".root-catalog"]
+            check.verify_catalog_receipt(catalog,req,review)
+            require(values[phase+".root-catalog-attempt"] ==
+                    {"purpose":check.CATALOG_PURPOSE,"run":run,"phase":phase,
+                     "request_sha":ops.digest(records[check.CATALOG_REQUESTS[phase]]),"production_admission":"HOLD"},
+                    "R4G_ARCHIVE_CATALOG_ATTEMPT")
+            start = "reserved" if phase=="forward" else "inverse_started"
+            require(candidate["wall"][start] <= req["requested"] <= catalog["observed"]
+                    <= candidate["wall"][phase+"_work_end"]
+                    and candidate["mono"][start] <= req["requested_mono"] <= catalog["observed_mono"]
+                    <= candidate["mono"][phase+"_work_end"], "R4G_ARCHIVE_CATALOG_TIME")
+            require(req["expected"] == ("installed" if phase=="forward" else
+                    "inverse" if n.ACL_INVERSE in records else "baseline"),
+                    "R4G_ARCHIVE_CATALOG_PHASE")
+    if not inverse or scenario=="commit_uncertain_inverse_verified":
+        require({n.ACL_INTENT,n.ACL_READY} <= acl_present, "R4G_ARCHIVE_ACL_READY")
+    if not inverse:
+        require(acl_present == {n.ACL_INTENT,n.ACL_READY,n.ACL_COMMIT},"R4G_ARCHIVE_ACL_COMMIT")
+    if n.ACL_INTENT in records:
+        intent=values[n.ACL_INTENT]
+        proof=values["forward.root-proof"]
+        require(intent["review_sha"]==run and intent["db_cid"]==review["db_cid"]
+                and intent["installed_catalog"]==review["installed_catalog"]
+                and intent["baseline_catalog"]==review["baseline_catalog"]
+                and [intent["generation"],intent["hba"],intent["reload"]]==
+                    [proof["generation"],proof["hba"],proof["reload"]],"R4G_ARCHIVE_ACL_BINDING")
+    if n.ACL_READY in records:
+        require(n.ACL_INTENT in records and values[n.ACL_READY]["intent"]==ops.digest(records[n.ACL_INTENT]),
+                "R4G_ARCHIVE_ACL_READY")
+    if n.ACL_COMMIT in records:
+        require(n.ACL_READY in records and records[n.ACL_COMMIT]==records[n.ACL_READY],
+                "R4G_ARCHIVE_ACL_COMMIT")
+    if n.ACL_INVERSE in records:
+        require(inverse and n.ACL_READY in records and values[n.ACL_INVERSE]==
+                {"ready":values[n.ACL_READY],"review_sha":run,"phase":"acl-inverse"},
+                "R4G_ARCHIVE_ACL_INVERSE")
+    return {k:records[k] for k in core}
+
+
+def audit_archive(candidate, archive, *, expected_pin, review, document, bound):
+    """Only an independently reviewed *complete* root archive is accepted.
+
+    The supplied digest is an expected pin, not authority; output never arms
+    production. The independent archivist must observe the original inventory,
+    fault dispatch, child reaping, and pin the complete copy out of process.
+    """
+    from pathlib import Path
+    path = Path(archive)
+    require(path.parent == Path(ARCHIVE_ROOT) and path.name == "r4g-independent-"+candidate["run"],
+            "R4G_ARCHIVE_SCOPE")
+    records, pin = _read_complete_archive(path,0)
+    require(ops.hex64(expected_pin) and pin==expected_pin, "R4G_ARCHIVE_PIN")
+    core = _strict_records(candidate,records,review=review,document=document,bound=bound)
+    core_pin = ops.digest(encode({k:ops.digest(v) for k,v in core.items()}))
+    result = _audit_phase_records(candidate,core,expected_pin=core_pin,review=review,document=document,bound=bound)
+    return {**result,"bundle_sha256":pin,"fault_provenance":"INDEPENDENT_ARCHIVE_REVIEW_REQUIRED",
+            "scope":"COMPLETE_ARCHIVE_CONSISTENCY_NOT_AUTHORIZATION"}

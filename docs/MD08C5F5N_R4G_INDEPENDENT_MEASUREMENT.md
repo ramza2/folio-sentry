@@ -25,3 +25,14 @@
 - 다음 승인에서 기존 서비스의 read-only 인증 접속, 실제 relay/비교 source, 독립 checker 연결 및 종료 실측을 검토한다. Writer LOGIN 및 신규 자격은 별도 MD08 승인 없이는 금지.
 - 재검토된 실제 installed/inverse 카탈로그, 독립 root phase proof, 3개 실제 시간 sample, 새 coherent MD06 before/after, root 준비 경로가 모두 갖추어져야 별도 DB 전환 판단 가능. 600초 타이머, MD06 우선권, 3개 락, 기존 HBA/TLS/ACL 소유권·PGDATA·Secret 보호, 원복 공통 기한 모두 유지.
 - 실제 운영 변경·격리 PG17·신규 토큰·KIS·승인 소비·MD08 활성화 없음. 자동 재시도/PR 병합 없음.
+
+## R4-G-R1 — 실행 경계 및 증적 결합 보완 (Draft, 운영 OFF)
+
+기준: PR #114의 G HEAD `db100783e7cd4eadbd3632df5af79c7672998d24`. 위 G 설명은 이전 단계의 역사적 기록이며 아래가 R1 변경 계약이다.
+
+- D01: production `execute_once`의 고정 reservation/final-history 경계와 공통 실행 조정기를 분리한다. 별도 `md08_f5n_r4g_validation.run_validation()`은 production gate가 OFF인 상태에서만 접근 가능한 후보 검증 계약이다. 다른 mnt/net/pid/user namespace, loopback-only, capability 0/NoNewPrivs, 고정 전용 PG socket, 금지 운영 경로 부재, 읽기 전용 root-pinned runtime/provider, fresh 외부 timer receipt(남은 600초), 기존 root 전용 lock, 실행별 no-replace reservation 및 bounded worker를 요구한다. 소유 lab을 받은 뒤 precheck가 실패해도 close/residue 검증하며, 미확정 reservation은 자동 재실행하지 않는다. 전체 worker 및 parent readback에 60초 상한을 적용한다. 이 API는 생산 승인, DB timing anchor, production root review를 발행하지 않는다. **실제 PG17 provider(`validation_adapter.py`), 격리 namespace/runtime의 신뢰 가능한 설치, 독립 기존 monitor의 IPC 및 root 독립 관찰/봉인 절차는 별도 검토·구현/배치가 필요하다.** 추상 provider 계약과 모의 시험은 물리 검증 완료나 운영 DB 경로의 실측 증거가 아니다.
+- D02: 독립 root 소유(0700/0600) archive의 전체 항목 및 metadata/bytes를 안정적으로 읽고 별도 기대 digest와 일치시킨다. `capture.json`, `fault.json`, 전체 inventory, phase request/attempt/root proof/witness, config ownership intent/receipt, reload dispatch, ACL intent/ready/commit/inverse, post-ACL catalog request/attempt/receipt 및 final readback을 한 실행에 결합한다. `late` 기록이 존재하거나 원본 누락·시간 변조·다른 generation/lock/COMMIT dispatch이면 HOLD. 완전한 COMMIT frame이 전송된 때만 uncertainty 후보로 분류하며 일부 전송은 증거가 아니다. 원본 보관 시 root 실제 출처를 독립 검토해야 하며, archive 자기 서명이나 선택된 subset으로 승격하지 않는다. 이 코드에서는 archive를 생성/변경하지 않는다.
+- D03: 연결 context가 열리는 즉시 driver backend PID를 추적하고, 실제 PG identity·peer 확인 실패 시도 정리 대상에 남긴다. 전부 별도 close하고 실제 PG에서 해당 PID 잔류를 확인한다. admin 종료 후에는 별도 검토된 선재 read-only 동일 cluster monitor로 admin PID 부재를 확인하며 더미 boolean이나 이번 실행에서 열린 monitor는 거부한다. 최초 오류 및 정리 오류는 분리된 HOLD로 보고하고 강제 종료·재시도는 금지한다. monitor와 worker/connector 연결의 현장 준비는 아직 없다.
+- D04: 실제 root phase handler가 pinned admin/service/monitor 경로로 backend·MD06·backup과 relay/비교 기존 계정 세션을 검증하며 loaded generation과 동일한 PG 인지 주소를 묶는다. 기존 계정 접속으로 Writer 인증·잘못된 source 거부 PASS를 만들지 않는다. ACL COMMIT 이후와 제한적 역전환 이후 실제 독립 카탈로그 readback을 동일 phase channel의 별도 1회 요청으로 검증한다. 원본 proof, ACL ownership, wall/monotonic deadline, root receipt를 일치시켜야 한다. 실제 설치/접속·독립 production catalog pin·세 가지 실측은 미수행으로 HOLD다.
+
+기존 531개 회귀 및 PASS/HOLD 이력은 유지한다. 안전조건 25+25+5, refresh 5초, 60초 total 및 timer 600초, MD06 우선권과 기존 운영 경로 hard gates를 유지한다. 새 시험은 모의 파일/세션/오류 주입만 사용한다. 실제 격리·운영 변경, 승인·토큰 발급/소비, KIS, MD08 활성화, 과거 증적 변경/삭제, 병합을 수행하지 않는다.

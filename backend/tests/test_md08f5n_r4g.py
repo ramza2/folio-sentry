@@ -240,7 +240,7 @@ class Checker(TestCase):
                      "clients":{k:{"user":"folio","address":"10.0.0."+str(i+5),"ssl":False}
                                 for i,k in enumerate(c.ROLES)}}
         self.rows={};self.closed=[]
-        self.admin=Mock();self.admin.autocommit=True
+        self.admin=Mock();self.admin.autocommit=True;self.admin.info.backend_pid=1
         def execute(sql,args=None):
             if sql==c.ADMIN_SQL:return Query(("123",1,True,"folio","folio",True,17))
             if sql==c.PEER_SQL:return Query(self.rows[args[0]])
@@ -251,7 +251,19 @@ class Checker(TestCase):
     @contextmanager
     def admin_open(self,end):
         self.assertEqual(end,self.end)
-        yield self.admin
+        try:yield self.admin
+        finally:self.closed.append(1)
+
+    def admin_observer(self,end):
+        self.assertEqual(end,self.end)
+        monitor=Mock();monitor.autocommit=True;monitor.info.backend_pid=10
+        def execute(sql,args=None):
+            if sql==c.ADMIN_SQL:return Query(("123",10,True,"folio","folio",True,17))
+            if sql==c.MONITOR_SQL:return Query((self.now-1.,))
+            if sql==c.ABSENT_SQL:return Query((args[0] in self.closed,))
+            raise AssertionError(sql)
+        monitor.execute.side_effect=execute
+        return monitor
 
     @contextmanager
     def service(self,role,end):
@@ -259,24 +271,24 @@ class Checker(TestCase):
         pid=c.ROLES.index(role)+2;born=time.time()
         addr=self.review["clients"][role]["address"]
         self.rows[pid]=(born,"folio",addr,False)
-        client=Mock();client.execute.return_value=Query((pid,born,"folio","folio",addr,False,True,"123"))
+        client=Mock();client.info.backend_pid=pid;client.execute.return_value=Query((pid,born,"folio","folio",addr,False,True,"123"))
         try:yield client
         finally:self.closed.append(pid)
 
     def test_open_close_and_verify_all(self):
-        with c._sessions(self.review,self.end,self.admin_open,self.service) as (admin,clients):
+        with c._sessions(self.review,self.end,self.admin_open,self.service,self.admin_observer) as (admin,clients):
             self.assertEqual(set(clients),set(c.ROLES))
             self.assertEqual(self.closed,[])
-        self.assertEqual(set(self.closed),{2,3,4})
+        self.assertEqual(set(self.closed),{1,2,3,4})
 
     def test_live_gate_blocks_open(self):
         with self.assertRaisesRegex(tx.Hold,"CHECKER_OFF"):
-            c.reviewed_connections(self.review,self.end,self.admin_open,self.service)
+            c.reviewed_connections(self.review,self.end,self.admin_open,self.service,self.admin_observer)
 
     def test_admin_autocommit_required(self):
         self.admin.autocommit=False
         with self.assertRaisesRegex(tx.Hold,"AUTOCOMMIT"):
-            with c._sessions(self.review,self.end,self.admin_open,self.service):pass
+            with c._sessions(self.review,self.end,self.admin_open,self.service,self.admin_observer):pass
 
     def test_residual_session_hold(self):
         orig=self.service
@@ -285,8 +297,8 @@ class Checker(TestCase):
             try:
                 with orig(role,end) as client:yield client
             finally:self.closed.clear()
-        with self.assertRaisesRegex(tx.Hold,"SESSION_REMAINS"):
-            with c._sessions(self.review,self.end,self.admin_open,residue):pass
+        with self.assertRaisesRegex(tx.Hold,"CHECKER_CLEANUP_HOLD"):
+            with c._sessions(self.review,self.end,self.admin_open,residue,self.admin_observer):pass
 
     def test_primary_not_promoted_on_cleanup_failure(self):
         orig=self.service
@@ -296,18 +308,18 @@ class Checker(TestCase):
                 with orig(role,end) as client:yield client
             finally:self.closed.clear()
         with self.assertRaisesRegex(tx.Hold,"PRIMARY_AND_CLEANUP"):
-            with c._sessions(self.review,self.end,self.admin_open,residue):raise ValueError("redacted")
+            with c._sessions(self.review,self.end,self.admin_open,residue,self.admin_observer):raise ValueError("redacted")
 
     def test_late_deadline(self):
         with self.assertRaises(tx.Hold):
-            with c._sessions(self.review,time.monotonic()-1,self.admin_open,self.service):pass
+            with c._sessions(self.review,time.monotonic()-1,self.admin_open,self.service,self.admin_observer):pass
 
     def test_wrong_peer_address(self):
         original=self.admin.execute.side_effect
         self.admin.execute.side_effect=lambda sql,args=None:Query((time.time(),"folio","10.0.0.99",False)) if sql==c.PEER_SQL else original(sql,args)
         with self.assertRaisesRegex(tx.Hold,"CHECKER_CLUSTER"):
-            with c._sessions(self.review,self.end,self.admin_open,self.service):pass
-        self.assertEqual(self.closed,[2])
+            with c._sessions(self.review,self.end,self.admin_open,self.service,self.admin_observer):pass
+        self.assertEqual(self.closed,[2,1])
 
     def test_catalog_actual_rows_not_prediction(self):
         rows=[("role",str(i),"metadata") for i in range(189)]
@@ -374,7 +386,7 @@ class ArchivedRun(TestCase):
 
     def check(self,pin=None):
         records=self.records()
-        return t.audit_records(self.candidate,records,expected_pin=pin or self.pin,review=self.review,
+        return t._audit_phase_records(self.candidate,records,expected_pin=pin or self.pin,review=self.review,
                                document=self.doc,bound=self.bound)
 
     def test_independent_archive_consistency_only(self):
