@@ -176,3 +176,13 @@ ACL install/inverse transaction seal로 결합한다. 원복은 검증된 변경
 HOLD한다. ACL COMMIT 직전 실제 파일 및 durable intent/ready/inverse 기록을
 재확인하고 미확정 상태에서는 transaction abort한다. 기존 승인 분리,
 600초/60초, 보호 경계와 과거 증적은 변경하지 않는다.
+
+### MD08C5-F5N-R4-E-R1 — 전체 기한 및 독립 pre-arm 결합
+
+[독립 pre-arm 계약](MD08C5F5N_R4E_R1_PREARM.md)은 기존 DB-only 전환에 전체
+forward/원복 SQL workload, 공통 wall/monotonic budget, root-pinned ACL·후보
+런타임·MD06 갱신 증적 및 실제 phase checker의 일회성 요청/영수증을 결합한다.
+기존 60초 freshness/600초 priority/25초 inverse reserve를 유지하면 현재
+27+15개의 5초 SQL 경로는 전체 예산을 충족하지 못한다. 실제 진입점은
+예약 또는 변경 전에 HOLD하며 기존 안전조건을 완화하지 않는다.
+지속 가능한 전체 기한 설계 및 독립 운영 증적 검토 이전까지 활성화는 OFF다.
