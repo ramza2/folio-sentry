@@ -267,6 +267,8 @@ class TransitionMachine:
             self.latest_snapshot = load_and_bind_linked_snapshot_for_worker(
                 projection_dir=self.paths.md06_ro,kis_shared_dir=self.paths.kis_shared,
                 now=datetime.now(timezone.utc),run_budget_seconds=90)
+            ready.verify_live_refresh(self.config,self.prearm_document,self.latest_snapshot,
+                self.paths.kis_shared,self.deadline_ready.bound["refresh_evidence"])
             # Do not allow ping or final checks to shift time outside the fresh window.
             self.budget = ready.final_window(self.prearm_document,self.latest_snapshot,
                 now=time.time(),mono=time.monotonic(),wall_end=end,
@@ -345,6 +347,9 @@ class TransitionMachine:
         require(snapshot_digest(snapshot) == self.review["projection"], "PROJECTION")
         if getattr(self, "prearm_document", None) is not None:
             prearm.verify_snapshot(self.prearm_document, snapshot, now=time.time())
+        if isinstance(getattr(self,"deadline_ready",None),ready.Checker):
+            ready.verify_live_refresh(self.config,self.prearm_document,snapshot,
+                self.paths.kis_shared,self.deadline_ready.bound["refresh_evidence"])
         # Read-only list; never invoke the gated worker Docker transport.
         for label in ("folio.md08.f5d", "foliosentry.md08c4b=oneshot"):
             listed = subprocess.run(["/usr/bin/docker", "--host", "unix:///var/run/docker.sock",
@@ -420,6 +425,15 @@ def _root_probe(review_sha, phase):
 
 
 def _root_record(path):
+    return _root_record_snapshot(path)[0]
+
+
+def root_record_identity(st):
+    return (st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid,
+            st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _root_record_snapshot(path):
     require(path.resolve(strict=True) == path, "DB_PROBE_ALIAS")
     for parent in path.parents:
         info = parent.lstat()
@@ -432,14 +446,11 @@ def _root_record(path):
                 and not info.st_mode & 0o022 and 0 < info.st_size <= 8192, "DB_PROBE_OWNER")
         raw = os.read(fd, 8193)
         after, current = os.fstat(fd), path.lstat()
-        def signature(st):
-            return (st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid,
-                    st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
-        require(len(raw) == info.st_size and signature(after) == signature(info)
-                == signature(current), "DB_PROBE_RACE")
+        require(len(raw) == info.st_size and root_record_identity(after) == root_record_identity(info)
+                == root_record_identity(current), "DB_PROBE_RACE")
         value = json.loads(raw)
         require(encode(value) == raw, "DB_PROBE_CANONICAL")
-        return value
+        return value, root_record_identity(info)
     finally:
         os.close(fd)
 
@@ -589,6 +600,10 @@ class TransitionSite(tx.ConfigFiles):
     def _prepare_publication(self, path, old, new, before, staged):
         self.machine.require_budget()
         self._owned_config().prepare(path.name, old, new, before, staged)
+        if isinstance(getattr(self.machine,"deadline_ready",None),ready.Checker):
+            _,self._publication_witness=authority.confirm(
+                self.machine,os.getpid(),self.machine.deadline_ready.pid,self._phase,return_seal=True)
+        self.machine.require_budget()
 
     def _record_publication(self, path, raw, info):
         # Record an already completed rename even if time ran out during fsync.
@@ -597,6 +612,19 @@ class TransitionSite(tx.ConfigFiles):
         self.machine.require_budget()
 
     def _before_publish(self):
+        if isinstance(getattr(self.machine,"deadline_ready",None),ready.Checker):
+            seal=getattr(self,"_publication_witness",None)
+            require(seal is not None,"DB_R5_PUBLICATION_WITNESS")
+            witness,identity,pins=seal
+            require(witness["phase"]==self._phase and
+                    witness["binding"]["review"]==self.machine.review_sha,
+                    "DB_R5_PUBLICATION_WITNESS")
+            # The full independent check preceded the final config CAS.
+            # Only the last witness identity check here, not a slow SQL or
+            # metadata inventory after checking the staged/current inodes.
+            authority.verify_publication_pins(pins)
+            authority.verify_witness_identity(self.machine.review_sha,self._phase,identity)
+            self._publication_witness=None
         self.machine.require_budget()
 
     def current(self):

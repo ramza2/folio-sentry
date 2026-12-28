@@ -150,12 +150,12 @@ class AuthorityTests(TestCase):
     def test_root_witness_must_match_parent_and_checker(self):
         record={"parent":{"pid":21},"checker_pid":22}
         with patch.object(a,"state",return_value=(record,10)),patch.object(a,"read_root",
-                return_value={"parent":{"pid":21},"checker_pid":23}):
+                return_value=({"parent":{"pid":21},"checker_pid":23},("synthetic",))):
             with self.assertRaisesRegex(tx.Hold,"DB_R3_ROOT_WITNESS"):
                 a.confirm(Mock(),21,22,"forward")
 
     def test_expired_witness_no_authority(self):
-        with patch.object(a,"state",return_value=({},0)),patch.object(a,"read_root",return_value={}):
+        with patch.object(a,"state",return_value=({},0)),patch.object(a,"read_root",return_value=({},("synthetic",))):
             with self.assertRaisesRegex(tx.Hold,"DB_R3_ROOT_WITNESS"):
                 a.confirm(Mock(),21,22,"forward")
 
@@ -424,7 +424,8 @@ class RootWitnessIntegrationTests(TestCase):
                            (p.BUDGET_RECORD,self.common),(d.PHASE_RECORDS["forward"],self.record)):
             ops.once(root/name,encode(value))
         self.addCleanup(patch.stopall)
-        patch.object(n.site,"_root_pin",side_effect=lambda path: SHA if path==n.ANCHOR else PIN).start()
+        patch.object(n.site,"_root_pin",side_effect=lambda path: SHA if path in (n.ANCHOR,r.REFRESH_ANCHOR) else PIN).start()
+        patch.object(a,"verify_witness_identity").start()
         patch.object(r,"load_timing",return_value=(PIN,{})).start()
         patch.object(r,"load_refresh",return_value=SHA).start()
         # Hosted CI and the local runner may have UID other than the production
@@ -451,7 +452,7 @@ class RootWitnessIntegrationTests(TestCase):
             self.assertGreater(left,0)
             self.assertEqual(witness["checker_pid"],os.getpid())
             self.assertEqual(witness["common_sha"],ops.digest(encode(self.common)))
-            with patch.object(a,"read_root",return_value=witness):
+            with patch.object(a,"read_root",return_value=(witness,("synthetic",))):
                 self.assertGreater(a.confirm(self.machine,os.getpid(),os.getpid(),"forward"),0)
 
     def test_old_root_witness_cannot_authorize_changed_common(self):
@@ -459,7 +460,7 @@ class RootWitnessIntegrationTests(TestCase):
             witness,_=self.witness()
             self.common["monotonic_end"]+=1
             (self.machine.root/p.BUDGET_RECORD).write_bytes(encode(self.common))
-            with patch.object(a,"read_root",return_value=witness),self.assertRaises(tx.Hold):
+            with patch.object(a,"read_root",return_value=(witness,("synthetic",))),self.assertRaises(tx.Hold):
                 a.confirm(self.machine,os.getpid(),os.getpid(),"forward")
 
     def test_pending_blocks_root_witness(self):

@@ -18,9 +18,9 @@ from . import md08_f5d_ops as ops, md08_f5d_site as site
 from .md08_f5d_evidence import encode
 from .md08_f5d_transition import Hold, require
 
-ANCHOR = Path("/etc/folio-sentry/f5n-db-r4-timing.sha256")
+ANCHOR = Path("/etc/folio-sentry/f5n-db-r5-timing.sha256")
 PURPOSE = "F5N_R2_INDEPENDENT_REAL_PATH_TIMING_V1"
-REFRESH_ANCHOR = Path("/etc/folio-sentry/f5n-db-r4-refresh.sha256")
+REFRESH_ANCHOR = Path("/etc/folio-sentry/f5n-db-r5-refresh.sha256")
 REFRESH_PURPOSE = "F5N_R2_INDEPENDENT_LINKED_REFRESH_V1"
 BINDINGS = ("runtime_tree","checker_tree","acl_program","candidate_history")
 PHASES = ("forward","inverse")
@@ -60,13 +60,13 @@ def load_timing(config, document):
     pin = site._root_pin(ANCHOR)
     if os.geteuid() == 0:
         from .md08_f5n_independent import _read_user
-        _, raw = _read_user(config/"r4-timing.json", 65536)
+        _, raw = _read_user(config/"r5-timing.json", 65536)
         require(ops.digest(raw) == pin, "DB_R2_TIMING_PIN")
     else:
-        raw = site.pinned(config/"r4-timing.json", pin)
+        raw = site.pinned(config/"r5-timing.json", pin)
     timing=validate_timing(raw,document)
     from .md08_f5n_measured import timing_source
-    timing_source(_read_pinned(config,"r4-timing-source.json",timing["source_receipt"]),timing)
+    timing_source(_read_pinned(config,"r5-timing-source.json",timing["source_receipt"]),timing)
     return pin,timing
 
 
@@ -111,17 +111,38 @@ def validate_refresh(raw, document):
 
 
 def load_refresh(config, document):
+    return load_refresh_evidence(config,document)[0]
+
+
+def load_refresh_evidence(config, document):
     pin = site._root_pin(REFRESH_ANCHOR)
     if os.geteuid() == 0:
         from .md08_f5n_independent import _read_user
-        _, raw = _read_user(config/"r4-refresh.json",65536)
+        _, raw = _read_user(config/"r5-refresh.json",65536)
         require(ops.digest(raw) == pin,"DB_R2_REFRESH_PIN")
     else:
-        raw = site.pinned(config/"r4-refresh.json",pin)
+        raw = site.pinned(config/"r5-refresh.json",pin)
     proof=validate_refresh(raw,document)
     from .md08_f5n_measured import refresh_source
-    refresh_source(_read_pinned(config,"r4-refresh-source.json",proof["source_receipt"]),proof)
-    return pin
+    link_digest=refresh_source(_read_pinned(config,"r5-refresh-source.json",proof["source_receipt"]),proof)
+    return pin,link_digest
+
+
+def verify_live_refresh(config,document,snapshot,kis_shared_dir,expected_pin):
+    """Do not modify the legacy snapshot digest; independently bind the
+    exact archived after-link bytes to the current stable live source.
+    """
+    from .md08_md06_ops_refresh import read_ops_link_source
+    pin,digest=load_refresh_evidence(config,document)
+    require(pin==expected_pin,"DB_R5_REFRESH_PIN_DRIFT")
+    link,raw=read_ops_link_source(kis_shared_dir)
+    require(link==snapshot.ops_link and link.written_at==snapshot.observation_written_at
+            and link.observation_written_at==snapshot.observation_written_at
+            and ops.digest(raw)==digest,"DB_R5_LIVE_LINK_DRIFT")
+    require(site._root_pin(REFRESH_ANCHOR)==pin and
+            read_ops_link_source(kis_shared_dir)==(link,raw) and
+            site._root_pin(REFRESH_ANCHOR)==pin,"DB_R5_LIVE_LINK_RACE")
+    return True
 
 
 def binding(review_sha, prearm_sha, document, timing_sha, refresh_sha):

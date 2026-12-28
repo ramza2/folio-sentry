@@ -145,6 +145,11 @@ def write_ops_link(
 
 
 def read_ops_link(kis_shared_dir: Path) -> OpsLink:
+    return read_ops_link_source(kis_shared_dir)[0]
+
+
+def read_ops_link_source(kis_shared_dir: Path) -> tuple[OpsLink, bytes]:
+    """Validated stable source bytes, also used by independent DB review."""
     path = _ops_link_path(Path(kis_shared_dir))
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -155,9 +160,17 @@ def read_ops_link(kis_shared_dir: Path) -> OpsLink:
         if not private_mode(info, stat.S_ISREG, 0o600) or info.st_nlink != 1:
             raise OpsRefreshError("MD08_C4A_OPS_LINK_PERMS_INVALID")
         raw = os.read(fd, MAX_LINK_BYTES + 1)
+        def signature(st):
+            return (st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid,
+                    st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        if (len(raw) != info.st_size or signature(info) != signature(os.fstat(fd))
+                or signature(info) != signature(path.lstat())):
+            raise OpsRefreshError("MD08_C4A_OPS_LINK_RACE")
+    except OSError as exc:
+        raise OpsRefreshError("MD08_C4A_OPS_LINK_INVALID") from exc
     finally:
         os.close(fd)
-    return parse_ops_link(raw)
+    return parse_ops_link(raw), raw
 
 
 def parse_ops_link(raw: bytes) -> OpsLink:

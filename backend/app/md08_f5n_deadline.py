@@ -1,4 +1,4 @@
-"""R4-E-R4 candidate: common monotonic/wall deadline, owned session and host reads.
+"""R4-E-R5 candidate: common monotonic/wall deadline, owned session and host reads.
 
 The live entry remains hard OFF until independent real-path timing/readiness
 evidence has been reviewed. No environment or CLI override exists.
@@ -234,6 +234,7 @@ class Session:
         self.failed = False
         self.request_end = None
         self.request_wall_end = None
+        self.backend_pid = None
 
     def remaining(self):
         left = self.budget()
@@ -265,7 +266,9 @@ class Session:
             _send(self.sock, request, self.remaining)
             reply = _recv(self.sock, self.remaining)
             require(type(reply) is dict and set(reply) == {"rows"}, "DB_R2_SQL_OUTCOME_UNCERTAIN")
-            return Result(reply["rows"])
+            result = Result(reply["rows"])
+            self.remaining()
+            return result
         except Exception as exc:
             self.failed = True
             raise Hold("DB_R2_SQL_OUTCOME_UNCERTAIN") from exc
@@ -347,25 +350,103 @@ def owned_admin(machine):
         child.close()
     session = Session(parent, process, machine.require_budget, bind_deadline=True)
     try:
-        session.call({"op":"ready"})
+        identity = session.call({"op":"ready"}).fetchall()
+        require(len(identity)==1 and len(identity[0])==1 and type(identity[0][0]) is int
+                and identity[0][0]>0,"DB_R5_BACKEND_IDENTITY")
+        session.backend_pid=identity[0][0]
         yield session
     except BaseException:
         session.failed = True
-        try:
-            session.close()
-        except Exception as cleanup:
-            # Unreaped child is a distinct unsafe condition; retain causal chain.
-            machine.session_unreaped = True
-            raise Hold("DB_R2_OWNED_SESSION_UNREAPED") from cleanup
+        finish_owned_session(machine,session)
         raise
     else:
-        try:
-            session.close()
-        except Hold:
-            machine.session_unreaped = True
-            raise
+        finish_owned_session(machine,session)
         require(not session.failed,"DB_R2_SESSION_CLEANUP")
 
+
+
+def cleanup_window(machine, *, wall=None, mono=None):
+    """One read-only absence check, within the existing 2s handoff.
+    Reserve process reap time; never borrow inverse or final time.
+    """
+    wall=time.time() if wall is None else wall
+    mono=time.monotonic() if mono is None else mono
+    budget=machine.budget
+    require(type(budget) is Deadline,"DB_R5_CLEANUP_WINDOW")
+    reserve=FINAL_SECONDS+(INVERSE_SECONDS if budget.phase=="forward" else 0)
+    ends=(min(wall+HANDOFF_SECONDS,budget.phase_wall_end+HANDOFF_SECONDS,
+              budget.wall_end-reserve)-REAP_SECONDS,
+          min(mono+HANDOFF_SECONDS,budget.phase_mono_end+HANDOFF_SECONDS,
+              budget.monotonic_end-reserve)-REAP_SECONDS)
+    require(ends[0]>wall and ends[1]>mono,"DB_R5_CLEANUP_WINDOW")
+    return ends
+
+
+def backend_absent(machine, pid):
+    """Separate bounded, read-only observation of the owned backend PID.
+    A lost ready receipt, reused PID, uncertain probe or unreaped worker
+    is HOLD. No server cancellation, termination, restart or retry.
+    """
+    require(LIVE_ENABLED and type(pid) is int and pid>0,"DB_R5_BACKEND_IDENTITY")
+    from . import md08_f5n_transition as n, md08_f5f_prepare as prep, md08_f5n_authority as a
+    from .md08_f5n_independent import _bounded_work
+    from .md08_f5d_evidence import encode, fingerprint
+    wall_end,mono_end=cleanup_window(machine)
+    parent=os.getpid()
+    identity=a.process_identity(parent)
+    locks=a.lock_snapshot(parent,a.lock_paths(machine.root,machine.paths))
+    def remaining():
+        left=min(wall_end-time.time(),mono_end-time.monotonic())
+        require(left>0,"DB_R5_CLEANUP_WINDOW")
+        return left
+    def guard():
+        remaining()
+        require(os.getppid()==parent and a.process_identity(parent)==identity
+                and a.lock_snapshot(parent,a.lock_paths(machine.root,machine.paths))==locks
+                and machine.load_review()==machine.review
+                and machine.load_prearm()==machine.prearm_document,"DB_R5_CLEANUP_TRUST")
+        remaining()
+    receipt=ops.digest(encode({"owned_backend":pid,"review":machine.review_sha,
+                               "generation":machine.review["sql_generation"],"absent":True}))
+    def probe():
+        import psycopg
+        guard()
+        # libpq allows only whole-second connect timeouts (minimum 2s).
+        # The owned worker and outer absolute window are the tighter cap.
+        with psycopg.connect(host=prep.admin_socket(),port=5432,user="folio",dbname="folio",
+                passfile="/dev/null",connect_timeout=2,autocommit=True,
+                options=startup_options(remaining)) as raw:
+            db=SQLBoundary(raw,remaining,guard)
+            require(raw.info.server_version//10000==17 and
+                    fingerprint(prep.sql_postmaster_generation(db,machine.review["cluster"]))==
+                    machine.review["sql_generation"],"DB_R5_CLEANUP_GENERATION")
+            # Even a recycled PID means HOLD. Never infer absence from a
+            # missing client process or query cancellation.
+            require(db.execute("SELECT NOT EXISTS(SELECT FROM pg_catalog.pg_stat_activity WHERE pid=%s)",
+                              (pid,)).fetchone()==(True,),"DB_R5_BACKEND_STILL_PRESENT")
+            guard()
+        remaining()
+        return receipt
+    require(_bounded_work(probe,wall_end,mono_end)==receipt,"DB_R5_BACKEND_ABSENCE")
+    remaining()
+    return True
+
+
+def finish_owned_session(machine,session):
+    try:
+        session.close()
+    except BaseException as cleanup:
+        machine.session_unreaped=True
+        raise Hold("DB_R2_OWNED_SESSION_UNREAPED") from cleanup
+    if session.failed:
+        # Reaping libpq is not proof that its server backend stopped.
+        # Preserve the original failure if the separate proof succeeds;
+        # otherwise do not admit inverse or further SQL.
+        try:
+            require(backend_absent(machine,session.backend_pid),"DB_R5_BACKEND_ABSENCE")
+        except BaseException as cleanup:
+            machine.session_unreaped=True
+            raise Hold("DB_R5_BACKEND_ABSENCE_UNPROVEN") from cleanup
 
 
 def allowed_sql():
@@ -652,19 +733,85 @@ def dispatch_timeout(remaining):
 
 
 def bounded_mutation(db, sql, args, remaining, guard, *, in_tx, before_dispatch=None):
-    # Internal fixed SQL only, never exposed as a parent request. A shorter
-    # timeout cannot expand SQL permissions; the parent still owns process reap.
-    guard()
-    millis=dispatch_timeout(remaining)
-    db.execute("SELECT pg_catalog.set_config('statement_timeout', %s, %s)",
-               (str(millis)+"ms",in_tx))
-    require(remaining()>=millis/1000+DISPATCH_MARGIN_SECONDS,"DB_R4_SQL_DISPATCH_DEADLINE")
-    require(db.execute("SELECT setting::int, unit FROM pg_catalog.pg_settings WHERE name='statement_timeout'").fetchone()
-            == (millis,"ms"),"DB_R4_SQL_TIMEOUT_READBACK")
-    guard()
-    if before_dispatch is not None:before_dispatch()
-    require(remaining()>=millis/1000+DISPATCH_MARGIN_SECONDS,"DB_R4_SQL_DISPATCH_DEADLINE")
-    return db.execute(sql,args)
+    """Compatibility adapter; never maintain a second raw dispatch path."""
+    boundary=SQLBoundary(db,remaining,guard)
+    boundary.in_tx=in_tx
+    return boundary.execute(sql,args,before_dispatch=before_dispatch)
+
+
+SET_TIMEOUT_SQL="SELECT pg_catalog.set_config('statement_timeout', %s, %s)"
+READ_TIMEOUT_SQL="SELECT setting::int, unit FROM pg_catalog.pg_settings WHERE name='statement_timeout'"
+LEGACY_LOCAL_TIMEOUT="SET LOCAL statement_timeout='5s'"
+
+
+def startup_options(remaining):
+    return OPTIONS.replace("statement_timeout=5000",
+                           "statement_timeout="+str(dispatch_timeout(remaining)),1)
+
+
+class SQLBoundary:
+    """Only raw driver boundary in the owned SQL child.
+    Every domain statement, including nested guard/readback, uses the same
+    absolute deadline. Fixed timeout control SQL is checked before/after
+    each call; the parent owns transport timeout and absence confirmation.
+    """
+    def __init__(self,raw,remaining,guard):
+        self.raw,self.remaining,self.guard=raw,remaining,guard
+        self.in_tx=False
+        self.timeout=None
+
+    def _cover(self,millis):
+        require(self.remaining()>=millis/1000+DISPATCH_MARGIN_SECONDS,
+                "DB_R4_SQL_DISPATCH_DEADLINE")
+
+    def _readback(self):
+        self._cover(self.timeout)
+        row=self.raw.execute(READ_TIMEOUT_SQL).fetchone()
+        require(row==(self.timeout,"ms"),"DB_R4_SQL_TIMEOUT_READBACK")
+        self._cover(self.timeout)
+
+    def _prepare(self):
+        self.guard()
+        millis=dispatch_timeout(self.remaining)
+        self.remaining()
+        self.raw.execute(SET_TIMEOUT_SQL,(str(millis)+"ms",self.in_tx))
+        self.timeout=millis
+        self._readback()
+        self.guard()
+        self._cover(self.timeout)
+
+    def execute(self,sql,args=None,*,guard=None,before_dispatch=None):
+        if sql=="BEGIN":
+            require(not self.in_tx,"DB_R5_SQL_TX")
+        elif sql=="COMMIT" or sql==LEGACY_LOCAL_TIMEOUT:
+            require(self.in_tx,"DB_R5_SQL_TX")
+        phase_guard=guard or self.guard
+        phase_guard()
+        self._prepare()
+        phase_guard()
+        if before_dispatch is not None:
+            # Guard SQL itself uses this same boundary and can only consume
+            # the remaining time. Its timeout may have tightened: verify
+            # its actual current setting rather than using a stale outer cap.
+            before_dispatch()
+            self._readback()
+            phase_guard()
+        self._cover(self.timeout)
+        if sql==LEGACY_LOCAL_TIMEOUT:
+            # The reviewed legacy 5s cap is a maximum, never reset an
+            # already shorter transaction/request cap to 5s.
+            require(self.in_tx and args is None,"DB_R5_LOCAL_TIMEOUT_SCOPE")
+            return None
+        result=self.raw.execute(sql,args)
+        self.remaining()
+        if sql=="BEGIN":
+            require(not self.in_tx,"DB_R5_SQL_TX")
+            self.in_tx=True
+        elif sql=="COMMIT":
+            require(self.in_tx,"DB_R5_SQL_TX")
+            self.in_tx=False
+            self.timeout=None
+        return result
 
 
 def verify_child_commit(program, advisory, phase_guard, verify_acl, remaining):
@@ -721,12 +868,20 @@ def _session_child(fd, review_sha, checker_fd=None):
             remaining()
             return phase
         parent_guard()
+        require(child_budget.receive(_recv(channel,remaining))=={"op":"ready"},"DB_R5_READY_FIRST")
+        parent_guard()
         with psycopg.connect(host=prep.admin_socket(), port=5432,user="folio",dbname="folio",
-                passfile="/dev/null",connect_timeout=min(3,max(1,int(remaining()))),
-                autocommit=True,options=OPTIONS) as db:
-            require(db.info.server_version//10000 == 17 and
+                passfile="/dev/null",connect_timeout=min(3,max(2,int(remaining()))),
+                autocommit=True,options=startup_options(remaining)) as raw:
+            db=SQLBoundary(raw,remaining,parent_guard)
+            require(raw.info.server_version//10000 == 17 and
                     fingerprint(prep.sql_postmaster_generation(db,machine.review["cluster"])) ==
                     machine.review["sql_generation"],"DB_R3_SQL_GENERATION")
+            identity=db.execute("SELECT pg_backend_pid()").fetchone()
+            require(type(identity) is tuple and len(identity)==1 and type(identity[0]) is int
+                    and identity[0]>0 and identity[0]==raw.info.backend_pid,"DB_R5_BACKEND_IDENTITY")
+            _send(channel,{"rows":[identity]},remaining)
+            child_budget.finish({"op":"ready"})
             statements = allowed_sql()
             program = SQLProgram()
             advisory = False
@@ -737,10 +892,9 @@ def _session_child(fd, review_sha, checker_fd=None):
                 remaining()
                 op = req.get("op")
                 rows = []
-                if req == {"op":"ready"}:
-                    pass
-                elif req == {"op":"close"}:
-                    db.close()
+                if req == {"op":"close"}:
+                    require(not program.in_tx and not db.in_tx,"DB_R5_CLOSE_TX")
+                    raw.close()
                     _send(channel,{"rows":[]},remaining)
                     return
                 elif req == {"op":"begin"}:
@@ -756,8 +910,7 @@ def _session_child(fd, review_sha, checker_fd=None):
                     def precommit():
                         verify_child_commit(program,advisory,phase_guard,
                             lambda phase:_acl_records(machine,db,phase,commit=True),remaining)
-                    bounded_mutation(db,"COMMIT",None,remaining,commit_guard,in_tx=True,
-                                     before_dispatch=precommit)
+                    db.execute("COMMIT",guard=commit_guard,before_dispatch=precommit)
                 else:
                     require(op == "execute" and set(req) == {"op","sql","args"}
                             and type(req["sql"]) is str, "DB_R2_SESSION_PROTOCOL")
@@ -799,12 +952,13 @@ def _session_child(fd, review_sha, checker_fd=None):
                     if mutation_phase is not None:
                         def mutation_guard():
                             require(phase_guard()==mutation_phase,"DB_R3_SQL_PHASE")
-                        result=bounded_mutation(db,sql,req["args"],remaining,mutation_guard,in_tx=program.in_tx,
-                                                before_dispatch=before_dispatch)
+                        result=db.execute(sql,req["args"],guard=mutation_guard,
+                                          before_dispatch=before_dispatch)
                     else:
                         result = db.execute(sql,req["args"])
-                    if result.description is not None:
+                    if result is not None and result.description is not None:
                         rows = result.fetchall()
+                    remaining()
                     if sql == "SELECT pg_try_advisory_xact_lock(80505)":
                         require(program.in_tx and rows == [(True,)],"DB_R3_SQL_ADVISORY")
                         advisory = True

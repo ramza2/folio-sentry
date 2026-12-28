@@ -1,4 +1,4 @@
-"""R4 consumes independently reviewed original time and linked snapshot bytes.
+"""R5 consumes independently reviewed original time and linked snapshot bytes.
 
 No sample collector, clock substitution, approval writer, or publisher.
 Root pins in the existing readiness documents transitively bind these bytes.
@@ -12,8 +12,8 @@ from . import md08_f5d_ops as ops, md08_f5n_deadline as d
 from .md08_f5d_evidence import encode
 from .md08_f5d_transition import require
 
-TIMING_PURPOSE = "F5N_R4_REAL_PATH_TIMELINES_V1"
-REFRESH_PURPOSE = "F5N_R4_LINKED_SNAPSHOT_SOURCE_V1"
+TIMING_PURPOSE = "F5N_R5_REAL_PATH_TIMELINES_V1"
+REFRESH_PURPOSE = "F5N_R5_LINKED_SNAPSHOT_SOURCE_V1"
 SCENARIOS = {"forward_verified","forward_timeout_inverse_verified","commit_uncertain_inverse_verified"}
 BINDINGS = ("runtime_tree","checker_tree","acl_program","candidate_history")
 CLOCK_PAIR_TOLERANCE_SECONDS = .05  # capture skew only; never added to phase limits
@@ -99,7 +99,7 @@ def _snapshot(capture):
     except OpsRefreshError:
         require(False,"DB_R3_REFRESH_LINK_BYTES")
     require(link.projection_generation_id==capture["linked_generation"] and
-            link.observation_written_at==timestamp and link.written_at>=timestamp,
+            link.observation_written_at==timestamp and link.written_at==timestamp,
             "DB_R3_REFRESH_LINK_BYTES")
     require(type(obs) is dict and obs.get("schema") == "MD08C3_MD06_OBS_FILE_V1"
             and "KR" in obs and "US" in obs and timestamp.tzinfo is not None
@@ -124,3 +124,4 @@ def refresh_source(raw, proof):
         require(_snapshot(capture)==proof[prefix+"projection"]
                 and capture["generation"]==proof[prefix+"generation"]
                 and capture["observation"]==proof[prefix+"observation"],"DB_R3_REFRESH_SOURCE_BINDING")
+    return ops.digest(source["after"]["link_raw"].encode())

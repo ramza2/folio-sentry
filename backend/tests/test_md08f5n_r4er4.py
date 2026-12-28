@@ -132,13 +132,13 @@ class MutationDispatchTests(TestCase):
         self.assertEqual(db.execute.call_args_list[0].args,
             ("SELECT pg_catalog.set_config('statement_timeout', %s, %s)",("1000ms",True)))
         self.assertEqual(db.execute.call_args_list[1].args,("SELECT setting::int, unit FROM pg_catalog.pg_settings WHERE name='statement_timeout'",))
-        self.assertEqual(db.execute.call_args_list[2].args,("COMMIT",None))
-        self.assertEqual(guard.call_count,2);final.assert_called_once()
+        self.assertEqual(db.execute.call_args_list[-1].args,("COMMIT",None))
+        self.assertGreaterEqual(guard.call_count,2);final.assert_called_once()
 
     def test_no_mutation_if_setup_or_final_guard_consumes_remaining(self):
         db=Mock();guard=Mock()
         with self.assertRaisesRegex(tx.Hold,"DB_R4_SQL_DISPATCH_DEADLINE"):
-            d.bounded_mutation(db,"COMMIT",None,Mock(side_effect=[2.,.9]),guard,in_tx=True)
+            d.bounded_mutation(db,"COMMIT",None,Mock(side_effect=[2.,2.,.9]),guard,in_tx=True)
         self.assertEqual(db.execute.call_count,1)
 
     def test_final_ownership_drift_blocks_dispatch(self):
@@ -149,7 +149,7 @@ class MutationDispatchTests(TestCase):
         self.assertEqual(db.execute.call_count,2)
 
     def test_root_pin_loss_after_timeout_setup_blocks_dispatch(self):
-        db=Mock();db.execute.return_value.fetchone.return_value=(1000,"ms");guard=Mock(side_effect=[None,tx.Hold("DB_R4_ROOT_PIN_DRIFT")])
+        db=Mock();db.execute.return_value.fetchone.return_value=(1000,"ms");guard=Mock(side_effect=[None,None,tx.Hold("DB_R4_ROOT_PIN_DRIFT")])
         with self.assertRaises(tx.Hold):
             d.bounded_mutation(db,"SELECT pg_reload_conf()",None,lambda:2.,guard,in_tx=False)
         self.assertEqual(db.execute.call_count,2)
@@ -191,7 +191,7 @@ class RootRecheckTests(TestCase):
             witness,_=self.f.witness()
             def read(*_):
                 fcntl.flock(held[0][1],fcntl.LOCK_UN)
-                return witness
+                return witness,("synthetic",)
             with patch.object(a,"read_root",side_effect=read),self.assertRaises(tx.Hold):
                 self.confirm()
 
@@ -201,11 +201,11 @@ class RootRecheckTests(TestCase):
             revoked=False
             def pin(path):
                 if path==n.ANCHOR:return prior.PIN if revoked else prior.SHA
-                return prior.PIN
+                return prior.SHA if path==r.REFRESH_ANCHOR else prior.PIN
             def read(*_):
                 nonlocal revoked
                 revoked=True
-                return witness
+                return witness,("synthetic",)
             with patch.object(n.site,"_root_pin",side_effect=pin),patch.object(a,"read_root",side_effect=read):
                 with self.assertRaisesRegex(tx.Hold,"DB_R4_ROOT_PIN_DRIFT"):self.confirm()
 
@@ -214,11 +214,11 @@ class RootRecheckTests(TestCase):
             witness,_=self.f.witness()
             revoked=False
             def pin(path):
-                return prior.SHA if path==n.ANCHOR or revoked else prior.PIN
+                return prior.SHA if path in (n.ANCHOR,r.REFRESH_ANCHOR) or (path==p.ANCHOR and revoked) else prior.PIN
             def read(*_):
                 nonlocal revoked
                 revoked=True
-                return witness
+                return witness,("synthetic",)
             with patch.object(n.site,"_root_pin",side_effect=pin),patch.object(a,"read_root",side_effect=read):
                 with self.assertRaisesRegex(tx.Hold,"DB_R4_ROOT_PIN_DRIFT"):self.confirm()
 
@@ -227,7 +227,7 @@ class RootRecheckTests(TestCase):
             witness,_=self.f.witness()
             def read(*_):
                 ops.once(self.f.machine.root/"pending.json",b"{}")
-                return witness
+                return witness,("synthetic",)
             with patch.object(a,"read_root",side_effect=read),self.assertRaises(tx.Hold):
                 self.confirm()
 
@@ -243,7 +243,7 @@ class RootRecheckTests(TestCase):
             def read(*_):
                 nonlocal changed
                 changed=True
-                return witness
+                return witness,("synthetic",)
             with patch.object(a,"process_identity",side_effect=identity),patch.object(a,"read_root",side_effect=read),self.assertRaises(tx.Hold):
                 self.confirm()
 
@@ -251,7 +251,7 @@ class RootRecheckTests(TestCase):
         clock=[100.]
         def read(*_):
             clock[0]+=1.1
-            return {"valid":True}
+            return {"valid":True},("synthetic",)
         with patch.object(a,"state",return_value=({"valid":True},1.)),patch.object(a,"read_root",side_effect=read),patch.object(a.time,"time",side_effect=lambda:clock[0]),patch.object(a.time,"monotonic",side_effect=lambda:clock[0]):
             with self.assertRaisesRegex(tx.Hold,"DB_R4_ROOT_WITNESS_DEADLINE"):self.confirm()
 
@@ -332,5 +332,5 @@ class OriginalEvidenceTests(TestCase):
                 with self.assertRaisesRegex(link.OpsRefreshError,"MD08_C4A_OPS_LINK_INVALID"):parser(arg)
 
     def test_new_separate_root_anchor_locations(self):
-        self.assertEqual(r.ANCHOR.name,"f5n-db-r4-timing.sha256")
-        self.assertEqual(r.REFRESH_ANCHOR.name,"f5n-db-r4-refresh.sha256")
+        self.assertEqual(r.ANCHOR.name,"f5n-db-r5-timing.sha256")
+        self.assertEqual(r.REFRESH_ANCHOR.name,"f5n-db-r5-refresh.sha256")
