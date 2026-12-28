@@ -1,0 +1,422 @@
+"""Passive, in-memory R7 execution measurement. Never issues a trusted pin.
+
+The only public result is UNREVIEWED_CAPTURE. The live transition entry still
+requires every existing root anchor and hard gate. No replay or lab override.
+"""
+from contextlib import contextmanager
+from contextvars import ContextVar
+from datetime import datetime, timezone
+import math
+import os
+import time
+
+from .md08_f5d_transition import Hold, require
+from .md08_f5d_evidence import encode
+from . import md08_f5d_ops as ops
+
+ACTIVE = ContextVar("f5n_r4g_trace", default=None)
+BINDINGS = ("runtime_tree", "checker_tree", "acl_program", "candidate_history")
+PURPOSE = "F5N_R4G_UNREVIEWED_CAPTURE_V1"
+TOLERANCE = .05
+
+
+def pair():
+    """Bound wall/monotonic sampling skew; never substitute an event time."""
+    first = time.monotonic()
+    wall = time.time()
+    last = time.monotonic()
+    require(all(math.isfinite(x) and x >= 0 for x in (first, wall, last))
+            and 0 <= last-first <= TOLERANCE, "R4G_CLOCK_PAIR")
+    return wall, (first+last)/2
+
+
+class Trace:
+    def __init__(self):
+        self.pid = os.getpid()
+        self.wall, self.mono = {}, {}
+        self.bindings = None
+        self.run = None
+        self.refresh_digest = None
+        self.refresh_pin = None
+        self.refresh_binding = None
+        self.published = False
+        self.invalid = False
+        self.phase = None
+        self.failure = None
+        self.open_sessions = set()
+        self.sessions = {"forward": 0, "inverse": 0}
+        self.outcome = None
+        self.final_receipts = None
+        self.finished = False
+
+    def _put(self, name, stamp=None):
+        require(not self.invalid and not self.finished and self.pid == os.getpid()
+                and name not in self.wall, "R4G_TRACE_STATE")
+        wall, mono = pair() if stamp is None else stamp
+        require(all(type(x) in (float, int) and math.isfinite(x) and x >= 0 for x in (wall, mono))
+                and (not self.wall or (wall >= next(reversed(self.wall.values()))
+                     and mono >= next(reversed(self.mono.values())))), "R4G_TRACE_ORDER")
+        self.wall[name], self.mono[name] = wall, mono
+
+    def refresh_clock(self):
+        """Call at the actual shared-clock selection, not at journal review."""
+        require(ACTIVE.get() is self and not self.wall, "R4G_REFRESH_ONCE")
+        self._put("refresh")
+        return datetime.fromtimestamp(self.wall["refresh"], timezone.utc)
+
+    def bind_refresh(self, before, after, document, proof, source):
+        """Only exact original linked snapshots; validate R7 source and proof.
+
+        The caller supplies already captured original bytes, not a clock.
+        This records candidate evidence only, never a readiness pin.
+        """
+        from . import md08_f5n_ready as ready, md08_f5n_measured as measured
+        require(ACTIVE.get() is self and not self.published and set(self.wall) == {"refresh"},
+                "R4G_REFRESH_STATE")
+        require(ready.validate_refresh(encode(proof), document) == proof
+                and ready.refresh_material(before, after, document, proof["source_receipt"]) == proof,
+                "R4G_REFRESH_PROOF")
+        digests = measured.refresh_source_digests(source, proof)
+        require(abs(datetime.fromisoformat(proof["observation"]).timestamp()-self.wall["refresh"]) <= .000001,
+                "R4G_REFRESH_CLOCK")
+        self.refresh_digest = ops.digest(source)
+        self.refresh_pin = ops.digest(encode(proof))
+        self.refresh_binding = {k: document[k] for k in ("projection", "md06_generation",
+            "md06_observation", "md06_refresh_receipt", "md06_previous_projection")}
+        self.published = True
+        return digests
+
+    def reserved(self, machine):
+        from . import md08_f5n_deadline as d
+        budget = machine.budget
+        require(self.published and set(self.wall) == {"refresh"} and type(budget) is d.Deadline
+                and budget.phase == "forward" and ops.hex64(machine.review_sha),
+                "R4G_RESERVE_STATE")
+        doc = machine.prearm_document
+        require(self.refresh_binding == {k: doc[k] for k in ("projection", "md06_generation",
+                    "md06_observation", "md06_refresh_receipt", "md06_previous_projection")}
+                and machine.deadline_ready.bound["refresh_evidence"] == self.refresh_pin,
+                "R4G_RESERVE_REFRESH_PIN")
+        self.bindings = {k: doc[k] for k in BINDINGS}
+        require(all(ops.hex64(v) for v in self.bindings.values()), "R4G_TRACE_BINDINGS")
+        # These are the exact absolute clock inputs of Deadline.reserve, not
+        # a new measurement taken after durable reservation or a backdated guess.
+        self._put("reserved", (budget.wall_end-55, budget.monotonic_end-55))
+        require(abs(datetime.fromisoformat(doc["md06_observation"]).timestamp()-self.wall["refresh"]) <= .000001,
+                "R4G_RESERVE_REFRESH")
+        self.run, self.phase = machine.review_sha, "forward"
+        self.sessions["forward"] += len(self.open_sessions)
+
+    def session_open(self, session):
+        require(id(session) not in self.open_sessions, "R4G_SESSION_REPLAY")
+        self.open_sessions.add(id(session))
+        if self.phase is not None:
+            self.sessions[self.phase] += 1
+
+    def session_closed(self, session):
+        require(id(session) in self.open_sessions, "R4G_SESSION_ID")
+        self.open_sessions.remove(id(session))
+
+    def session_failure(self, session, commit_dispatched, timeout):
+        if self.phase == "forward" and id(session) in self.open_sessions:
+            require(self.failure is None, "R4G_MULTIPLE_FAILURES")
+            self.failure = (pair(), "COMMIT_UNCERTAIN" if commit_dispatched else
+                            "TIMEOUT" if timeout else "OTHER")
+
+    def forward_end(self, machine, code=None):
+        require(self.phase == "forward" and not self.open_sessions
+                and not getattr(machine, "session_unreaped", False), "R4G_FORWARD_CLEANUP")
+        if code is not None and self.failure is not None and code == "DB_R2_SQL_OUTCOME_UNCERTAIN":
+            self._put("forward_work_end", self.failure[0])
+        else:
+            self._put("forward_work_end")
+        self._put("forward_closed")
+
+    def inverse_start(self, machine, stamp):
+        require(self.phase == "forward" and "forward_closed" in self.wall
+                and not self.open_sessions and machine.budget.phase == "inverse",
+                "R4G_INVERSE_STATE")
+        self._put("inverse_started", stamp)
+        self.phase = "inverse"
+
+    def inverse_end(self, machine):
+        require(self.phase == "inverse" and not self.open_sessions
+                and not getattr(machine, "session_unreaped", False), "R4G_INVERSE_CLEANUP")
+        # Conservative: successful inverse work includes last admin close.
+        self._put("inverse_work_end")
+        self._put("inverse_closed")
+
+    def complete(self, machine, outcome):
+        from . import md08_f5n_deadline as d, md08_f5n_transition as n
+        require(not self.open_sessions and not getattr(machine, "session_unreaped", False)
+                and self.run == machine.review_sha and not os.path.lexists(machine.root/d.LATE_RECORD),
+                "R4G_FINAL_STATE")
+        result = ops.read(machine.root/n.RESULT)
+        final = ops.read(machine.root/d.FINAL_RECORD)
+        import json
+        rec, obs = json.loads(result), json.loads(final)
+        require(rec["status"] == "HOLD" and rec["candidate_status"] == outcome.status
+                and rec["candidate_code"] == outcome.code and rec["review_sha"] == self.run
+                and rec["production_admission"] == "HOLD" and obs["review_sha"] == self.run
+                and obs["result_sha"] == ops.digest(result)
+                and obs["candidate_status"] == outcome.status and obs["production_admission"] == "HOLD",
+                "R4G_FINAL_RECEIPT")
+        machine.budget.final_guard()
+        self._put("final")
+        self.outcome = outcome
+        self.final_receipts = {"result": ops.digest(result), "observation": ops.digest(final)}
+        self.finished = True
+
+    def candidate(self):
+        """No ready-schema output or root publication, even on success."""
+        from . import md08_f5n_measured as measured
+        require(self.finished and not self.invalid and self.pid == os.getpid()
+                and self.sessions["forward"] > 0,
+                "R4G_TRACE_INCOMPLETE")
+        if self.outcome.status == "PASS_DB_TRANSITION_ONLY" and self.outcome.inverse == "NOT_REQUIRED":
+            require(self.failure is None and self.phase == "forward", "R4G_SCENARIO")
+            scenario = "forward_verified"
+        else:
+            require(self.outcome.status == "HOLD" and self.outcome.stage == "FORWARD"
+                    and self.outcome.code == "DB_R2_SQL_OUTCOME_UNCERTAIN"
+                    and self.outcome.inverse == "VERIFIED" and self.failure is not None
+                    and self.phase == "inverse" and self.sessions["inverse"] > 0, "R4G_SCENARIO")
+            scenario = {"TIMEOUT": "forward_timeout_inverse_verified",
+                        "COMMIT_UNCERTAIN": "commit_uncertain_inverse_verified"}.get(self.failure[1])
+            require(scenario is not None, "R4G_SCENARIO")
+        names = tuple(k for k in measured.EVENTS if scenario != "forward_verified" or not k.startswith("inverse"))
+        require(tuple(self.wall) == tuple(self.mono) == names, "R4G_TRACE_EVENTS")
+        return {"purpose": PURPOSE, "scope": "UNREVIEWED_CAPTURE", "production_admission": "HOLD",
+                "run": self.run, "scenario": scenario, "wall": dict(self.wall), "mono": dict(self.mono),
+                "bindings": dict(self.bindings), "refresh_source": self.refresh_digest,
+                "final_receipts": dict(self.final_receipts), "sessions": dict(self.sessions)}
+
+
+@contextmanager
+def collect():
+    """One in-process trace. Does not invoke or permit any live operation."""
+    require(ACTIVE.get() is None, "R4G_TRACE_NESTED")
+    trace = Trace()
+    token = ACTIVE.set(trace)
+    try:
+        yield trace
+    except BaseException:
+        trace.invalid = True
+        raise
+    finally:
+        ACTIVE.reset(token)
+
+
+def note(event, *args):
+    """Passive hook: recorder failure invalidates evidence, not recovery.
+
+    No callbacks, caller-provided clocks, disk I/O (except final readback),
+    retries or gate bypass. Without an explicit trace it is a no-op.
+    """
+    trace = ACTIVE.get()
+    if trace is None or trace.invalid:
+        return
+    try:
+        require(trace.pid == os.getpid(), "R4G_TRACE_PROCESS")
+        getattr(trace, event)(*args)
+    except Exception:
+        trace.invalid = True
+
+
+def review_candidates(candidates, document):
+    """Review independent captures for coverage and exact R7 bounds.
+
+    It deliberately returns only a HOLD-scoped digest and statistics. The
+    independent authority must establish actual path provenance separately.
+    """
+    from . import md08_f5n_measured as m, md08_f5n_ready as ready, md08_f5n_deadline as d
+    require(type(candidates) is list and 3 <= len(candidates) <= 100,
+            "R4G_SAMPLE_COUNT")
+    bound = {k: document[k] for k in BINDINGS}
+    require(all(ops.hex64(v) for v in bound.values()), "R4G_TRACE_BINDINGS")
+    samples = []
+    receipts, refreshes = set(), set()
+    for c in candidates:
+        require(type(c) is dict and set(c) == {"purpose", "scope", "production_admission",
+                "run", "scenario", "wall", "mono", "bindings", "refresh_source", "final_receipts", "sessions"}
+                and c["purpose"] == PURPOSE and c["scope"] == "UNREVIEWED_CAPTURE"
+                and c["production_admission"] == "HOLD" and c["bindings"] == bound
+                and ops.hex64(c["refresh_source"]) and c["refresh_source"] not in refreshes
+                and type(c["final_receipts"]) is dict and set(c["final_receipts"]) == {"result", "observation"}
+                and all(ops.hex64(x) and x not in receipts for x in c["final_receipts"].values())
+                and len(set(c["final_receipts"].values())) == 2
+                and type(c["sessions"]) is dict and set(c["sessions"]) == {"forward", "inverse"}
+                and type(c["sessions"]["forward"]) is int and c["sessions"]["forward"] > 0
+                and type(c["sessions"]["inverse"]) is int
+                and (c["sessions"]["inverse"] == 0 if c["scenario"] == "forward_verified"
+                     else c["sessions"]["inverse"] > 0), "R4G_SAMPLE_BINDING")
+        refreshes.add(c["refresh_source"])
+        receipts.update(c["final_receipts"].values())
+        samples.append({k: c[k] for k in ("run", "scenario", "wall", "mono")})
+    # Reuse the R7 validator internally. Never export the transient validation
+    # representation or use it to satisfy an anchor or readiness gate.
+    source = encode({"purpose": m.TIMING_PURPOSE, "scope": "REAL_REVIEWED_COMPLETE_PATH",
+                     "samples": samples, **bound})
+    summary = {"purpose": ready.PURPOSE, "scope": "REAL_REVIEWED_COMPLETE_PATH",
+               "source_receipt": ops.digest(source), "sample_count": len(samples),
+               "forward": d.FORWARD_SECONDS, "inverse": d.INVERSE_SECONDS,
+               "final": d.FINAL_SECONDS, "refresh_to_reserve": d.ARM_AGE_SECONDS, **bound}
+    ready.validate_timing(encode(summary), document)
+    m.timing_source(source, summary)
+    maxima = dict.fromkeys(("forward", "inverse", "final", "refresh_to_reserve"), 0.)
+    for sample in samples:
+        for clock in ("wall", "mono"):
+            e = sample[clock]
+            final_start = e.get("inverse_closed", e["forward_closed"])
+            values = {"forward": e.get("inverse_started", e["forward_closed"])-e["reserved"],
+                      "inverse": e["inverse_closed"]-e["inverse_started"] if "inverse_started" in e else 0.,
+                      "final": e["final"]-final_start, "refresh_to_reserve": e["reserved"]-e["refresh"]}
+            maxima = {k: max(maxima[k], v) for k, v in values.items()}
+    return {"purpose": "F5N_R4G_CAPTURE_REVIEW_V1", "scope": "UNREVIEWED_CAPTURE",
+            "candidate_digest": ops.digest(encode(candidates)), "sample_count": len(samples),
+            "maxima": maxima, "independent_provenance": "REQUIRED",
+            "production_admission": "HOLD"}
+
+
+def audit_records(candidate, records, *, expected_pin, review, document, bound):
+    """Cross-check separately archived original execution records, no issuance.
+
+    The expected bundle digest must be independently reviewed outside the
+    measured process; this function cannot establish its provenance. A
+    successful review is still not a timing anchor or authorization.
+    """
+    import json
+    from . import md08_f5n_transition as n, md08_f5n_deadline as d, md08_f5n_prearm as p
+    from . import md08_f5n_ready as ready
+    run = candidate["run"]
+    inverse = candidate["scenario"] != "forward_verified"
+    phases = ("forward", "inverse") if inverse else ("forward",)
+    required = {n.ATTEMPT, n.FORWARD, n.RESULT, d.FINAL_RECORD, p.BUDGET_RECORD}
+    if inverse:
+        required.add(n.INVERSE)
+    for phase in phases:
+        required.update((d.PHASE_RECORDS[phase], p.REQUEST_NAMES[phase],
+                         phase+".root-proof", phase+".root-witness"))
+    require(type(records) is dict and set(records) == required and all(type(v) is bytes
+            and 0 < len(v) <= 65536 for v in records.values()), "R4G_RECORD_SET")
+    require(ops.hex64(expected_pin) and expected_pin == ops.digest(encode(
+        {k: ops.digest(v) for k, v in records.items()})), "R4G_RECORD_PIN")
+    values = {k: json.loads(v) for k, v in records.items()}
+    require(all(encode(v) == records[k] for k, v in values.items()), "R4G_RECORD_CANONICAL")
+    require(candidate["purpose"] == PURPOSE and candidate["scope"] == "UNREVIEWED_CAPTURE"
+            and candidate["production_admission"] == "HOLD"
+            and candidate["bindings"] == {k: document[k] for k in BINDINGS}
+            and ops.digest(encode(review)) == run == bound["review"]
+            and ops.digest(encode(document)) == bound["prearm"]
+            and ready.binding(run, bound["prearm"], document, bound["timing"],
+                              bound["refresh_evidence"]) == bound, "R4G_RECORD_BINDING")
+    require(values[n.ATTEMPT] == {"purpose": n.PURPOSE, "review_sha": run,
+            "approval": review["approval"], "production_admission": "HOLD"}
+            and values[n.FORWARD] == {"review_sha": run, "phase": "forward"}
+            and (not inverse or values[n.INVERSE] == {"review_sha": run, "phase": "inverse"}),
+            "R4G_RECORD_RESERVATION")
+    common, result, observation = (values[k] for k in (p.BUDGET_RECORD, n.RESULT, d.FINAL_RECORD))
+    wall, mono = candidate["wall"], candidate["mono"]
+    require(common["wall_end"] == wall["reserved"]+55 and common["monotonic_end"] == mono["reserved"]+55
+            and datetime.fromisoformat(document["md06_observation"]).timestamp()-wall["refresh"] <= .000001
+            and wall["refresh"]-datetime.fromisoformat(document["md06_observation"]).timestamp() <= .000001,
+            "R4G_RECORD_COMMON")
+    require(candidate["final_receipts"] == {"result": ops.digest(records[n.RESULT]),
+            "observation": ops.digest(records[d.FINAL_RECORD])}
+            and observation["result_sha"] == ops.digest(records[n.RESULT])
+            and observation["review_sha"] == result["review_sha"] == run
+            and result["purpose"] == n.PURPOSE and result["status"] == "HOLD"
+            and result["code"] == "DB_R2_FINAL_CONFIRMATION_PENDING"
+            and result["production_admission"] == observation["production_admission"] == "HOLD"
+            and result["candidate_status"] == observation["candidate_status"] ==
+                ("HOLD" if inverse else "PASS_DB_TRANSITION_ONLY")
+            and result["candidate_code"] == ("DB_R2_SQL_OUTCOME_UNCERTAIN" if inverse else "NONE")
+            and result["inverse"] == ("VERIFIED" if inverse else "NOT_REQUIRED")
+            and result["stage"] == ("FORWARD" if inverse else "POSTCHECK"),
+            "R4G_RECORD_RESULT")
+    for clock, end, final_end, seen in (
+            ("wall", "wall_end", "final_wall_end", "observed_wall"),
+            ("mono", "monotonic_end", "final_monotonic_end", "observed_monotonic")):
+        e = candidate[clock]
+        require(observation[end] <= common[end]
+                and e.get("inverse_closed", e["forward_closed"]) <= observation[seen] <= e["final"]
+                < observation[final_end] <= observation[end], "R4G_RECORD_FINAL_TIME")
+    witness_ids = []
+    for phase in phases:
+        record, req, proof, witness = (values[k] for k in (d.PHASE_RECORDS[phase],
+            p.REQUEST_NAMES[phase], phase+".root-proof", phase+".root-witness"))
+        start = "reserved" if phase == "forward" else "inverse_started"
+        p.verify_budget_record(common, req, run, bound["prearm"], document)
+        require(record["binding"] == bound and record["phase"] == phase
+                and record["wall_end"] <= common["wall_end"] and record["mono_end"] <= common["monotonic_end"]
+                and wall[start] <= req["phase_started"] <= req["requested"] <= proof["started"] <= proof["observed"]
+                <= wall[phase+"_work_end"] and proof["observed"] < req["expires"] <= min(record["phase_wall_end"], req["requested"]+p.PROBE_SECONDS)
+                and wall[start] < record["phase_wall_end"] <= min(wall[start]+23, record["wall_end"]-(32 if phase=="forward" else 7))
+                and mono[start] < req["phase_monotonic_end"] <= record["phase_mono_end"]
+                <= min(mono[start]+23, record["mono_end"]-(32 if phase=="forward" else 7))
+                and proof["request_sha"] == ops.digest(records[p.REQUEST_NAMES[phase]]),
+                "R4G_RECORD_PHASE")
+        # Historical wall window is checked with actual receipt time. Monotonic
+        # request expiration is checked against the archived phase cap above;
+        # never reconstruct a hypothetical observed monotonic timestamp.
+        n.verify_receipt(proof, review, run, phase, req["generation"], req["hba"], req["reload"],
+                         req["phase_started"], proof["observed"])
+        require(req["review_sha"] == run and req["phase"] == phase and req["purpose"] == p.PURPOSE
+                and req["challenge"] == review["forward_challenge" if phase == "forward" else "rollback_challenge"]
+                and witness["purpose"] == "F5N_R3_ROOT_PHASE_WITNESS" and witness["binding"] == bound
+                and witness["phase"] == phase and witness["production_admission"] == "HOLD"
+                and witness["checker_pid"] == record["checker_pid"] == witness["checker"]["pid"]
+                and witness["common_sha"] == ops.digest(records[p.BUDGET_RECORD])
+                and witness["phase_sha"] == ops.digest(records[d.PHASE_RECORDS[phase]])
+                and len(witness["locks"]) == 3 and len({tuple(x) for x in witness["locks"]}) == 3,
+                "R4G_RECORD_WITNESS")
+        witness_ids.append((witness["parent"], witness["checker"], witness["locks"]))
+    require(all(x == witness_ids[0] for x in witness_ids), "R4G_RECORD_WITNESS_DRIFT")
+    return {"scope": "INDEPENDENT_RECORD_CONSISTENCY_NOT_AUTHORIZATION",
+            "bundle_sha256": expected_pin, "run": run,
+            "fault_provenance": "INDEPENDENT_WITNESS_REQUIRED", "production_admission": "HOLD"}
+
+
+def _review_package(bundles, historical_r2):
+    """Integrate independent original-source and run-record checks in memory.
+
+    historical_r2 must be the separate stable re-read (review_r2()), not the
+    console receipt. All data remains HOLD; no root anchor writer exists.
+    """
+    from . import md08_f5n_r4g_history as history, md08_f5n_ready as ready
+    from . import md08_f5n_measured as m, md08_f5n_prearm as prearm
+    require(historical_r2 == {"journal_sha256": history.PIN, "source_commit": history.SOURCE_COMMIT,
+            "current_sha256": history.CURRENT, "production_admission": "HOLD",
+            "scope": "HISTORICAL_PREPARATION_ONLY", "timing_evidence": False,
+            "refresh_evidence": False}, "R4G_HISTORY_BINDING")
+    require(type(bundles) is list and 3 <= len(bundles) <= 100, "R4G_SAMPLE_COUNT")
+    candidates, verified = [], []
+    for b in bundles:
+        require(type(b) is dict and set(b) == {"candidate","records","expected_pin","review",
+                "document","bound","refresh_proof","refresh_source","catalog_evidence","refresh_receipt"},
+                "R4G_PACKAGE_FIELDS")
+        candidate, doc, review, bound = (b[k] for k in ("candidate","document","review","bound"))
+        prearm.validate_prearm(doc, review, candidate["run"])
+        proof = ready.validate_refresh(b["refresh_proof"], doc)
+        require(ops.digest(b["refresh_proof"]) == bound["refresh_evidence"]
+                and ops.digest(b["refresh_source"]) == candidate["refresh_source"] == proof["source_receipt"]
+                and ops.digest(b["catalog_evidence"]) == doc["catalog_evidence"]
+                and ops.digest(b["refresh_receipt"]) == doc["md06_refresh_receipt"],
+                "R4G_PACKAGE_SOURCE_PIN")
+        prearm.validate_catalog_evidence(b["catalog_evidence"], doc)
+        prearm.validate_md06_refresh_receipt(b["refresh_receipt"], doc)
+        m.refresh_source_digests(b["refresh_source"], proof)
+        verified.append(audit_records(candidate, b["records"], expected_pin=b["expected_pin"],
+                                      review=review, document=doc, bound=bound))
+        candidates.append(candidate)
+    timing = review_candidates(candidates, bundles[0]["document"])
+    require(len({v["bundle_sha256"] for v in verified}) == len(verified), "R4G_PACKAGE_REPLAY")
+    return {"scope": "INDEPENDENT_REVIEW_CANDIDATE_ONLY", "history": history.PIN,
+            "timing": timing, "record_pins": [v["bundle_sha256"] for v in verified],
+            "root_publication": "NOT_AUTHORIZED", "production_admission": "HOLD"}
+
+
+def review_package(bundles):
+    """Fixed historical pin must be independently re-read, not passed in."""
+    from .md08_f5n_r4g_history import review_r2
+    return _review_package(bundles, review_r2())

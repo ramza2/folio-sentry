@@ -25,6 +25,7 @@ from . import md08_f5n_safety as safety
 from . import md08_f5n_ownership as ownership
 from . import md08_f5n_prearm as prearm
 from . import md08_f5n_deadline as r2, md08_f5n_ready as ready, md08_f5n_authority as authority
+from .md08_f5n_r4g_trace import note as timing_note
 
 PURPOSE = "MD08_F5N_DB_TRANSITION_ONLY"
 ANCHOR = Path("/etc/folio-sentry/f5n-db-transition.sha256")
@@ -296,7 +297,12 @@ class TransitionMachine:
     def select_inverse(self):
         require(self.budget is not None, "DB_BUDGET_STATE")
         require(getattr(self,"session_unreaped",False) is not True,"DB_R2_OWNED_SESSION_UNREAPED")
-        self.budget.inverse()
+        if isinstance(self.budget, r2.Deadline):
+            wall, mono = time.time(), time.monotonic()
+            self.budget.inverse(wall=wall, monotonic=mono)
+            timing_note("inverse_start", self, (wall, mono))
+        else:
+            self.budget.inverse()
         self.require_budget()
         if isinstance(self.budget,r2.Deadline):
             ops.once(self.root/r2.PHASE_RECORDS["inverse"],encode(r2.phase_record(
@@ -1147,6 +1153,7 @@ def execute_once(machine, boundary):
             nonlocal reserved
             require(not reserved and machine.quiet(), "DB_RESERVATION")
             machine.arm_budget()
+            timing_note("reserved", machine)
             machine.reserve_budget_record()
             # O_EXCL + fsync before the first possible DB/config mutation.
             ops.once(machine.root/ATTEMPT, encode({"purpose": PURPOSE,
@@ -1167,6 +1174,7 @@ def execute_once(machine, boundary):
             boundary.install(plan)
         except Exception as exc:
             code = error_code(exc)
+            timing_note("forward_end", machine, code)
             if boundary.mutation_started is not True:
                 outcome = Outcome("HOLD", "FORWARD", code, "NOT_STARTED")
             else:
@@ -1177,11 +1185,13 @@ def execute_once(machine, boundary):
                                                           "phase": "inverse"}))
                     inverse = boundary.inverse(plan)
                     require(inverse in ("VERIFIED", "NO_MUTATION_VERIFIED"), "DB_INVERSE_RESULT")
+                    timing_note("inverse_end", machine)
                 except Exception as inverse_error:
                     outcome = Outcome("HOLD", "FORWARD", code, "HOLD_"+error_code(inverse_error))
                 else:
                     outcome = Outcome("HOLD", "FORWARD", code, inverse)
         else:
+            timing_note("forward_end", machine)
             outcome = Outcome("PASS_DB_TRANSITION_ONLY", "POSTCHECK", "NONE", "NOT_REQUIRED")
         finally:
             boundary._phase = None
@@ -1239,8 +1249,10 @@ def apply_reviewed(review_sha):
         require(r2.LIVE_ENABLED,"DB_R2_LIVE_OFF")
         machine.deadline_ready = ready.connect_checker(machine)
         try:
-            return execute_once(machine, TransitionSite(machine))
+            outcome = execute_once(machine, TransitionSite(machine))
         finally:
             machine.deadline_ready.close()
+        timing_note("complete", machine, outcome)
+        return outcome
     except Exception as exc:
         raise tx.Hold(error_code(exc)) from None

@@ -1,0 +1,27 @@
+# MD08C5-F5N-R4-G — 실제 시간 수집 및 독립 실행 증적 검토 (OFF)
+
+## 기준과 범위
+
+- main `3fa5cccf5c35899936c6e4641e4eca729cd34723`, PR #113 R7. 운영 Git/이미지는 별도 기준선 그대로 둔다.
+- F5N-R4-F-R2 실제 준비 PASS, 31개 집중 회귀, 기존 2,226 CI / 473 집중 회귀 및 과거 PASS/HOLD를 재사용한다. R2 저널 `eb1d0c72d83f1c21d9e284116265f246c51d327e356dcef0c58d52b9c473c4be`는 최초 실행 영수증에서 확정한 기대 pin이며, **이번 개발 환경에서 MiniPC 원본을 재읽었다는 뜻이 아니다.**
+- 기존 24개 복구 원본 및 별도 아카이브, F5B 삭제 로그의 역사적 attestation 의미를 변경하지 않는다. 새 저널에 기록할 때도 이전 원본을 덮어쓰지 않는다.
+- R2의 old snapshot은 legacy publication clock 차이가 있었으므로 R7의 정상 before/after 전체 증적이 아니다. R2에서 현재 정합성을 회복한 세대를 이후 별도 승인된 fresh refresh의 후보 before로만 사용한다.
+
+## 구현
+
+1. `md08_f5n_r4g_history.review_r2()`: 고정 MiniPC 경로와 pin에 대해 NOFOLLOW/NOATIME/dirfd 기반 원본 4개 JSON·6개 archive 파일, 2개 디렉터리의 정확한 전체 metadata/bytes를 재확인한다. R2 원래 digest 직렬화, 교환 6회/원복 0회, prior six inode/bytes, current six digest, PASS와 운영 HOLD 분리를 확인한다. inode 교환의 ctime만 역사적 의도와 달라질 수 있다. 새 증적을 생성하지 않는다.
+2. `md08_f5n_r4g_trace.collect()`: 별도 승인된 실행의 **수동 활성화된 수집 context**. 공유 clock 선택 시 `refresh_clock()`를 호출하고 실제 refresh의 R7 원본 before/after와 proof를 `bind_refresh()`로 결합한다. reserve 시 실제 Deadline의 55초 absolute end에서 정확한 입력 clock을 역산하고, root-pinned refresh proof/세대가 다른 경우 수집을 무효화한다. 기존 precheck/attempt/authority/SQL 경계를 변경하지 않는다.
+3. 실제 `execute_once`/owned Session/limited inverse/최종 checker 종료 경계에 passive hook을 둔다. query 실패 시 cleanup **이전** 시각, 소유 세션 종료 후 phase closed, 실제 inverse budget 선택 및 최종 result/observation readback을 수집한다. 완전히 전송된 COMMIT 후 응답 미확정과 일반 timeout을 구분하며 partial COMMIT send는 어느 쪽 PASS로도 승격하지 않는다. 작업 완료가 cleanup 후라면 보수적으로 그 시간까지 포함한다. 미회수 session, late record, clock skew, 불완전 결과, 다른 refresh pin은 수집 HOLD다. 수집 실패가 운영 원복을 차단하지 않는다.
+4. `review_candidates()`, `audit_records()`, `review_package()`: 세 경로(forward verified, cutoff timeout+inverse verified, COMMIT uncertain+inverse verified), 동일 실행 내 양쪽 clock, 23초 work/25초 handoff 포함, inverse 23/25초, final 5초, refresh→reserve 5초, 총 55/60초, 고유 run/refresh/receipt, 독립적으로 pin한 원본 record의 digest/authority witness/phase receipt/current generation을 검증한다. 실제로 측정한 시간이 없거나 원본이 미비하면 HOLD. 이는 **일관성 검사**이며 제공자가 실제 경로를 수행했다는 독립 검토를 대신하지 않는다. 내부 R7 schema 검증에 사용한 자료를 root timing/source pin으로 출력하거나 발행하지 않는다.
+5. `md08_f5n_r4g_checker.reviewed_connections()`: 향후 별도 검토된 root checker 모듈의 `connect(deadline)`에서 호출할 adapter. 기존 계정/세션 context manager만 사용하고 새 DSN·비밀번호·자격 발행·listener 설치 기능은 없다. root 및 live gate가 우선이다. admin autocommit+RO, backend·MD06·backup별 실제 서버측 PID/start/user/source/TLS·cluster 일치와 새 세션, 3개 소유 세션 종료 및 서버 잔류 여부를 동일 절대 기한에 검증한다. root checker의 기존 bounded worker가 driver blocking을 제한한다. 원복 실패와 최초 실패의 구분, 무재시도, 서버측 강제종료 금지를 유지한다.
+6. `catalog_observation()`은 별도 승인된 read-only admin에서 실제 카탈로그와 loaded generation을 전후 대조한다(기존 baseline 189행 포함). `peer_observation()`은 이미 인증된 기존 folio 서비스의 실제 PostgreSQL 인지 주소를 두 독립 연결에서 비교한다. Writer는 NOLOGIN 상태이며 기존 서비스 접속 또는 SSLRequest를 Writer 인증/잘못된 source deny로 오인하지 않는다. 설치/원복 예상 digest는 실측 pin이 아니다.
+
+## 별도 승인 후 남은 실행 준비
+
+이번 PR은 코드/시험만 제공한다. **운영 경로의 hard OFF, root 리뷰 pin, timing/refresh anchor, 일회성 DB 승인, MD08 운영 승인 모두 유지한다.** 기존 `apply_reviewed()`는 먼저 독립 timing pin을 요구하므로 그 경로를 최초 실측의 우회 수단으로 사용할 수 없다. 최초 세 경로 실측은 별도의 승인과 production-address/PGDATA/Secret으로부터 분리된 실제 검증 runtime/connector 마련, root 독립 관찰 및 원본 보관 절차가 필요하다. 현재 PR은 그 환경을 생성·기동하거나 hard gate를 우회하는 별도 launcher를 제공하지 않는다. 실제 측정 증적이 없다는 HOLD를 제거하지 않는다.
+
+- 동일 출처 runtime/checker를 구축하고 tree, executable, ACL SQL, candidate history pin을 독립 검토한다.
+- 실제 격리 실행은 이번 승인에서 금지. 기존 리허설과 R2 준비 소요시간을 새 R7 완전 경로 시간 pin으로 사용하지 않는다.
+- 다음 승인에서 기존 서비스의 read-only 인증 접속, 실제 relay/비교 source, 독립 checker 연결 및 종료 실측을 검토한다. Writer LOGIN 및 신규 자격은 별도 MD08 승인 없이는 금지.
+- 재검토된 실제 installed/inverse 카탈로그, 독립 root phase proof, 3개 실제 시간 sample, 새 coherent MD06 before/after, root 준비 경로가 모두 갖추어져야 별도 DB 전환 판단 가능. 600초 타이머, MD06 우선권, 3개 락, 기존 HBA/TLS/ACL 소유권·PGDATA·Secret 보호, 원복 공통 기한 모두 유지.
+- 실제 운영 변경·격리 PG17·신규 토큰·KIS·승인 소비·MD08 활성화 없음. 자동 재시도/PR 병합 없음.

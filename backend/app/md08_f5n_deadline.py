@@ -250,6 +250,8 @@ class Session:
         wall,mono=time.time(),time.monotonic()
         self.request_end = mono+SQL_MILLISECONDS/1000
         self.request_wall_end = wall+SQL_MILLISECONDS/1000
+        original_op = request.get("op")
+        dispatched = False
         try:
             if self.bind_deadline:
                 # Separate phase, transaction and per-call absolute caps.
@@ -264,12 +266,18 @@ class Session:
                 request={"request":request,"phase_end":phase,"transaction_end":tx_end,
                          "request_end":effective}
             _send(self.sock, request, self.remaining)
+            dispatched = True
             reply = _recv(self.sock, self.remaining)
             require(type(reply) is dict and set(reply) == {"rows"}, "DB_R2_SQL_OUTCOME_UNCERTAIN")
             result = Result(reply["rows"])
             self.remaining()
             return result
         except Exception as exc:
+            from .md08_f5n_r4g_trace import note
+            note("session_failure", self, original_op == "commit" and dispatched,
+                 original_op != "commit" and (isinstance(exc, TimeoutError) or
+                    (isinstance(exc, Hold) and str(exc) in
+                    ("DB_PHASE_DEADLINE", "DB_R2_TRANSACTION_DEADLINE"))))
             self.failed = True
             raise Hold("DB_R2_SQL_OUTCOME_UNCERTAIN") from exc
         finally:
@@ -349,6 +357,8 @@ def owned_admin(machine):
     finally:
         child.close()
     session = Session(parent, process, machine.require_budget, bind_deadline=True)
+    from .md08_f5n_r4g_trace import note
+    note("session_open", session)
     try:
         identity = session.call({"op":"ready"}).fetchall()
         require(len(identity)==1 and len(identity[0])==1 and type(identity[0][0]) is int
@@ -358,9 +368,11 @@ def owned_admin(machine):
     except BaseException:
         session.failed = True
         finish_owned_session(machine,session)
+        note("session_closed", session)
         raise
     else:
         finish_owned_session(machine,session)
+        note("session_closed", session)
         require(not session.failed,"DB_R2_SESSION_CLEANUP")
 
 

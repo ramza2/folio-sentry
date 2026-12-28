@@ -232,3 +232,8 @@ Ops Link를 동일한 감시 범위로 결합한다. Quiet/arm 및 설정 교체
 마지막 원본 identity 검사, kernel lock 소유권 검사 및 큐 확인을 유지한다.
 기존 기한과 원복 소유권을 변경하지 않으며 실측 및 독립 검토 전까지
 gate OFF / admission HOLD를 유지한다.
+
+### MD08C5-F5N-R4-G 독립 실행 증적 (OFF)
+- R4-F-R2 준비 저널의 원본 pin/6개 교환·보존과 실제 R7 timing/refresh 증적을 엄격히 분리한다.
+- 실제 실행 경계 passive timing capture, 별도 검토용 record/proof 검증, 독립 RO 서비스 세션의 소유 PID 및 종료 확인을 추가한다. 출력은 unreviewed/consistency-only HOLD 후보이며 root pin, Writer LOGIN, approval 또는 운영 실행 경로를 발행하지 않는다.
+- 상세: [R4-G 독립 시간·접속 검증](MD08C5F5N_R4G_INDEPENDENT_MEASUREMENT.md).
