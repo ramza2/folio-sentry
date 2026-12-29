@@ -48,3 +48,15 @@
 - D04-R1: 기존 계정 전용 root connector와 고정 독립 monitor protocol, server-observed 주소 digest/cluster/loaded generation/PID/시간 결합을 추가했다. 실제 접속은 독립 root pin 및 LIVE_ENABLED 등 기존 gate 뒤에만 있다. 별도 monitor 소켓과 기존 비밀파일의 설치/발급은 하지 않으며 동일 호스트에서 비교 송신 주소 확보를 가정하지 않는다. 두 실제 주소의 PG 관측이 다르면 HOLD, Writer 로그인/차단 성공으로 승격하지 않는다. 실제 접속 및 root 배치는 별도 검토 필요.
 
 집중 검증: 기존 580 + 신규 34 = 614 PASS (offline mock/파일/worker fault injection). 기존 테스트 파일 변경 없음. 실제 PG17/Docker·운영 변경·KIS·토큰/승인 발급/소비·MD08 활성화·과거 증적 변경/삭제·PR 병합 없음. **이 단계는 일부 경계 개발이며 운영/격리 실측 완료나 병합 가능 판정이 아니다.**
+
+## R4-G-R3 — 독립 Monitor 및 실행 경계 보완 (Draft, 실측 HOLD)
+
+기준 R2 HEAD `9d611a1a70a5c0ae3a2d1c2527200e6faa49b81c`. 기존 614개 시험과 PASS/HOLD 이력은 보존한다.
+
+- D01-R2 (부분 보완): 외부 임의 provider 로딩을 고정된 repository lab module과 source/tree pin으로 대체한다. 별도 namespace/manifest/실행 예약 아래 고정 PG17 socket, 실제 cluster/generation 검증, bounded write admin, ACL forward/COMMIT 직전 검사 및 소유 객체·독립 XID 확인 이후 inverse SQL primitive를 추가했다. 전체 config/HBA/TLS publication, 실제 peer context, MD06 six-source refresh와 공유 transition engine의 연결은 아직 미완료다. `LAB_EXECUTION_READY=False` 및 `build()`의 명시적 HOLD를 유지하고 partial mutation 또는 실측 receipt 승격을 금지한다.
+- D02-R3 (부분 보완): 별도 isolated prearm/catalog scope, 전체 archive 원본 refresh proof/source, catalog evidence와 MD06 review receipt, 세 가지 고유 scenario와 capture digest를 결합한다. lost COMMIT ACK observation의 monitor PID는 실제 session bundle의 monitor PID와 같아야 한다. 이전 실행의 completion filename만으로 새 예약을 허용하지 않고 별도 root-pinned terminal closure를 요구한다. 실제 독립 archive 봉인/발행과 실제 PG XID witness의 end-to-end 연결은 미완료이며 발행하지 않는다.
+- D03-R2 (경계 보완): 공통 요청 wall/monotonic cutoff 내 journal 준비, 별도 work, reaped worker 이후 independent absence verification/receipt fsync 및 ACK를 분리하고 reaping 여유를 예약한다. worker FD allowlist 및 parent-death guard, Monitor 고정 SQL/nonce/request digest/peer PID·start·boot/generation, per-request cutoff, terminal monitor backend 부재 receipt 경로를 추가한다. late/malformed ACK, 불명확한 EOF, 미확정 ledger/worker/monitor는 fail closed. 정상 완료한 phase 또는 forward 완료 후 사용하지 않은 inverse의 clean EOF만 허용한다. 확인된 worker 실패만 inverse 통로를 유지한다. **실제 Monitor supervisor 설치/수명/최종 관찰자의 세션 부재 및 전체 startup·filesystem I/O·실제 operation/reap/ACK 기한은 아직 실환경에서 보증되지 않았다.** code budget은 측정값이 아니다.
+- D04-R2: root coordinator는 strict bounded Monitor proxy만 수용하고 별도 worker를 통한 실제 owned session PID 부재 검증을 요구한다. 최초 오류/cleanup 오류를 구분하며 원본 ledger 부재, fsync 실패나 잔류 PID는 원복 안전성 불확실 HOLD로 처리한다. 독립 Monitor 문제를 실제 접속 또는 catalog PASS로 승격하지 않는다.
+- D05: JSON map insertion order와 무관하게 backend → MD06 → backup 순서로 사전 지정된 role을 처리한다.
+
+새 코드의 운영/격리 hard gate는 OFF. 25+25+5, refresh 5초, total 60초, 타이머 600초, MD06 우선권, 승인/재실행 차단, PGDATA/Secret 및 과거 증적 보존은 변경하지 않는다. 실제 DB/Docker/접속/재실행·운영 변경·KIS·승인/토큰 발급/소비·MD08 활성화·병합은 수행하지 않았다. 현 단계는 **부분 개발**, 실제 전체 기한과 독립 증적 보장을 입증하기 전 병합/운영 전환 HOLD다.

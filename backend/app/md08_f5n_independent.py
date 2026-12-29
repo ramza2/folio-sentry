@@ -277,7 +277,7 @@ def _bounded_checker(connect, review, review_sha, phase, request):
             require(reaped, "DB_R2_CHECKER_UNREAPED")
 
 
-def _bounded_work(work, expires, mono_end):
+def _bounded_work(work, expires, mono_end, *, return_value=False, keep_fds=(), hard_end=None):
     """Bound the ENTIRE independent phase operation (including readback and
     publication), not just connector I/O. A single owned worker; no nested
     process, no automatic restart. Never return a late digest.
@@ -292,7 +292,14 @@ def _bounded_work(work, expires, mono_end):
         require(left>0,"DB_R2_CHECKER_DEADLINE")
         return left
     remaining()
+    # Strict callers reserve reaping before the absolute hard deadline.
+    if hard_end is not None:
+        require(expires <= hard_end[0]-.02 and mono_end <= hard_end[1]-.02,
+                "R4G_REAP_RESERVE")
+    require(type(keep_fds) is tuple and all(type(fd) is int and fd>2 for fd in keep_fds),
+            "R4G_WORKER_FDS")
     parent,child=socket.socketpair()
+    owner_pid=os.getpid()
     try:
         pid=os.fork()
     except BaseException:
@@ -301,14 +308,19 @@ def _bounded_work(work, expires, mono_end):
     if pid==0:
         try:
             parent.close()
+            if hard_end is not None:
+                import ctypes
+                libc=ctypes.CDLL(None,use_errno=True)
+                require(libc.prctl(1,signal.SIGKILL,0,0,0)==0 and os.getppid()==owner_pid,
+                        "R4G_WORKER_PARENT_DEATH")
             keep=child.fileno()
             for value in os.listdir("/proc/self/fd"):
                 number=int(value)
-                if number>2 and number!=keep:
+                if number>2 and number!=keep and number not in keep_fds:
                     try:os.close(number)
                     except OSError:pass
             digest=work()
-            require(ops.hex64(digest),"DB_R2_CHECKER_OUTCOME")
+            require(return_value or ops.hex64(digest),"DB_R2_CHECKER_OUTCOME")
             d._send(child,{"receipt":digest},remaining)
         except BaseException as exc:
             try:
@@ -339,7 +351,7 @@ def _bounded_work(work, expires, mono_end):
                         raise transition.tx.Hold(result["failure"])
                 require(os.WIFEXITED(status) and os.WEXITSTATUS(status)==0
                         and type(result) is dict and set(result)=={"receipt"}
-                        and ops.hex64(result["receipt"]),"DB_R3_CHECKER_WORKER")
+                        and (return_value or ops.hex64(result["receipt"])),"DB_R3_CHECKER_WORKER")
                 remaining()
                 return result["receipt"]
             time.sleep(min(.01,remaining()))
@@ -350,12 +362,15 @@ def _bounded_work(work, expires, mono_end):
                 try:os.kill(pid,signal.SIGKILL)
                 except ProcessLookupError:pass
                 end=time.monotonic()+d.REAP_SECONDS
-                while time.monotonic()<end:
+                if hard_end is not None:end=min(end,hard_end[1])
+                while time.monotonic()<end and (hard_end is None or time.time()<hard_end[0]):
                     done,_=os.waitpid(pid,os.WNOHANG)
                     if done:
                         reaped=True
                         break
-                    time.sleep(.01)
+                    left=end-time.monotonic()
+                    if hard_end is not None:left=min(left,hard_end[0]-time.time())
+                    if left>0:time.sleep(min(.01,left))
             except OSError:
                 require(False,"DB_R2_CHECKER_UNREAPED")
             require(reaped,"DB_R2_CHECKER_UNREAPED")
@@ -376,7 +391,7 @@ def serve_reviewed_r2(review_sha, connect, listener, *, open_service=None, admin
     # connect now opens one local RO admin; all role openers and the separate
     # absence observer must reside in the same independently pinned checker tree.
     from . import md08_f5n_r4g_checker as check
-    from .md08_f5n_r4g_connect import Connections, MonitorClient
+    from .md08_f5n_r4g_connect import Connections, BoundedMonitorClient
     concrete = type(getattr(connect,"__self__",None)) is Connections
     if concrete:
         adapter=connect.__self__
@@ -536,7 +551,7 @@ def serve_reviewed_r2(review_sha, connect, listener, *, open_service=None, admin
     # Never use its inherited driver fd in a forked child.
     monitor=admin_observer(end)
     try:
-        require(type(monitor) is MonitorClient,"R4G_CHECKER_BOUNDED_MONITOR_REQUIRED")
+        require(type(monitor) is BoundedMonitorClient,"R4G_CHECKER_BOUNDED_MONITOR_REQUIRED")
         monitor_pid=check._driver_pid(monitor)
         require(check._admin(monitor,review,remaining)==monitor_pid,"R4G_CHECKER_MONITOR")
     except BaseException:
@@ -547,10 +562,8 @@ def serve_reviewed_r2(review_sha, connect, listener, *, open_service=None, admin
         nonlocal sequence
         sequence+=1
         # Root proof directory, separate from user-controlled watchdog.
-        monitor.tighten(mono_end,wall_end)
-        ledger=sessions.Ledger(path.parent/("r4g-"+review_sha+"-sessions-"+str(sequence)),
-                               review_sha,review["cluster"],phase,operation)
-        return sessions.guarded_work(ledger,monitor,review,work,wall_end,mono_end,_bounded_work)
+        return sessions.bounded_scoped_work(path.parent/("r4g-"+review_sha+"-sessions-"+str(sequence)),
+                        review_sha,review,phase,operation,monitor,work,wall_end,mono_end,_bounded_work)
     channels = {}
     try:
         for phase in ready.PHASES:
@@ -559,6 +572,8 @@ def serve_reviewed_r2(review_sha, connect, listener, *, open_service=None, admin
             channels[phase] = channel
             require(prearm._sig(info) == prearm._sig(path.lstat()),"DB_R2_CHECKER_SOCKET_DRIFT")
         ready.serve_channels(channels,bound,authorize,publish,remaining=remaining,run=_bounded_work,catalog=catalog,run_scoped=owned_work)
+        monitor.finish()
+        remaining()
     finally:
         for channel in channels.values(): channel.close()
         monitor.close()

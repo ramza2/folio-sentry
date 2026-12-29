@@ -114,7 +114,7 @@ def _sessions(review, end, open_admin, open_service, admin_observer, *, peers=Fa
         return _remaining(end, wall_end)
     begun = time.time()
     require(not (peers and catalog_only),"R4G_CHECKER_SCOPE")
-    specs = {} if catalog_only else dict(review["clients"])
+    specs = {} if catalog_only else {role: review["clients"][role] for role in ROLES}
     if peers:
         specs.update(relay={"user": "folio", "address": review["source"], "ssl": False},
                      comparison={"user": "folio", "address": _comparison(review), "ssl": False})

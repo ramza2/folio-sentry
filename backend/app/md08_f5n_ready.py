@@ -364,7 +364,21 @@ def serve_channels(channels, bound, authorize, publish, *, remaining, run, catal
             sock = active.get(phase)
             if sock is None or sock not in readable:
                 continue
+            scoped_verified = False
             try:
+                if run_scoped is not None:
+                    # Distinguish clean frame-boundary EOF from a truncated
+                    # length/body. Only completed or unused inverse streams
+                    # may close normally; ambiguous work never enables inverse.
+                    import socket
+                    sock.settimeout(bounded(1.)())
+                    if not sock.recv(1,socket.MSG_PEEK):
+                        require(ready_count[phase]==2 and
+                            (phase in catalog_used or (phase=="inverse" and
+                             phase not in authorized and "forward" in catalog_used)),
+                            "R4G_CHECKER_INCOMPLETE_CLOSE")
+                        active.pop(phase).close()
+                        continue
                 request = deadline._recv(sock,bounded(1.))
                 if request == {"op":"ready","binding":bound,"phase":phase}:
                     require(ready_count[phase] < 2 and not authorized,"DB_R2_CHECKER_BINDING")
@@ -401,11 +415,26 @@ def serve_channels(channels, bound, authorize, publish, *, remaining, run, catal
                             "DB_R2_CHECKER_PHASE")
                     used.add(phase)
                     digest = execute(lambda:publish(phase,request["request"],parent_pid))
+                scoped_verified = True
                 require(ops.hex64(digest),"DB_R2_CHECKER_OUTCOME")
-                deadline._send(sock,{"op":op,"phase":phase,"request":request["request"],"receipt":digest},bounded(.2))
+                ack = bounded(.2)
+                def ack_remaining():
+                    left=min(ack(),expires-time.time(),mono_end-time.monotonic())
+                    require(left>0,"R4G_CHECKER_ACK_DEADLINE")
+                    return left
+                deadline._send(sock,{"op":op,"phase":phase,"request":request["request"],"receipt":digest},ack_remaining)
             except Exception as exc:
                 # Never send an ambiguous late frame on the inverse stream.
                 active.pop(phase).close()
-                if isinstance(exc,Hold) and str(exc) in ("DB_R2_CHECKER_UNREAPED",
+                if run_scoped is not None:
+                    from .md08_f5n_r4g_sessions import VerifiedWorkFailure
+                    # Only a positively verified, reaped failed phase can leave
+                    # the inverse route available. Lost/late ACK, invalid frames,
+                    # ledger faults and unknown monitor state invalidate both.
+                    if scoped_verified or not isinstance(exc,VerifiedWorkFailure):
+                        for other in active.values():other.close()
+                        active.clear()
+                        raise
+                elif isinstance(exc,Hold) and str(exc) in ("DB_R2_CHECKER_UNREAPED",
                         "R4G_CHECKER_SESSIONS_UNRESOLVED"):
                     raise

@@ -639,10 +639,10 @@ def _strict_records(candidate, records, *, review, document, bound, independent=
         require(n.ACL_READY in records and records[n.ACL_COMMIT]==records[n.ACL_READY],
                 "R4G_ARCHIVE_ACL_COMMIT")
     if independent:
-        verify_session_bundle(values["session-ledger-bundle.json"],candidate,values,review)
+        monitor_pid=verify_session_bundle(values["session-ledger-bundle.json"],candidate,values,review)
     if independent and scenario=="commit_uncertain_inverse_verified":
         verify_commit_observation(values["pg-commit-observation.json"], candidate, values[n.ACL_INTENT],
-                                  values["forward.root-proof"], review)
+                                  values["forward.root-proof"], review, monitor_pid=monitor_pid)
     if n.ACL_INVERSE in records:
         require(inverse and n.ACL_READY in records and values[n.ACL_INVERSE]==
                 {"ready":values[n.ACL_READY],"review_sha":run,"phase":"acl-inverse"},
@@ -670,7 +670,7 @@ def audit_archive(candidate, archive, *, expected_pin, review, document, bound):
             "scope":"COMPLETE_ARCHIVE_CONSISTENCY_NOT_AUTHORIZATION"}
 
 
-def verify_commit_observation(observation, candidate, intent, proof, review):
+def verify_commit_observation(observation, candidate, intent, proof, review, *, monitor_pid=None):
     """An IPC write is never a DB dispatch witness. Only an independently
     observed committed XID on the same cluster before inverse may certify
     this particular lost-ack sample. All other outcomes remain HOLD.
@@ -684,6 +684,7 @@ def verify_commit_observation(observation, candidate, intent, proof, review):
             and o["intent_sha"]==ops.digest(encode(intent))
             and o["xid"]==xid8(intent["xid"]) and o["status"]=="committed"
             and type(o["monitor_pid"]) is int and o["monitor_pid"]>0
+            and (monitor_pid is None or o["monitor_pid"]==monitor_pid)
             and o["monitor_pid"] not in {proof["peer_observation"]["observed"][k]
                                         for k in ("admin_pid","relay_pid","comparison_pid")}
             and all(type(o[k]) in (int,float) and math.isfinite(o[k])
@@ -710,7 +711,9 @@ def audit_validation_archive(archive, *, expected_pin, review, document, bound):
     records,pin=_read_complete_archive(path,0)
     require(ops.hex64(expected_pin) and pin==expected_pin,"R4G_ARCHIVE_PIN")
     required={"validation-manifest.json","validation-reservation.json","validation-complete.json",
-              "validation-capture.json","validation-inventory.json"}
+              "validation-capture.json","validation-inventory.json",
+              "validation-refresh-proof.json","validation-refresh-source.json",
+              "validation-catalog-evidence.json","validation-md06-refresh.json"}
     require(required<=set(records) and "validation-hold.json" not in records,"R4G_VALIDATION_ARCHIVE_RECORDS")
     values={k:json.loads(records[k]) for k in required}
     require(all(encode(values[k])==records[k] for k in required),"R4G_VALIDATION_ARCHIVE_CANONICAL")
@@ -724,7 +727,19 @@ def audit_validation_archive(archive, *, expected_pin, review, document, bound):
     candidate=capture["candidate"]
     run=bound["review"]
     v.validate_manifest(manifest,manifest["timer_checked"])
-    prearm.validate_prearm(document,review,bound["review"])
+    _validation_prearm(document,review,bound["review"])
+    from . import md08_f5n_ready as ready, md08_f5n_measured as measured
+    proof_raw=records["validation-refresh-proof.json"]
+    proof=ready.validate_refresh(proof_raw,document)
+    source_raw=records["validation-refresh-source.json"]
+    require(bound==validation_binding(review,document,proof_raw)
+            and ops.digest(source_raw)==candidate["refresh_source"]==proof["source_receipt"]
+            and ops.digest(records["validation-catalog-evidence.json"])==document["catalog_evidence"]
+            and ops.digest(records["validation-md06-refresh.json"])==document["md06_refresh_receipt"],
+            "R4G_VALIDATION_SOURCE_PIN")
+    _validation_catalog(records["validation-catalog-evidence.json"],document)
+    prearm.validate_md06_refresh_receipt(records["validation-md06-refresh.json"],document)
+    measured.refresh_source_digests(source_raw,proof)
     manifest_sha=ops.digest(records["validation-manifest.json"])
     require(review["approval"] is None and manifest["run"]==run==candidate["run"]
             and manifest["cluster"]==review["cluster"]
@@ -733,7 +748,8 @@ def audit_validation_archive(archive, *, expected_pin, review, document, bound):
             and capture=={"purpose":v.PURPOSE,"scope":"ISOLATED_VALIDATION_CANDIDATE_ONLY",
                 "run":run,"candidate":candidate,"fault":capture["fault"],"manifest_sha":manifest_sha,
                 "production_admission":"HOLD"} and records["capture.json"]==encode(candidate)
-            and json.loads(records["fault.json"])["event"]==capture["fault"]
+            and capture["fault"]=={"scope":"UNREVIEWED_FAULT_CAPTURE","run":run,
+                "fault":json.loads(records["fault.json"])["event"],"production_admission":"HOLD"}
             and manifest["timer_checked"]<=candidate["wall"]["refresh"]
             and candidate["wall"]["final"]<manifest["expires"]
             and manifest["timer_due"]-candidate["wall"]["final"]>=600,
@@ -749,7 +765,8 @@ def audit_validation_archive(archive, *, expected_pin, review, document, bound):
     result=_audit_phase_records(candidate,core,expected_pin=core_pin,review=review,
                                 document=document,bound=bound,validation=manifest)
     return {**result,"scope":"ISOLATED_VALIDATION_ARCHIVE_CONSISTENCY_ONLY",
-            "bundle_sha256":pin,"production_admission":"HOLD"}
+            "bundle_sha256":pin,"candidate_sha256":ops.digest(encode(candidate)),
+            "production_admission":"HOLD"}
 
 
 def verify_session_bundle(bundle,candidate,values,review):
@@ -809,3 +826,86 @@ def verify_session_bundle(bundle,candidate,values,review):
             require([pids[k] for k in ("admin","relay","comparison")]==
                     [peer[k] for k in ("admin_pid","relay_pid","comparison_pid")],"R4G_SESSION_BUNDLE_PEER")
     require(seen==expected,"R4G_SESSION_BUNDLE_MISSING")
+    return monitor
+
+
+def validation_binding(review, document, refresh_proof):
+    """Separate timing *binding*, not a production timing receipt or anchor."""
+    from . import md08_f5n_ready as ready, md08_f5n_r4g_validation as validation
+    require(review["approval"] is None,"R4G_VALIDATION_RECORD_SCOPE")
+    run=ops.digest(encode(review))
+    marker=ops.digest(encode({"purpose":validation.PURPOSE,"run":run,
+                             "timing":"UNREVIEWED_VALIDATION_ONLY"}))
+    return ready.binding(run,ops.digest(encode(document)),document,marker,
+                         ops.digest(refresh_proof))
+
+
+def _review_validation_package(bundles, historical):
+    """Exactly three separately archived lab scenarios and original MD06 bytes.
+
+    Never consult or publish production timing/refresh anchors. For each
+    sample the complete original archive must have a separately reviewed pin.
+    """
+    from . import md08_f5n_r4g_history as history, md08_f5n_ready as ready
+    from . import md08_f5n_prearm as p, md08_f5n_measured as m
+    require(historical=={"journal_sha256":history.PIN,"source_commit":history.SOURCE_COMMIT,
+                "current_sha256":history.CURRENT,"production_admission":"HOLD",
+                "scope":"HISTORICAL_PREPARATION_ONLY","timing_evidence":False,
+                "refresh_evidence":False},"R4G_HISTORY_BINDING")
+    require(type(bundles) is list and len(bundles)==3,"R4G_VALIDATION_SAMPLE_COUNT")
+    candidates,verified=[],[]
+    for b in bundles:
+        require(type(b) is dict and set(b)=={"candidate","archive","expected_pin","review",
+                "document","bound","refresh_proof","refresh_source","catalog_evidence",
+                "refresh_receipt"},"R4G_PACKAGE_FIELDS")
+        candidate,doc,review,bound=(b[k] for k in ("candidate","document","review","bound"))
+        require(review["approval"] is None and bound==validation_binding(review,doc,b["refresh_proof"]),
+                "R4G_VALIDATION_BINDING")
+        _validation_prearm(doc,review,candidate["run"])
+        proof=ready.validate_refresh(b["refresh_proof"],doc)
+        require(ops.digest(b["refresh_source"])==candidate["refresh_source"]==proof["source_receipt"]
+                and ops.digest(b["catalog_evidence"])==doc["catalog_evidence"]
+                and ops.digest(b["refresh_receipt"])==doc["md06_refresh_receipt"],
+                "R4G_PACKAGE_SOURCE_PIN")
+        _validation_catalog(b["catalog_evidence"],doc)
+        p.validate_md06_refresh_receipt(b["refresh_receipt"],doc)
+        m.refresh_source_digests(b["refresh_source"],proof)
+        checked=audit_validation_archive(b["archive"],expected_pin=b["expected_pin"],
+                                         review=review,document=doc,bound=bound)
+        require(checked["run"]==candidate["run"]
+                and checked["candidate_sha256"]==ops.digest(encode(candidate)),
+                "R4G_VALIDATION_CAPTURE_DRIFT")
+        candidates.append(candidate)
+        verified.append(checked)
+    require(len({v["bundle_sha256"] for v in verified})==3
+            and len({c["run"] for c in candidates})==3
+            and {c["scenario"] for c in candidates}==m.SCENARIOS,"R4G_VALIDATION_PACKAGE_REPLAY")
+    timing=review_candidates(candidates,bundles[0]["document"])
+    return {"scope":"ISOLATED_VALIDATION_REVIEW_ONLY","history":history.PIN,
+            "timing":timing,"record_pins":[v["bundle_sha256"] for v in verified],
+            "production_timing":"NOT_ISSUED","root_publication":"NOT_AUTHORIZED",
+            "production_admission":"HOLD"}
+
+
+def review_validation_package(bundles):
+    from .md08_f5n_r4g_history import review_r2
+    return _review_validation_package(bundles,review_r2())
+
+VALIDATION_PREARM = "F5N_R4G_ISOLATED_PREARM_V1"
+VALIDATION_CATALOG = "ISOLATED_SYNTHETIC_INDEPENDENT_REVIEW"
+
+
+def _validation_prearm(document,review,run):
+    from . import md08_f5n_prearm as p
+    require(document["purpose"]==VALIDATION_PREARM and document["catalog_scope"]==VALIDATION_CATALOG
+            and review["approval"] is None,"R4G_VALIDATION_PREARM_SCOPE")
+    p.validate_prearm({**document,"purpose":p.PURPOSE,"catalog_scope":p.CATALOG_SCOPE},review,run)
+
+
+def _validation_catalog(raw,document):
+    import json
+    from . import md08_f5n_prearm as p
+    evidence=json.loads(raw)
+    require(encode(evidence)==raw and evidence["scope"]==VALIDATION_CATALOG,
+            "R4G_VALIDATION_CATALOG_SCOPE")
+    p.validate_catalog_evidence(encode({**evidence,"scope":p.CATALOG_SCOPE}),document)

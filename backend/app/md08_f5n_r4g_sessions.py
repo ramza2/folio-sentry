@@ -150,3 +150,70 @@ def read_original_bundle(run, candidate, phase_records, review):
         require(_read_complete_archive(path,0)[1]==pin and
                 n._root_record_snapshot(receipt_path)==(receipt,ident),"R4G_LEDGER_SOURCE_DRIFT")
     return bundle
+
+
+class VerifiedWorkFailure(Hold):
+    """The single work process failed, was reaped and all owned DB PIDs are absent."""
+    def __init__(self, primary):
+        from .md08_f5n_transition import error_code
+        super().__init__(error_code(primary))
+
+
+def bounded_scoped_work(path, run, review, phase, operation, monitor, work,
+                        expires, mono_end, runner):
+    """No filesystem or database I/O in the coordinating process.
+
+    A separate bounded worker creates the exclusive journal, another performs
+    the work without inheriting the monitor FD, and a third reads originals,
+    verifies absence through the independent monitor and durably records it.
+    All use the same absolute request cutoff. A partial journal or uncertain
+    monitor frame permanently invalidates this coordinator, not just its phase.
+    """
+    from . import md08_f5n_deadline as d
+    from .md08_f5n_r4g_checker import _remaining
+    primary = None
+    try:
+        # Leave explicit time for cleanup verification, reaping and caller ACK.
+        # Never borrow inverse or final time, even when preparation takes longer.
+        guard=lambda:_remaining(mono_end,expires)
+        require(guard()>=2.5,"R4G_SCOPED_WINDOW")
+        ack=(expires-.1,mono_end-.1)
+        cleanup=(ack[0]-.2,ack[1]-.2)
+        work_hard=(cleanup[0]-1.3,cleanup[1]-1.3)
+        work_end=(work_hard[0]-.2,work_hard[1]-.2)
+        prep_hard=(min(work_end[0]-.1,time.time()+.6),
+                   min(work_end[1]-.1,time.monotonic()+.6))
+        prep_end=(prep_hard[0]-.2,prep_hard[1]-.2)
+        def prepare():
+            ledger=Ledger(path,run,review["cluster"],phase,operation)
+            return ledger.begin
+        begun=runner(prepare,*prep_end,return_value=True,hard_end=prep_hard)
+        require(type(begun) in (int,float) and 0<begun<=time.time(),
+                "R4G_LEDGER_PREPARE")
+        ledger=object.__new__(Ledger)
+        ledger.path,ledger.run,ledger.cluster=path,run,review["cluster"]
+        ledger.phase,ledger.operation,ledger.begin,ledger.index=phase,operation,begun,0
+        token=ACTIVE.set(ledger)
+        try:
+            result=runner(work,*work_end,hard_end=work_hard)
+        except Exception as exc:
+            # A worker whose exit is unknown must not overlap the inverse.
+            require(str(exc)!="DB_R2_CHECKER_UNREAPED","DB_R2_CHECKER_UNREAPED")
+            primary=exc
+        finally:
+            ACTIVE.reset(token)
+        def verify():
+            monitor.tighten(cleanup[1],cleanup[0])
+            receipt=ledger.verify(monitor,review,lambda:_remaining(cleanup[1],cleanup[0]))
+            ops.once(path.with_name(path.name+".absence.json"),encode(receipt))
+            _remaining(cleanup[1],cleanup[0])
+            return ops.digest(encode(receipt))
+        runner(verify,*cleanup,keep_fds=(monitor.sock.fileno(),),hard_end=ack)
+        guard()
+    except BaseException as exc:
+        # Close the stream even if a late response or failed fsync remains.
+        try:monitor.close()
+        finally:raise UnsafeSessions(primary or exc) from None
+    if primary is not None:
+        raise VerifiedWorkFailure(primary)
+    return result

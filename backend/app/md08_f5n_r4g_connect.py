@@ -83,7 +83,7 @@ class Connections:
 
     def observer(self,end):
         self.guard()
-        return MonitorClient.connect(self.review,end)
+        return BoundedMonitorClient.connect(self.review,end)
 
 
 class _Row:
@@ -144,29 +144,233 @@ class MonitorClient:
     def close(self):self.sock.close()
 
 
-def serve_monitor(channel, review, monitor, end):
-    """Fixed observer service request loop for an independently staged process.
+GENERATION_SQL = """SELECT system_identifier::text,
+extract(epoch FROM pg_postmaster_start_time())::text FROM pg_control_system()"""
+STATUS_SQL = "SELECT pg_xact_status(%s::xid8)"
 
-    The existing local RO connection predates all phase workers. The client
-    has its own I/O cap; if this service fails/stalls, inverse stays HOLD.
+
+class BoundedMonitorClient(MonitorClient):
+    """R3 strict protocol: one frame nonce, absolute dual clocks, pinned peer.
+    A timed-out or malformed response invalidates the entire stream.
+    The legacy in-memory query adapter is not accepted by the root coordinator.
     """
+    @classmethod
+    def connect(cls,review,end):
+        from .md08_f5n_ready import peer
+        from .md08_f5n_authority import process_identity
+        path=MONITOR_SOCKET
+        info=path.lstat()
+        parent=path.parent.lstat()
+        require(path.resolve(strict=True)==path and parent.st_uid==0
+                and stat.S_ISDIR(parent.st_mode) and stat.S_IMODE(parent.st_mode)==0o700
+                and stat.S_ISSOCK(info.st_mode) and info.st_uid==0
+                and stat.S_IMODE(info.st_mode)==0o600,"R4G_MONITOR_SOCKET")
+        sock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+        try:
+            left=check._remaining(end,time.time()+end-time.monotonic())
+            sock.settimeout(min(.5,left))
+            sock.connect(str(path))
+            pid=peer(sock,0)
+            require(pid!=os.getpid() and p._sig(info)==p._sig(path.lstat()),"R4G_MONITOR_PEER")
+            obj=cls(sock,end,review["cluster"])
+            obj.peer_identity=process_identity(pid)
+            obj.run=ops.digest(encode(review))
+            obj.generation=review["sql_generation"]
+            obj.invalid=False
+            row=obj.execute(check.ADMIN_SQL).fetchone()
+            require(len(row)==7 and row[0]==review["cluster"] and row[2:]==
+                    (True,"folio","folio",True,17),"R4G_MONITOR_CLUSTER")
+            obj.info=SimpleNamespace(backend_pid=row[1])
+            return obj
+        except BaseException:
+            sock.close()
+            raise
+
+    def execute(self,sql,args=None):
+        import secrets
+        from .md08_f5n_authority import process_identity
+        queries={**MONITOR_QUERIES,"status":STATUS_SQL}
+        matching=[k for k,v in queries.items() if v==sql]
+        require(not self.invalid and len(matching)==1,"R4G_MONITOR_QUERY")
+        op=matching[0]
+        arg=None
+        if op=="absent":
+            require(type(args) is tuple and len(args)==1 and type(args[0]) is int
+                    and args[0]>0,"R4G_MONITOR_ARGS")
+            arg=args[0]
+        elif op=="status":
+            require(type(args) is tuple and len(args)==1,"R4G_MONITOR_ARGS")
+            arg=n.xid8(args[0])
+        else:require(args is None,"R4G_MONITOR_ARGS")
+        end=min(self.limit,time.monotonic()+.5)
+        wall=min(getattr(self,"wall_limit",self.wall_end),time.time()+.5)
+        def left():return check._remaining(end,wall)
+        request={"op":op,"arg":arg,"run":self.run,"cluster":self.cluster,
+                 "generation":self.generation,"nonce":secrets.token_hex(32),
+                 "expires":wall,"mono_end":end}
+        try:
+            left()
+            require(process_identity(self.peer_identity["pid"])==self.peer_identity,
+                    "R4G_MONITOR_PEER_DRIFT")
+            d._send(self.sock,request,left)
+            val=d._recv(self.sock,left)
+            require(type(val) is dict and set(val)=={"request","row","monitor","worker"}
+                    and val["request"]==ops.digest(encode(request))
+                    and val["monitor"]==self.peer_identity and type(val["row"]) is list
+                    and type(val["worker"]) is dict and process_identity(val["worker"]["pid"])==val["worker"]
+                    and getattr(self,"worker_identity",val["worker"])==val["worker"],
+                    "R4G_MONITOR_RESPONSE")
+            require(process_identity(self.peer_identity["pid"])==self.peer_identity,
+                    "R4G_MONITOR_PEER_DRIFT")
+            self.worker_identity=val["worker"]
+            left()
+            return _Row(val["row"])
+        except BaseException:
+            self.invalid=True
+            self.close()
+            raise
+
+    def finish(self):
+        """Require independently observed server-PID absence after worker reap.
+        No retry or success inferred from closing a Unix socket.
+        """
+        import secrets
+        from .md08_f5n_authority import process_identity
+        require(not self.invalid,"R4G_MONITOR_INVALID")
+        end=min(self.end,time.monotonic()+3)
+        wall=min(self.wall_end,time.time()+3)
+        def left():return check._remaining(end,wall)
+        request={"op":"finish","arg":self.info.backend_pid,"run":self.run,
+                 "cluster":self.cluster,"generation":self.generation,
+                 "nonce":secrets.token_hex(32),"expires":wall,"mono_end":end}
+        try:
+            d._send(self.sock,request,left)
+            response=d._recv(self.sock,left)
+            require(response=={"request":ops.digest(encode(request)),"monitor":self.peer_identity,
+                    "closed_backend":self.info.backend_pid,"absent":True}
+                    and process_identity(self.peer_identity["pid"])==self.peer_identity,
+                    "R4G_MONITOR_FINAL_RECEIPT")
+            left()
+            return response
+        finally:
+            self.invalid=True
+            self.close()
+
+
+def _monitor_generation(monitor,review,guard):
+    from .md08_f5d_evidence import fingerprint
+    row=check._query(monitor,GENERATION_SQL,guard)
+    require(len(row)==2 and row[0]==review["cluster"] and
+            fingerprint(row)==review["sql_generation"],"R4G_MONITOR_GENERATION")
+
+
+def serve_monitor(channel, review, monitor, end, *, wall_end=None, supervisor=None):
+    """Serve fixed RO queries only in a separately supervised process.
+
+    The socket is never reused after a faulty frame. The end of *each*
+    request governs the SQL and reply; the caller owns process reaping.
+    """
+    import math
+    from .md08_f5n_ready import peer
+    from .md08_f5n_authority import process_identity
+    from .md08_f5d_transition import Hold
     n._runtime_off()
     require(d.LIVE_ENABLED and os.geteuid()==0,"R4G_MONITOR_OFF")
-    from .md08_f5n_ready import peer
-    peer(channel,0)
-    wall=time.time()+end-time.monotonic()
+    client=process_identity(peer(channel,0))
+    identity=process_identity(os.getpid())
+    if supervisor is not None:
+        require(os.getppid()==supervisor["pid"] and process_identity(os.getppid())==supervisor,
+                "R4G_MONITOR_SUPERVISOR")
+    peer_identity=supervisor or identity
+    wall=min(time.time()+end-time.monotonic(),wall_end if wall_end is not None else float("inf"))
     def left():return check._remaining(end,wall)
+    run=ops.digest(encode(review))
     pid=check._admin(monitor,review,left)
-    while True:
-        try:
-            req=d._recv(channel,left)
-        except (EOFError,ConnectionResetError):
-            return
-        require(type(req) is dict and set(req)=={"op","pid","cluster"} and req["cluster"]==review["cluster"]
-                and req["op"] in MONITOR_QUERIES,"R4G_MONITOR_SCOPE")
-        op=req["op"]
-        require((op=="absent" and type(req["pid"]) is int and req["pid"]>0 and req["pid"]!=pid)
-                or (op!="absent" and req["pid"] is None),"R4G_MONITOR_ARGS")
-        row=check._query(monitor,MONITOR_QUERIES[op],left,(req["pid"],) if op=="absent" else None)
-        require(check._admin(monitor,review,left)==pid,"R4G_MONITOR_DRIFT")
-        d._send(channel,{"row":list(row)},left)
+    _monitor_generation(monitor,review,left)
+    seen=set()
+    try:
+        while True:
+            try:req=d._recv(channel,left)
+            except (EOFError,ConnectionResetError):return
+            except Hold as exc:
+                if str(exc)=="DB_R2_SESSION_EOF":return
+                raise
+            require(type(req) is dict and set(req)=={"op","arg","run","cluster","generation",
+                    "nonce","expires","mono_end"} and req["cluster"]==review["cluster"]
+                    and req["run"]==run and req["generation"]==review["sql_generation"]
+                    and ops.hex64(req["nonce"]) and req["nonce"] not in seen and len(seen)<256
+                    and req["op"] in (*MONITOR_QUERIES,"status","finish"),"R4G_MONITOR_SCOPE")
+            now,mono=time.time(),time.monotonic()
+            require(all(type(req[k]) in (int,float) and math.isfinite(req[k]) for k in ("expires","mono_end"))
+                    and now<req["expires"]<=now+(3 if req["op"]=="finish" else .5)
+                    and mono<req["mono_end"]<=mono+(3 if req["op"]=="finish" else .5),
+                    "R4G_MONITOR_REQUEST_DEADLINE")
+            seen.add(req["nonce"])
+            cap,cap_mono=min(wall,req["expires"]),min(end,req["mono_end"])
+            def remaining():return check._remaining(cap_mono,cap)
+            require(process_identity(client["pid"])==client,"R4G_MONITOR_PEER_DRIFT")
+            op,arg=req["op"],req["arg"]
+            if op=="finish":
+                require(arg==pid and check._admin(monitor,review,remaining)==pid,
+                        "R4G_MONITOR_FINAL_PID")
+                _monitor_generation(monitor,review,remaining)
+                return req
+            if op=="absent":
+                require(type(arg) is int and arg>0 and arg!=pid,"R4G_MONITOR_ARGS")
+            elif op=="status":n.xid8(arg)
+            else:require(arg is None,"R4G_MONITOR_ARGS")
+            _monitor_generation(monitor,review,remaining)
+            row=check._query(monitor,STATUS_SQL if op=="status" else MONITOR_QUERIES[op],
+                             remaining,(arg,) if arg is not None else None)
+            require(check._admin(monitor,review,remaining)==pid,"R4G_MONITOR_DRIFT")
+            _monitor_generation(monitor,review,remaining)
+            d._send(channel,{"request":ops.digest(encode(req)),"row":list(row),
+                             "monitor":peer_identity,"worker":identity},remaining)
+    finally:
+        channel.close()
+
+
+def supervise_monitor(review, channel, end, wall_end):
+    """Bound the entire monitor lifetime including actual connection close.
+    No driver FD is created in or shared with the supervisor.
+    The endpoint must be independently staged; no service install or startup.
+    """
+    from .md08_f5n_independent import _bounded_work
+    require(d.LIVE_ENABLED and os.geteuid()==0,"R4G_MONITOR_OFF")
+    from .md08_f5n_authority import process_identity
+    supervisor=process_identity(os.getpid())
+    # Concrete local review and socket validation occur inside this worker.
+    # No parent-side disk/driver calls are necessary after dispatch.
+    def work():
+        from .md08_f5n_independent import _review
+        observed,doc,_=_review(ops.digest(encode(review)))
+        require(observed==review,"R4G_CONNECT_REVIEW")
+        adapter=Connections(review,doc)
+        with adapter.admin(min(end,time.monotonic()+d.FORWARD_SECONDS)) as db:
+            request=serve_monitor(channel,review,db,end-.2,wall_end=wall_end-.2,supervisor=supervisor)
+        require(type(request) is dict and request["op"]=="finish","R4G_MONITOR_CLOSE_UNCERTAIN")
+        check._remaining(end-.2,wall_end-.2)
+        return request
+    try:
+        request=_bounded_work(work,wall_end-.2,end-.2,keep_fds=(channel.fileno(),),
+                              hard_end=(wall_end,end),return_value=True)
+        cap,cap_mono=min(request["expires"],wall_end),min(request["mono_end"],end)
+        def remaining():return check._remaining(cap_mono,cap)
+        def verify():
+            from .md08_f5n_independent import _review
+            observed,doc,_=_review(request["run"])
+            require(observed==review,"R4G_CONNECT_REVIEW")
+            with Connections(review,doc).admin(cap_mono-.2) as db:
+                pid=check._admin(db,review,remaining)
+                require(pid!=request["arg"],"R4G_MONITOR_FINAL_PID")
+                _monitor_generation(db,review,remaining)
+                require(check._query(db,check.ABSENT_SQL,remaining,(request["arg"],))==(True,),
+                        "R4G_MONITOR_FINAL_SESSION_REMAINS")
+            remaining()
+            return ops.digest(encode(request))
+        receipt=_bounded_work(verify,cap-.3,cap_mono-.3,hard_end=(cap-.1,cap_mono-.1))
+        require(receipt==ops.digest(encode(request)),"R4G_MONITOR_FINAL_RECEIPT")
+        d._send(channel,{"request":receipt,"monitor":supervisor,
+                         "closed_backend":request["arg"],"absent":True},remaining)
+        return receipt
+    finally:channel.close()

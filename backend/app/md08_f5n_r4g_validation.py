@@ -5,7 +5,6 @@ isolated runtime. Does not install/start a lab, issue any approval, construct
 credentials, or load/produce production timing/refresh anchors. No CLI override.
 """
 from contextlib import contextmanager
-import importlib.util
 import fcntl
 import json
 import os
@@ -26,7 +25,7 @@ ROOT = Path("/var/lib/folio-sentry/f5n-r4g-validation")
 RUNTIME = Path("/opt/folio-sentry/f5n-r4g-validation")
 ANCHOR = Path("/etc/folio-sentry/f5n-r4g-validation.sha256")
 MANIFEST = ROOT/"review.json"
-PROVIDER = RUNTIME/"checker"/"validation_adapter.py"
+PROVIDER = Path(__file__).with_name("md08_f5n_r4g_lab.py").resolve()
 SOCKET = Path("/run/f5n-r4g-validation/pg/.s.PGSQL.55432")
 PURPOSE = "F5N_R4G_ISOLATED_VALIDATION_ONLY_V1"
 # Full isolated ownership/config/SQL orchestration is not yet concrete.
@@ -126,10 +125,10 @@ def _verify_provider(value):
 
 def _load_provider(value):
     _verify_provider(value)
-    spec=importlib.util.spec_from_file_location("_f5n_r4g_reviewed_validation_adapter",PROVIDER)
-    require(spec is not None and spec.loader is not None,"R4G_VALIDATION_PROVIDER")
-    module=importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    # Only repository-owned module, from this exact immutable staged tree.
+    from . import md08_f5n_r4g_lab as module
+    require(Path(module.__file__).resolve()==PROVIDER and PROVIDER.is_relative_to(RUNTIME),
+            "R4G_VALIDATION_PROVIDER")
     require(callable(getattr(module,"build",None)),"R4G_VALIDATION_PROVIDER")
     return module
 
@@ -221,12 +220,84 @@ def _exclusive():
         os.close(fd)
 
 
-def run_validation():
-    """No production authorization consumed. A pre-existing separate root
-    manifest and pre-provisioned namespace/runtime are required. One durable
-    reservation precedes the owned bounded worker; never retry or erase HOLD.
+def _prior_complete(prior):
+    """A standalone completion filename is not proof of terminal safety.
+    Require the separately reviewed closure pin, not issued by this runner.
     """
-    from .md08_f5n_independent import _bounded_work, root_parents
+    require(prior.is_dir() and not prior.is_symlink() and
+            not os.path.lexists(prior/"validation-hold.json"),"R4G_VALIDATION_PRIOR_UNRESOLVED")
+    run=prior.name.removeprefix("run-")
+    require(ops.hex64(run),"R4G_VALIDATION_PRIOR_UNRESOLVED")
+    raw=_read(prior/"validation-complete.json",65536)
+    result=json.loads(raw)
+    capture=_read(prior/"validation-capture.json",65536)
+    reservation=json.loads(_read(prior/"validation-reservation.json",65536))
+    require(encode(result)==raw and result=={"purpose":PURPOSE,"run":run,
+            "capture_sha":ops.digest(capture),"production_admission":"HOLD"}
+            and reservation["run"]==run and reservation["purpose"]==PURPOSE
+            and json.loads(capture)["manifest_sha"]==reservation["source"],
+            "R4G_VALIDATION_PRIOR_UNRESOLVED")
+    # Independent archive review is intentionally outside the run directory.
+    closure=ROOT/("reviewed-closure-"+run+".json")
+    data=_read(closure,65536)
+    pin=site._root_pin(ROOT/("reviewed-closure-"+run+".sha256"))
+    checked=json.loads(data)
+    require(ops.digest(data)==pin and encode(checked)==data and checked=={
+        "purpose":"F5N_R4G_INDEPENDENT_CLOSURE_V1","run":run,
+        "complete_sha":ops.digest(raw),"archive_sha":checked["archive_sha"],
+        "worker_reaped":True,"owned_sessions_absent":True,"production_admission":"HOLD"}
+        and ops.hex64(checked["archive_sha"]),"R4G_VALIDATION_PRIOR_UNRESOLVED")
+
+
+def _reserved_validation(value,raw,pin,facts,expires,mono_end):
+    from .md08_f5n_independent import root_parents
+    from .md08_f5n_r4g_checker import _remaining
+    guard=lambda:_remaining(mono_end,expires)
+    root_parents(ROOT)
+    require(stat.S_IMODE(ROOT.lstat().st_mode)==0o700,"R4G_VALIDATION_ROOT")
+    with _exclusive():
+        for prior in ROOT.glob("run-*"):
+            guard()
+            _prior_complete(prior)
+        _verify_provider(value)
+        _guard_manifest(value,raw,pin,facts)
+        guard()
+        run_dir=ROOT/("run-"+value["run"])
+        run_dir.mkdir(mode=0o700)
+        ops.sync(ROOT)
+        ops.once(run_dir/"validation-reservation.json",encode({"purpose":PURPOSE,
+                  "run":value["run"],"source":pin,"production_admission":"HOLD"}))
+        try:
+            guard()
+            digest=_worker(value,raw,pin,facts,run_dir)
+            guard()
+            require(digest==ops.digest(_read(run_dir/"validation-capture.json",65536)),
+                    "R4G_VALIDATION_CAPTURE_DRIFT")
+            _guard_manifest(value,raw,pin,facts)
+            guard()
+            ops.once(run_dir/"validation-complete.json",encode({"purpose":PURPOSE,"run":value["run"],
+                     "capture_sha":digest,"production_admission":"HOLD"}))
+            guard()
+            return digest
+        except Exception as exc:
+            # A timeout/failed fsync can prevent recording HOLD. The exclusive
+            # reservation remains unresolved even then; never infer completion.
+            try:
+                guard()
+                ops.once(run_dir/"validation-hold.json",encode({"purpose":PURPOSE,
+                    "run":value["run"],"code":n.error_code(exc),"cleanup":"INDEPENDENT_REVIEW_REQUIRED",
+                    "production_admission":"HOLD","automatic_retry":False}))
+            except Exception:
+                # Preserve original fault; unresolved reservation remains HOLD.
+                pass
+            raise
+
+
+def run_validation():
+    """No production approval consumed. Fixed, disabled isolated entrypoint.
+    No root filesystem I/O runs in the coordinator after worker dispatch.
+    """
+    from .md08_f5n_independent import _bounded_work
     require(os.geteuid()==0 and not d.LIVE_ENABLED,"R4G_VALIDATION_OFF_OR_RUNTIME")
     pin=site._root_pin(ANCHOR)
     raw=_read(MANIFEST,65536)
@@ -234,45 +305,12 @@ def run_validation():
     require(encode(value)==raw and ops.digest(raw)==pin,"R4G_VALIDATION_MANIFEST")
     facts=_guard_manifest(value,raw,pin,None)
     require(LAB_EXECUTION_READY,"R4G_VALIDATION_CONCRETE_PATH_NOT_READY")
-    root_parents(ROOT)
-    require(stat.S_IMODE(ROOT.lstat().st_mode)==0o700,"R4G_VALIDATION_ROOT")
-    with _exclusive():
-        # An earlier unresolved reservation (including killed worker) is HOLD.
-        for prior in ROOT.glob("run-*"):
-            require(prior.is_dir() and not prior.is_symlink()
-                    and (prior/"validation-complete.json").is_file()
-                    and not (prior/"validation-complete.json").is_symlink()
-                    and not os.path.lexists(prior/"validation-hold.json"),"R4G_VALIDATION_PRIOR_UNRESOLVED")
-        _verify_provider(value)
-        _guard_manifest(value,raw,pin,facts)
-        run_dir=ROOT/("run-"+value["run"])
-        # O_EXCL semantics on directory; never reuse or repair an earlier run.
-        run_dir.mkdir(mode=0o700)
-        ops.sync(ROOT)
-        ops.once(run_dir/"validation-reservation.json",encode({"purpose":PURPOSE,
-                  "run":value["run"],"source":pin,"production_admission":"HOLD"}))
-        # A blocked worker cannot extend the measured run. The outer deadline
-        # starts before refresh; it is more conservative than the inner 60s.
-        wall,mono=time.time(),time.monotonic()
-        expires=min(value["expires"],wall+60)
-        try:
-            digest=_bounded_work(lambda:_worker(value,raw,pin,facts,run_dir),
-                                 expires,mono+(expires-wall))
-            require(time.time()<expires and time.monotonic()<mono+(expires-wall),
-                    "R4G_VALIDATION_READBACK_LATE")
-            require(digest==ops.digest(ops.read(run_dir/"validation-capture.json",limit=65536)),
-                    "R4G_VALIDATION_CAPTURE_DRIFT")
-            _guard_manifest(value,raw,pin,facts)
-            require(time.time()<expires and time.monotonic()<mono+(expires-wall),
-                    "R4G_VALIDATION_READBACK_LATE")
-            ops.once(run_dir/"validation-complete.json",encode({"purpose":PURPOSE,"run":value["run"],
-                     "capture_sha":digest,"production_admission":"HOLD"}))
-            require(time.time()<expires and time.monotonic()<mono+(expires-wall),
-                    "R4G_VALIDATION_READBACK_LATE")
-        except Exception as exc:
-            ops.once(run_dir/"validation-hold.json",encode({"purpose":PURPOSE,
-                "run":value["run"],"code":n.error_code(exc),"cleanup":"INDEPENDENT_REVIEW_REQUIRED",
-                "production_admission":"HOLD","automatic_retry":False}))
-            raise
-        return {"scope":"ISOLATED_VALIDATION_CANDIDATE_ONLY","capture_sha":digest,
-                "production_admission":"HOLD"}
+    wall,mono=time.time(),time.monotonic()
+    expires=min(value["expires"],wall+60,value["timer_due"]-600)
+    end=mono+expires-wall
+    digest=_bounded_work(lambda:_reserved_validation(value,raw,pin,facts,expires-.2,end-.2),
+                        expires-.2,end-.2,hard_end=(expires,end))
+    check_time=min(expires-time.time(),end-time.monotonic())
+    require(check_time>0,"R4G_VALIDATION_READBACK_LATE")
+    return {"scope":"ISOLATED_VALIDATION_CANDIDATE_ONLY","capture_sha":digest,
+            "production_admission":"HOLD"}
