@@ -55,6 +55,15 @@ def _combine(run,reviewed,raw,independent):
     candidate=json.loads(raw["validation-capture.json"])["candidate"]
     phases=("forward",) if candidate["scenario"]=="forward_verified" else ("forward","inverse")
     names={"fault.json","session-ledger-bundle.json","terminal.root-receipt","terminal.witness-review.json"}
+    from . import md08_f5n_r4g_fault as fault
+    manifest=json.loads(raw["validation-manifest.json"]) if "validation-manifest.json" in raw else None
+    if "fault-originals.json" in independent or (manifest is not None and fault.enabled(manifest)):
+        require(manifest is not None and "fault-originals.json" in independent,
+                "R4G_R9_FAULT_ORIGINALS_REQUIRED")
+        names.add("fault-originals.json")
+        evidence=fault.archive_material(manifest,candidate,
+                         json.loads(independent["sql-forward.root-absence.json"]))
+        require(independent["fault-originals.json"]==encode(evidence),"R4G_R9_FAULT_ORIGINALS_DRIFT")
     if candidate["scenario"]=="commit_uncertain_inverse_verified":
         names.update(("pg-commit-observation.json","pg-commit-observer-review.json"))
     for phase in phases:
@@ -100,7 +109,7 @@ def _combine(run,reviewed,raw,independent):
               "validation-capture.json","validation-refresh-proof.json","validation-refresh-source.json",
               "validation-catalog-evidence.json","validation-md06-refresh.json","validation-initial-state.json"}
     from .md08_f5n_r4g_terminal import INTENT
-    core={k:data for k,data in combined.items() if k not in validation_names|{INTENT,"terminal.root-receipt","terminal.witness-review.json",completion.LIFECYCLE,"terminal.lifecycle-review.json"}
+    core={k:data for k,data in combined.items() if k not in validation_names|{INTENT,"terminal.root-receipt","terminal.witness-review.json",completion.LIFECYCLE,"terminal.lifecycle-review.json","fault-originals.json"}
           and not k.startswith("sql-")}
     combined["inventory.json"]=encode({"purpose":trace.ARCHIVE_PURPOSE,"run":run,
            "source_records":{k:ops.digest(data) for k,data in core.items()},

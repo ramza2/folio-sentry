@@ -114,7 +114,7 @@ def prepared(manifest,clock,guard):
         _fixed_dirs()
         return outer
     left()
-    with fence.watch(paths=(initial_path,timer_path,timer_path.with_suffix(".sha256")),
+    with fence.watch_continuous(paths=(initial_path,timer_path,timer_path.with_suffix(".sha256")),
                      directories=(SOURCE,),guard=left) as source_fence:
         before,prior,source_before=capture(initial["initial_sources"],clock,left)
         # Avoid adopting a different staged source by coherent republish.
@@ -127,7 +127,7 @@ def prepared(manifest,clock,guard):
                 kis_shared_dir=SHARED,lock_root=LOCKS,show=show,now=clock,validate_fire=True)
         # Post-publication watch is registered before capture, so the output
         # cannot be replaced after capture and accepted as the same generation.
-        with fence.watch(paths=md06.shared_paths(SHARED),directories=(PROJECTION,),guard=left) as output_fence:
+        with fence.watch_continuous(paths=md06.shared_paths(SHARED),directories=(PROJECTION,),guard=left) as output_fence:
             after,current,source_after=capture(_current_digests(left),clock,left)
             require(after.observation_written_at==clock and after.generation.written_at==clock and
                     all(current[name][0]==prior[name][0] for name in REQUIRED_NAMES),
@@ -135,9 +135,25 @@ def prepared(manifest,clock,guard):
             assert_linked_snapshot_allows_worker(after,now=clock,run_budget_seconds=60.)
             review,document,proof,source,receipt=lab.bind_refreshed_review(
                 manifest,initial,before,after,source_before,source_after)
-            yield {"before":before,"after":after,"review":review,"document":document,"proof":proof,"source":source,
-                   "receipt":receipt,"initial":initial}
-            md06.verify_identities(PROJECTION,SHARED,current,left)
-            source_fence()
-            output_fence()
-            left()
+            def verify():
+                md06.verify_identities(PROJECTION,SHARED,current,left)
+                source_fence()
+                output_fence()
+                left()
+                return True
+            verify()
+            primary=None
+            try:
+                yield {"before":before,"after":after,"review":review,"document":document,"proof":proof,"source":source,
+                       "receipt":receipt,"initial":initial,"verify":verify}
+            except BaseException as exc:
+                primary=exc
+                raise
+            finally:
+                try:
+                    verify()
+                except BaseException:
+                    if primary is not None:
+                        from .md08_f5d_transition import Hold
+                        raise Hold("R4G_R9_REFRESH_PRIMARY_AND_FENCE") from primary
+                    raise

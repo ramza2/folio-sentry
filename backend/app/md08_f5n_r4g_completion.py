@@ -170,6 +170,9 @@ def observe_sql(manifest, review, phase, db, guard):
              "observed":wall,"observed_mono":mono,"production_admission":"HOLD"}
     guard();ops.once(observer/e,encode(receipt))
     require(v._read(observer/e,65536)==encode(receipt),"R4G_R7_SQL_OBSERVATION_READBACK")
+    from . import md08_f5n_r4g_fault as fault
+    if phase=="forward" and fault.enabled(manifest):
+        fault.observe(manifest,review,db,pid,receipt,guard)
     guard()
     return receipt
 

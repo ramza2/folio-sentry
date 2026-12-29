@@ -143,6 +143,12 @@ def _attempt(machine, manifest):
 
 
 def _worker(value, raw, pin, facts, run_dir):
+    from .md08_f5n_r4g_lifetime import owned
+    with owned() as lifetime:
+        return _worker_owned(value,raw,pin,facts,run_dir,lifetime)
+
+
+def _worker_owned(value, raw, pin, facts, run_dir, lifetime):
     """The provider supplies the concrete isolated PG17 boundary, not clocks
     or results. Its immutable independently reviewed code is required to use
     real R7 ownership/SQL/session/checker primitives. Physical provisioning
@@ -150,6 +156,7 @@ def _worker(value, raw, pin, facts, run_dir):
     """
     def guard():
         _guard_manifest(value,raw,pin,facts)
+        lifetime.verify()
     guard()
     provider = _load_provider(value)
     guard()
@@ -163,16 +170,19 @@ def _worker(value, raw, pin, facts, run_dir):
                                   capture.mono["refresh"]+d.ARM_AGE_SECONDS)
         # Fixed signature. No approval/production path or timing pin input.
         lab=provider.build(run_dir,SOCKET,value,clock)
-        # Once the provider returns ownership, close even on a failed precheck.
-        # A failed build has unknown ownership and is never reported clean.
+        # The outer lifetime already owns registered acquisitions. Even if
+        # build fails, its scope unwinds; unresolved external ownership is HOLD.
         primary=None
         closed=False
         def close_once():
             nonlocal closed
             require(not closed,"R4G_R7_CLOSE_REENTRY")
             closed=True  # unknown close outcome is not retryable
-            lab.close()
-            require(lab.residual_sessions_absent() is True,"R4G_VALIDATION_RESIDUE")
+            try:
+                lab.close()
+                require(lab.residual_sessions_absent() is True,"R4G_VALIDATION_RESIDUE")
+            finally:
+                lifetime.close_actors()
         try:
             machine,boundary=lab.machine,lab.boundary
             require(type(machine) is not n.TransitionMachine and not isinstance(machine,n.TransitionMachine)
@@ -181,6 +191,16 @@ def _worker(value, raw, pin, facts, run_dir):
                     and machine.review.get("approval") is None
                     and getattr(machine,"independent_sql",False) is True
                     and machine.manifest==value,"R4G_VALIDATION_MACHINE")
+            # The executable worker must not adopt the historical primitive
+            # fixtures as an R9 provider. Before any transition, insist on a
+            # run-owned live source fence and independently sealed role set.
+            from .md08_f5n_r4g_fault import enabled
+            from .md08_f5n_r4g_completion import window
+            from .md08_f5n_r4g_supervisor import Scope
+            require(bool(lifetime.checks) and enabled(value),"R4G_R9_PROVIDER_HANDOFF_REQUIRED")
+            handoff_wall,handoff_mono=window()
+            role_scope=Scope(value,machine.review,handoff_mono,handoff_wall)
+            role_scope.guard()
             before,after,document,proof,source=lab.refresh_material
             require(document["runtime_tree"]==value["runtime_tree"]
                     and document["candidate_history"]==value["candidate_history"]
@@ -282,8 +302,14 @@ def _worker(value, raw, pin, facts, run_dir):
                          "capture_sha":digest,"production_admission":"HOLD"})
         from .md08_f5n_r4g_archive import publish_verified_completion
         bound=trace.validation_binding(machine.review,document,encode(proof))
+        from .md08_f5n_r4g_tail import request
+        role_scope.guard()
+        request(value,machine.review,digest,machine.budget.final_mono_end,machine.budget.final_wall_end)
+        def final_guard():
+            guard()
+            return machine.budget.final_guard()
         publish_verified_completion(value["run"],run_dir,complete,machine.review,document,bound,
-                             machine.budget.final_guard)
+                             final_guard)
         require(_read(run_dir/"validation-complete.json",65536)==complete,
                 "R4G_VALIDATION_COMPLETION_DRIFT")
         machine.budget.final_guard()

@@ -48,7 +48,7 @@ def _watches(paths, directories):
 
 
 @contextmanager
-def watch(paths=(), directories=(), *, guard=lambda:None):
+def _watch(paths=(), directories=(), *, guard=lambda:None, continuous=False):
     """Yield a one-shot final check. Call it immediately before acceptance
     or rename, while the existing exclusive run locks are still retained.
     A watch is NOT an atomic multi-file CAS against arbitrary root/kernel IO.
@@ -85,10 +85,7 @@ def watch(paths=(), directories=(), *, guard=lambda:None):
             require(path.resolve(strict=True)==path and _directory_identity(path.lstat())==original,
                     "DB_R6_FENCE_DIRECTORY")
         used=False
-        def check():
-            nonlocal used
-            require(not used,"DB_R6_FENCE_REUSE")
-            used=True
+        def drain():
             guard()
             for path,directory,original,_ in watched.values():
                 require(path.resolve(strict=True)==path and
@@ -118,4 +115,32 @@ def watch(paths=(), directories=(), *, guard=lambda:None):
                 guard()
             # Do not accept a queue we could not fully drain.
             raise Hold("DB_R6_FENCE_QUEUE")
+        def check():
+            nonlocal used
+            require(not used,"DB_R6_FENCE_REUSE")
+            # Sticky failure: even a caller catching the first exception
+            # cannot resume a broken continuous observation.
+            used=True
+            result=drain()
+            if continuous:
+                used=False
+            return result
+        yield check
+
+
+@contextmanager
+def watch(paths=(), directories=(), *, guard=lambda:None):
+    """Existing single-use production fence; preserve its contract."""
+    with _watch(paths,directories,guard=guard) as check:
+        yield check
+
+
+@contextmanager
+def watch_continuous(paths=(), directories=(), *, guard=lambda:None):
+    """Lab run-wide fence. Never re-register/reset after an observed change.
+
+    All checks drain the same kernel queue, including changes restored to the
+    original bytes. An exception permanently poisons this watch.
+    """
+    with _watch(paths,directories,guard=guard,continuous=True) as check:
         yield check

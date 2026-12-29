@@ -153,7 +153,7 @@ def precommit(db,phase,program,root,review,run,guard,config_seal):
     guard()
 
 
-def serve(channel,db,seen,phase,scenario,ends,guard,*,verify_commit):
+def serve(channel,db,seen,phase,scenario,ends,guard,*,verify_commit,record_fault=None):
     """The fixed lab child command loop. Driver and scope are opened by
     `owned_acl_session`, not received from the IPC wire. Only reviewed SQL.
     """
@@ -190,6 +190,7 @@ def serve(channel,db,seen,phase,scenario,ends,guard,*,verify_commit):
             if phase=="forward" and scenario=="commit_uncertain_inverse_verified":
                 # PostgreSQL processed COMMIT. Deliberately lose the response;
                 # independent pg_xact_status, not this branch, decides inverse.
+                if record_fault is not None:record_fault("commit",clock.request_end,remaining)
                 return
         else:
             tx.require(set(req)=={"op","sql","args"} and req["op"]=="execute","R4G_LAB_SQL_REQUEST")
@@ -215,6 +216,7 @@ def serve(channel,db,seen,phase,scenario,ends,guard,*,verify_commit):
                 # Stay unacknowledged a short bounded interval beyond the
                 # parent cutoff; PDeathSig and exact reaping still apply.
                 # Exiting first would falsely classify a timeout as EOF.
+                if record_fault is not None:record_fault("execute",clock.request_end,remaining)
                 stop=clock.request_end[1]+.1
                 while time.monotonic()<stop:
                     time.sleep(min(.01,max(0.,stop-time.monotonic())))
@@ -250,9 +252,12 @@ def owned_acl_session(machine,phase,monitor):
             ops.once(pid_path,encode({"run":machine.review_sha,"phase":phase,"pid":pid,"production_admission":"HOLD"}))
         with lab.write_admin(machine.manifest,machine.raw_manifest,machine.manifest_pin,
              machine.namespace_facts,root,ends[1],ends[0],on_connected=connected) as (db,seen):
+            from . import md08_f5n_r4g_fault as fault
+            record_fault=(lambda operation,request_end,guard:fault.record_dispatch(
+                    machine.manifest,seen,operation,request_end,guard)) if fault.enabled(machine.manifest) else None
             serve(channel,db,seen,phase,machine.manifest["scenario"],ends,machine.require_budget,
                 verify_commit=lambda conn,program,guard:precommit(conn,phase,program,root,
-                    machine.review,machine.review_sha,guard,machine.config_seal))
+                    machine.review,machine.review_sha,guard,machine.config_seal),record_fault=record_fault)
     channel,process=launch(child)
     session=ACLSession(channel,process,machine.require_budget,bind_deadline=True)
     session.acl_forward=phase=="forward"
@@ -282,6 +287,9 @@ def owned_acl_session(machine,phase,monitor):
             tx.require(encode(record)==raw and record=={"run":machine.review_sha,"phase":phase,"pid":pid,"production_admission":"HOLD"}
                        and type(pid) is int and pid>0 and session.backend_pid in (None,pid),"R4G_LAB_SQL_PID_UNKNOWN")
             if getattr(machine,"independent_sql",False) is True:
+                from . import md08_f5n_r4g_fault as fault
+                if phase=="forward" and fault.enabled(machine.manifest) and machine.manifest["scenario"]!="forward_verified":
+                    fault.record_event(machine.manifest,trace.ACTIVE.get(),left)
                 from .md08_f5n_r4g_completion import prove_owned_absence
                 tx.require(prove_owned_absence(monitor,machine,phase,wall,mono) is True,"R4G_R7_SQL_ABSENCE")
             else:

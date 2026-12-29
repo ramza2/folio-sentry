@@ -27,7 +27,7 @@ SOCKET_ROOT=Path("/run/f5n-r4g-validation/ipc")
 
 
 def socket_path(role):
-    require(role in ("monitor","witness","lifecycle","commit"),"R4G_R8_SOCKET_ROLE")
+    require(role in ("monitor","witness","lifecycle","commit","archive"),"R4G_R8_SOCKET_ROLE")
     path=SOCKET_ROOT/(role+".sock")
     require(len(os.fsencode(path))<108,"R4G_R8_SOCKET_LENGTH")
     return path
@@ -48,6 +48,25 @@ def socket_identity(path):
 def peer_identity(channel):
     from .md08_f5n_ready import peer
     return process_identity(peer(channel,0))
+
+
+def control_snapshot(path, validation):
+    """Bind identity as well as bytes of BOTH dynamic control objects.
+
+    The pin verifier individually checks each read; retain signatures across
+    reads and across the lifetime, including same-byte atomic replacement.
+    """
+    from .md08_f5d_site import _root_pin
+    pinpath=path.with_suffix(".sha256")
+    def sig():
+        return (_sig(path.lstat()),_sig(pinpath.lstat()),
+                _sig(path.parent.lstat())[:6])
+    first=sig()
+    raw=validation._read(path,65536)
+    pin=_root_pin(pinpath)
+    require(sig()==first and validation._read(path,65536)==raw
+            and _root_pin(pinpath)==pin and sig()==first,"R4G_R9_CONTROL_IDENTITY")
+    return raw,pin,first
 
 
 class Scope:
@@ -79,28 +98,51 @@ class Scope:
         ops.private(self.observer.lstat(),True)
         require(self.observer.resolve(strict=True)==self.observer,"R4G_R8_OBSERVER")
         self.originals={}
+        self.seal=None
+        self.guard()
+        self._handoff()
+
+    def _handoff(self):
+        from . import md08_f5n_r4g_handoff as handoff
+        path=self.v.ROOT/("role-handoff-"+self.run+".json")
+        signature=_sig(path.lstat())
+        raw=self.v._read(path,65536)
+        info=json.loads(raw)
+        controls={name:self.control(name)[1] for name in handoff.NAMES}
+        require(encode(info)==raw and info=={"purpose":handoff.PURPOSE,"run":self.run,
+            "manifest_sha":self.pin,"review_sha":self.review_sha,"controls":controls,
+            "production_admission":"HOLD"} and _sig(path.lstat())==signature,
+            "R4G_R9_HANDOFF_REQUIRED")
+        launch,_=self.control("launch-review")
+        require(launch=={"purpose":handoff.PURPOSE,"run":self.run,"manifest_sha":self.pin,
+                "parent":self.lifecycle()["parent"],"initial_state_sha":self.manifest["initial_state_sha"],
+                "production_admission":"HOLD"},"R4G_R9_LAUNCH_AUTHORITY")
+        self.seal=(path,raw,signature)
         self.guard()
 
     def guard(self):
         self.v._guard_manifest(self.manifest,self.raw,self.pin,self.facts)
-        from .md08_f5d_site import _root_pin
-        for path,(raw,pin) in self.originals.items():
-            require(self.v._read(path,65536)==raw and _root_pin(path.with_suffix(".sha256"))==pin,
-                    "R4G_R8_CONTROL_DRIFT")
+        for path,original in self.originals.items():
+            require(control_snapshot(path,self.v)==original,"R4G_R8_CONTROL_DRIFT")
+        if self.seal is not None:
+            path,raw,signature=self.seal
+            require(_sig(path.lstat())==signature and self.v._read(path,65536)==raw
+                    and _sig(path.lstat())==signature,"R4G_R9_HANDOFF_DRIFT")
         return check._remaining(self.end,self.wall_end)
 
     def control(self,name):
-        from .md08_f5d_site import _root_pin
         self.guard()
+        require(name in ("runner-review","lifecycle-review","monitor-review","witness-review",
+                         "launch-review"),"R4G_R9_CONTROL_NAME")
         path=self.v.ROOT/(name+"-"+self.run+".json")
-        raw=self.v._read(path,65536)
-        pin=_root_pin(path.with_suffix(".sha256"))
+        original=control_snapshot(path,self.v)
+        raw,pin=original[:2]
         value=json.loads(raw)
         require(type(value) is dict and encode(value)==raw and ops.digest(raw)==pin
                 and value["run"]==self.run and value["production_admission"]=="HOLD",
                 "R4G_R8_CONTROL_PIN")
-        require(path not in self.originals or self.originals[path]==(raw,pin),"R4G_R8_CONTROL_DRIFT")
-        self.originals[path]=(raw,pin)
+        require(path not in self.originals or self.originals[path]==original,"R4G_R8_CONTROL_DRIFT")
+        self.originals[path]=original
         self.guard()
         return value,pin
 
@@ -433,6 +475,12 @@ class LifecycleOwner:
             require(result["terminal_sha"]==request["terminal_sha"],"R4G_R8_LIFECYCLE_TERMINAL")
             left();d._send(channel,{"receipt":ops.digest(encode(result))},left);left()
             return result
+
+    def serve_full(self, lifecycle_listener, archive_listener, document, bound):
+        """Same independently owned parent stays alive through final sealing."""
+        self.serve(lifecycle_listener)
+        from .md08_f5n_r4g_tail import serve
+        return serve(self,archive_listener,document,bound)
 
 
 def finish_lifecycle(manifest,review,end,wall_end):

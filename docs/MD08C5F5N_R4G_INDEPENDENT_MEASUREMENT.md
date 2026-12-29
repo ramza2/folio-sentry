@@ -306,3 +306,51 @@ No change to 600s MD06 priority, single execution reservation, 25+25+5,
 No operating change, live isolation, KIS, credentials/approval issuance/
 consumption, activation, historical evidence change/deletion, retry, merge.
 **Not ready for actual validation, merge or production transition.**
+
+## R9 – bounded integration progress (HOLD; not a completed Provider)
+
+- D01-R8 (partial): worker now establishes run-wide cleanup ownership before
+  provider construction, so registered resources are unwound even on build
+  failure. Actor resources and continuous MD06 fences have different
+  lifetimes; the latter remain through candidate acceptance. The existing
+  one-shot production fence is unchanged. The UID1000 owner wire accepts
+  exact bounded bytes/phase/sequence and authenticates the root peer; no
+  arbitrary path/SQL, approval, or reload is available over this wire.
+  The worker rejects a complete-looking provider without an actual
+  registered fence and independently sealed role handoff before the engine.
+- D02-R9 (partial): child dispatch, runner fault and independently observed
+  XID/absence originals are linked and rechecked in the archive. A separate
+  parent tail is required after Monitor/Witness closure to assemble
+  fault and actual session ledgers; prospective strict audit precedes
+  exclusive publication and the archive is audited again after publication.
+  No missing fault receipt is inferred from a scenario label.
+- D03-R8 (partial): independent launch-parent handoff binds actual live
+  children, monitor worker parentage, independent PG backend identities,
+  refreshed review and six live source files. Dynamic controls and their
+  pins retain inode identities; partial publication remains unarmed.
+  Lifecycle parent supports the final archive exchange within the same
+  final deadline.
+
+Offline focused regression: all 803 existing tests + 26 new = 829 PASS
+(ACL-capable workspace temporary directory). New coverage includes
+pre-build ownership, sticky source drift, actual local fork parent/exit,
+same-byte control replacement, hard-OFF and incomplete-provider rejection,
+fault/absence archive identity and bounded owner protocol rejection.
+The initial attempt against default tmpfs lacked POSIX ACL support; the
+subsequent ACL-capable run passes without relaxing existing assertions.
+The local fixture correction retains legacy synthetic primitive tests but
+requires the new handoff on the actual worker path.
+
+Remaining BLOCKERS: fixed lab `build()` still deliberately holds; no actual
+complete Machine/Boundary assembly, root reload/phase/catalog coordinator,
+or concrete independent role launcher yet. New handoff/owner/tail
+primitives do not establish an end-to-end Provider PASS. No genuine PG17
+run or real forward/inverse timing measurement has occurred. The three
+D-items cannot be closed from these offline regressions alone. Do not
+enable readiness, arm root controls, run the lab, or merge on this result.
+
+Existing 25+25+5 and 60s limits, 5s refresh, 600s MD06 priority, one-shot
+reservation, original evidence, ownership conditions, production gate
+and prohibition on automatic retry remain. No actual isolation, operating
+changes, KIS/token/approval issuance or consumption, activation, or
+historic evidence write/deletion.

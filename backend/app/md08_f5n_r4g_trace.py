@@ -823,7 +823,15 @@ def _audit_validation_records(records,pin,*,review,document,bound):
                 "R4G_R7_LIFECYCLE_MISSING")
         lifecycle=completion.verify_lifecycle(records[completion.LIFECYCLE],receipt,intent,candidate,review)
         completion.verify_lifecycle_review(records["terminal.lifecycle-review.json"],lifecycle,manifest,review)
-    original={k:raw for k,raw in records.items() if k not in required|terminal_names|extended}
+    r9=set()
+    if "fault-originals.json" in records:
+        from .md08_f5n_r4g_fault import validate_archived
+        raw=records["fault-originals.json"]
+        material=json.loads(raw)
+        require(encode(material)==raw and validate_archived(material,candidate,
+                json.loads(records["sql-forward.root-absence.json"]),records),"R4G_R9_ARCHIVED_FAULT")
+        r9.add("fault-originals.json")
+    original={k:raw for k,raw in records.items() if k not in required|terminal_names|extended|r9}
     # The core inventory is bound to the pre-terminal source records. The
     # outer inventory binds both additional terminal originals as well.
     core=_strict_records(candidate,original,review=review,document=document,bound=bound,independent=True)
