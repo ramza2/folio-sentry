@@ -104,3 +104,57 @@ timer 600초, MD06 우선권 및 기존 production/validation gates를 유지한
 운영/격리/실제 DB 접속, KIS, 토큰/운영 승인 발급·소비, MD08 활성화,
 과거 증적 변경·삭제, 병합 없음. **미완료 경계에 대해 병합/실측/운영
 진입 승인으로 해석하지 않는다.**
+
+## R4-G-R5 — owner/observer 원본 연결 및 종료 기한 강화 (Draft / HOLD)
+
+기준 R4 HEAD `5437412ec3629e1bb676aa1f1170b30640a61178`.
+R4 집중 675개 및 Hosted CI 2,428 PASS (run 52423301586)와 기존 PASS/HOLD
+이력을 보존/재사용한다. 새 Hosted CI는 R5 commit에서 별도 확인해야 한다.
+
+- D01-R4 (부분): 고정 격리 설정 경로의 UID1000/70 `ConfigOwner`가 실제
+  R7 ConfigFiles CAS/ConfigOwnership을 사용한다. root-pin 및 23초 work
+  cutoff, 55초 전체 cutoff, exact target, split ACL, pending reload 차단,
+  새 inode intent/receipt, 별도 root-pinned loaded generation receipt를
+  요구한다. UID1000 owner는 SQL/reload 권한을 갖지 않는다. 공통 엔진에
+  lost-COMMIT 독립 handoff 연결점을 추가한다. 그러나 owner process의
+  실행 IPC, 실제 six-source refresh, SQL dispatch/ACK fault injection,
+  독립 phase checker와 임대된 lab 전체 수명 연결은 미완료이다.
+  `build()`의 명시적 HOLD 및 `LAB_EXECUTION_READY=False`를 그대로 유지한다.
+- D02-R5: lost COMMIT witness는 별도 root-pinned observer process와
+  기존 PG 세션이 직접 기록하고 runner는 정확한 request/원본 SHA,
+  PID/boot/start, inode readback만 검증한다. runner가 원본을 다시 쓰지
+  않는다. archive는 lab 전용 원본 ledger/absence, witness review의
+  root pin, COMMIT observer pin을 재읽는다. package는 caller가 제시한
+  digest 단독으로 승인하지 않고 별도 closure와 원본 archive를 다시
+  확인한다. 실제 독립 producer 배치, phase/fault/terminal 전체 원본 생성
+  및 closure 발행은 아직 미수행.
+- D03-R4: 공유 엔진의 final 시작 시 동일 wall/mono cap을 fork 부모에
+  한 번 전달하고, 기존 cap보다 늘릴 수 없게 한다. parent는 cut-off를
+  줄이고 마지막 capture/complete fsync/readback 및 reaping을 포함한다.
+  종료 늦음/ABI 오류/미회수 worker는 HOLD. 실제 DB/monitor/owner 전체
+  시간이 보장되었다는 뜻이 아니며 실측은 하지 않았다.
+- D04-R4: 운영 setns/LIVE_ENABLED를 우회하지 않는 별도 격리 peer
+  protocol이 고정 role, pinned PID/start/boot와 namespace, 실제
+  read-only PG self/pg_stat_activity source/cluster, close ACK 이후
+  독립 monitor의 PID 부재를 요구한다. 단일 연결/고정 query만 허용한다.
+  사전 배치된 peer 접속 및 독립 monitor와 원본 ledger의 실제 실행
+  수명 연결은 미완료. Writer 로그인 또는 source 차단 증거가 아니다.
+- D06-R1: terminal monitor 및 witness의 정확한 Linux process identity
+  구조, same-boot/different-PID 및 원본 witness-review binding을 요구한다.
+  PID만, 다른 boot, 동일 OS PID, caller 자체 pin 및 원본 없는 복사본은 HOLD.
+  이전 positive fixture의 불완전 PID-only 값을 실제 schema로 강화하고
+  기존 COMMIT fixture를 runner 쓰기 금지 계약으로 변경했다 (시험 삭제 없음).
+
+집중 검증: **675 + 39 = 714 PASS**. 합성 경계의 공통 엔진 예약 전후,
+forward 이전/이후, handoff, inverse, history, 종료 cap/reaping,
+원본·프로세스·namespace 결합 및 실제 파일 CAS/원복을 검증했다. 현재
+클라우드 user namespace에는 UID1000만 매핑되어 UID70 POSIX ACL
+setxattr는 EINVAL이므로 새 파일 시험은 xattr을 모의하고 실제
+파일·inode·fsync를 사용한다. 실 UID70 ACL 재측정은 하지 않았다.
+
+운영/격리/실제 DB 접속, KIS, 토큰/승인 발급·소비, MD08 활성화,
+기존 증적 변경·삭제, 자동 재시도, PR 병합 없음. 25+25+5,
+refresh 5초, total 60초, timer 600초 및 MD06 우선권 유지.
+**이 변경은 실제 전체 경로 종결이 아니다.** 남은 물리 연결을
+실행 가능한 고정 lab runtime으로 통합하고 독립 검토하기 전
+실측/병합/운영 전환 HOLD이며, 원본 증적이나 timing pin을 발행하지 않는다.

@@ -49,22 +49,40 @@ def _sources(run,reviewed):
             "R4G_ARCHIVE_INDEPENDENT_PIN")
     candidate=json.loads(raw["validation-capture.json"])["candidate"]
     phases=("forward",) if candidate["scenario"]=="forward_verified" else ("forward","inverse")
-    names={"fault.json","session-ledger-bundle.json","terminal.root-receipt"}
+    names={"fault.json","session-ledger-bundle.json","terminal.root-receipt","terminal.witness-review.json"}
     if candidate["scenario"]=="commit_uncertain_inverse_verified":
-        names.add("pg-commit-observation.json")
+        names.update(("pg-commit-observation.json","pg-commit-observer-review.json"))
     for phase in phases:
         names.update(phase+x for x in (".root-proof",".root-proof-attempt",".root-witness"))
         if phase=="inverse" or len(phases)==1:
             names.update(phase+x for x in (".root-catalog",".root-catalog-attempt"))
     require(set(independent)==names and "inventory.json" not in raw,
             "R4G_ARCHIVE_INDEPENDENT_SET")
+    witness_path=v.ROOT/("witness-review-"+run+".json")
+    witness_raw=v._read(witness_path,65536)
+    witness_pin=site._root_pin(witness_path.with_suffix(".sha256"))
+    require(witness_raw==independent["terminal.witness-review.json"]
+            and ops.digest(witness_raw)==witness_pin,"R4G_ARCHIVE_WITNESS_ORIGINAL_PIN")
     combined={**raw,**independent}
+    if candidate["scenario"]=="commit_uncertain_inverse_verified":
+        from . import md08_f5n_r4g_observer as observer
+        manifest=json.loads(raw["validation-manifest.json"])
+        original,original_pin=observer._review(manifest)
+        require(encode(original)==independent[observer.REVIEW_NAME]
+                and ops.digest(independent[observer.REVIEW_NAME])==original_pin,
+                "R4G_ARCHIVE_COMMIT_OBSERVER_PIN")
+    from .md08_f5n_r4g_sessions import read_validation_bundle
+    bundle=read_validation_bundle(run,candidate,
+        {k:json.loads(data) for k,data in independent.items() if k.endswith(".root-proof")},
+        reviewed["review"])
+    require(independent["session-ledger-bundle.json"]==encode(bundle),
+            "R4G_ARCHIVE_ORIGINAL_LEDGER_DRIFT")
     # Mechanical inventories only. No missing observation/receipt synthesized.
     validation_names={"validation-manifest.json","validation-reservation.json","validation-complete.json",
               "validation-capture.json","validation-refresh-proof.json","validation-refresh-source.json",
               "validation-catalog-evidence.json","validation-md06-refresh.json","validation-initial-state.json"}
     from .md08_f5n_r4g_terminal import INTENT
-    core={k:data for k,data in combined.items() if k not in validation_names|{INTENT,"terminal.root-receipt"}}
+    core={k:data for k,data in combined.items() if k not in validation_names|{INTENT,"terminal.root-receipt","terminal.witness-review.json"}}
     combined["inventory.json"]=encode({"purpose":trace.ARCHIVE_PURPOSE,"run":run,
            "source_records":{k:ops.digest(data) for k,data in core.items()},
            "late_record":"ABSENT_AT_INDEPENDENT_SOURCE_SCAN","production_admission":"HOLD"})
@@ -116,6 +134,29 @@ def publish_validation_archive(run):
     wall,mono=time.time()+10,time.monotonic()+10
     return _bounded_work(lambda:_publish(run,lambda:_remaining(mono-.2,wall-.2)),
                           wall-.2,mono-.2,hard_end=(wall,mono),return_value=True)
+
+
+def reviewed_originals(run,archive_sha):
+    """A caller-supplied archive digest cannot establish independent closure.
+    Require the immutable root review AND the original sources again.
+    """
+    reviewed,_=_input(run)
+    raw,records,_=_sources(run,reviewed)
+    complete=raw["validation-complete.json"]
+    closure=v.ROOT/("reviewed-closure-"+run+".json")
+    data=v._read(closure,65536)
+    pin=site._root_pin(closure.with_suffix(".sha256"))
+    require(encode(json.loads(data))==data and ops.digest(data)==pin and json.loads(data)=={
+        "purpose":"F5N_R4G_INDEPENDENT_CLOSURE_V1","run":run,
+        "complete_sha":ops.digest(complete),"archive_sha":archive_sha,
+        "worker_reaped":True,"owned_sessions_absent":True,"production_admission":"HOLD"},
+        "R4G_ARCHIVE_CLOSURE_PIN")
+    checked=verify_prior_archive(run,archive_sha,complete,raw["validation-capture.json"],
+                                 raw["validation-reservation.json"])
+    require(_sources(run,reviewed)==(raw,records,reviewed["source_sha"])
+            and v._read(closure,65536)==data and site._root_pin(closure.with_suffix(".sha256"))==pin,
+            "R4G_ARCHIVE_CLOSURE_DRIFT")
+    return checked,reviewed
 
 
 def verify_prior_archive(run,archive_sha,complete,capture,reservation):

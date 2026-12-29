@@ -189,7 +189,29 @@ def _worker(value, raw, pin, facts, run_dir):
                 guard()
                 require(lab.verify_final_history() is True,"R4G_VALIDATION_HISTORY")
                 m.budget.final_guard()
-            outcome=n._execute_once(machine,boundary,lambda m:_attempt(m,value),final_history)
+            def final_start(budget):
+                from .md08_f5n_independent import tighten_worker_deadline
+                wall,mono=time.time(),time.monotonic()
+                tighten_worker_deadline(min(budget.wall_end,wall+d.FINAL_SECONDS),
+                                        min(budget.monotonic_end,mono+d.FINAL_SECONDS))
+                budget.begin_final(wall=wall,monotonic=mono)
+            def before_inverse(m,code):
+                if value["scenario"]!="commit_uncertain_inverse_verified":
+                    return
+                fault=capture.fault
+                require(code=="DB_R2_SQL_OUTCOME_UNCERTAIN" and fault is not None and
+                        fault["operation"]=="commit" and fault["fully_dispatched_commit"] is True
+                        and fault["acl_commit"] is True,"R4G_LAB_COMMIT_FAULT")
+                wall=min(m.budget.wall_end-d.INVERSE_SECONDS-d.FINAL_SECONDS,
+                         time.time()+d.HANDOFF_SECONDS)
+                mono=min(m.budget.monotonic_end-d.INVERSE_SECONDS-d.FINAL_SECONDS,
+                         time.monotonic()+d.HANDOFF_SECONDS)
+                from .md08_f5n_r4g_checker import _remaining
+                require(_remaining(mono,wall)>0,"R4G_LAB_COMMIT_HANDOFF")
+                lab.capture_commit(wall,mono)
+                _remaining(mono,wall)
+            outcome=n._execute_once(machine,boundary,lambda m:_attempt(m,value),final_history,
+                                    final_start=final_start,before_inverse=before_inverse)
         except BaseException as exc:
             primary=exc
             raise
@@ -216,7 +238,20 @@ def _worker(value, raw, pin, facts, run_dir):
         ops.once(run_dir/"capture.json",encode(candidate))
         ops.once(run_dir/"validation-capture.json",data)
         machine.budget.final_guard()
-        return ops.digest(data)
+        # Completion belongs to the same tightened, supervised final window.
+        digest=ops.digest(data)
+        require(_read(run_dir/"capture.json",65536)==encode(candidate)
+                and _read(run_dir/"validation-capture.json",65536)==data,
+                "R4G_VALIDATION_CAPTURE_DRIFT")
+        machine.budget.final_guard()
+        _guard_manifest(value,raw,pin,facts)
+        complete=encode({"purpose":PURPOSE,"run":value["run"],
+                         "capture_sha":digest,"production_admission":"HOLD"})
+        ops.once(run_dir/"validation-complete.json",complete)
+        require(_read(run_dir/"validation-complete.json",65536)==complete,
+                "R4G_VALIDATION_COMPLETION_DRIFT")
+        machine.budget.final_guard()
+        return digest
 
 
 @contextmanager
@@ -294,8 +329,9 @@ def _reserved_validation(value,raw,pin,facts,expires,mono_end):
                     "R4G_VALIDATION_CAPTURE_DRIFT")
             _guard_manifest(value,raw,pin,facts)
             guard()
-            ops.once(run_dir/"validation-complete.json",encode({"purpose":PURPOSE,"run":value["run"],
-                     "capture_sha":digest,"production_admission":"HOLD"}))
+            require(_read(run_dir/"validation-complete.json",65536)==encode({
+                "purpose":PURPOSE,"run":value["run"],"capture_sha":digest,
+                "production_admission":"HOLD"}),"R4G_VALIDATION_COMPLETION_DRIFT")
             guard()
             return digest
         except Exception as exc:
@@ -342,7 +378,7 @@ def run_validation():
     end=mono+expires-wall
     require(min(expires-time.time(),end-time.monotonic())>=55.2,"R4G_VALIDATION_WINDOW")
     digest=_bounded_work(lambda:_reserved_validation(value,raw,pin,facts,expires-.2,end-.2),
-                        expires-.2,end-.2,hard_end=(expires,end))
+                        expires-.2,end-.2,hard_end=(expires,end),deadline_updates=True)
     check_time=min(expires-time.time(),end-time.monotonic())
     require(check_time>0,"R4G_VALIDATION_READBACK_LATE")
     return {"scope":"ISOLATED_VALIDATION_CANDIDATE_ONLY","capture_sha":digest,

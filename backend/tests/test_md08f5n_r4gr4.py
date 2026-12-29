@@ -92,11 +92,11 @@ class TerminalReceipt(TestCase):
         self.witness={"request":ops.digest(encode(self.request)),"run":HEX,"cluster":"123",
                 "generation":HEX,"monitor_pid":7,"witness_pid":8,"witness_born":self.wall-20,
                 "monitor_started":self.wall-10,"observed":self.wall+.1,"observed_mono":self.mono+.1,
-                "witness_pin":HEX,"witness_process":{"pid":10},"absent":True,
+                "witness_pin":HEX,"witness_process":{"pid":10,"start":"100","boot":"12345678-1234-1234-1234-123456789abc"},"absent":True,
                 "scope":"PREEXISTING_INDEPENDENT_SESSION"}
         self.receipt={"purpose":terminal.PURPOSE,"run":HEX,"phase":"forward",
                 "intent_sha":ops.digest(encode(self.value)),"monitor":{"request":self.witness["request"],
-                "closed_backend":7,"absent":True,"monitor":{"pid":9},"witness":self.witness,
+                "closed_backend":7,"absent":True,"monitor":{"pid":9,"start":"200","boot":"12345678-1234-1234-1234-123456789abc"},"witness":self.witness,
                 "finish_request":self.request},"observed":self.wall+.2,"observed_mono":self.mono+.2,
                 "production_admission":"HOLD"}
 
@@ -222,7 +222,9 @@ class IsolatedBinding(TestCase):
         program.manifest={"run":HEX}
         program.guard=Mock();program._matches=Mock(return_value=True);program._write=Mock()
         observation={"status":"committed","xid":"123"}
-        with patch.object(lab,"observe_commit",return_value=observation):
-            self.assertEqual(program.capture_commit(Mock(),HEX),observation)
-        program._write.assert_called_once_with("pg-commit-observation.json",observation)
-        with self.assertRaisesRegex(tx.Hold,"INVERSE_OWNERSHIP"):program.capture_commit(Mock(),HEX)
+        from app.md08_f5n_r4g_observer import CommitObserver
+        observer=CommitObserver(program.manifest)
+        with patch.object(observer,"capture",return_value=observation),patch.object(observer,"matches",return_value=True):
+            self.assertEqual(program.capture_commit(observer,HEX),observation)
+        program._write.assert_not_called()
+        with self.assertRaisesRegex(tx.Hold,"INVERSE_OWNERSHIP"):program.capture_commit(observer,HEX)

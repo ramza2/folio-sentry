@@ -141,6 +141,7 @@ class ACLProgram:
         self.ready=None
         self.identities={}
         self.commit_observation=None
+        self.commit_observer=None
 
     def _write(self,name,value):
         self.guard()
@@ -213,9 +214,12 @@ class ACLProgram:
         require(self.intent is not None and self.ready is not None and
                 self.commit_observation is None and self._matches(n.ACL_INTENT,self.intent)
                 and self._matches(n.ACL_READY,self.ready),"R4G_LAB_ACL_INVERSE_OWNERSHIP")
-        value=observe_commit(monitor,self.manifest,self.intent,
-                             expected_generation=expected_generation,guard=self.guard)
-        self._write("pg-commit-observation.json",value)
+        from .md08_f5n_r4g_observer import CommitObserver
+        require(type(monitor) is CommitObserver and monitor.manifest==self.manifest,
+                "R4G_LAB_INDEPENDENT_COMMIT_OBSERVER")
+        value=monitor.capture(self.intent,expected_generation,self.guard)
+        require(monitor.matches(value),"R4G_LAB_COMMIT_WITNESS")
+        self.commit_observer=monitor
         self.commit_observation=value
         return value
 
@@ -262,7 +266,8 @@ class ACLProgram:
         # Confirmed COMMIT has its own durable readback; an uncertain COMMIT
         # requires the pre-inverse independent raw witness.
         if not os.path.lexists(self.root/n.ACL_COMMIT):
-            require(observation is not None and self._matches("pg-commit-observation.json",observation)
+            require(observation is not None and self.commit_observer is not None
+                    and self.commit_observer.matches(observation)
                     and observation["monitor_pid"]!=seen["pid"]
                     and observation["intent_sha"]==ops.digest(encode(self.intent))
                     and observation["xid"]==self.intent["xid"] and observation["status"]=="committed"

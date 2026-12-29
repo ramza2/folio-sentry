@@ -116,15 +116,27 @@ def guarded_work(ledger, monitor, review, work, expires, mono_end, runner):
     return result
 
 
+def read_validation_bundle(run,candidate,phase_records,review):
+    """Fixed original lab ledger root, never the production channel path."""
+    from .md08_f5n_r4g_validation import ROOT
+    require(ops.hex64(run),"R4G_LEDGER_RUN")
+    return _read_original_bundle(ROOT/("observer-ledgers-"+run),run,candidate,phase_records,review)
+
+
 def read_original_bundle(run, candidate, phase_records, review):
     """Independent stable read of the fixed root session journal locations.
     Returns material for a separate immutable archive, does not publish it.
     """
-    from . import md08_f5n_ready as ready, md08_f5n_transition as n
+    from . import md08_f5n_ready as ready
+    require(ops.hex64(run),"R4G_LEDGER_RUN")
+    return _read_original_bundle(ready.channel_path(run).parent,run,candidate,phase_records,review)
+
+
+def _read_original_bundle(root,run,candidate,phase_records,review):
+    from . import md08_f5n_transition as n
     from .md08_f5n_independent import root_parents
     from .md08_f5n_r4g_trace import _read_complete_archive, verify_session_bundle
     require(ops.hex64(run) and run==candidate["run"],"R4G_LEDGER_RUN")
-    root=ready.channel_path(run).parent
     root_parents(root)
     prefix="r4g-"+run+"-sessions-"
     paths=sorted(root.glob(prefix+"*"))

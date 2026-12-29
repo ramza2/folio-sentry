@@ -487,6 +487,8 @@ def _witness_review(review):
             and type(value["backend_pid"]) is int and value["backend_pid"]>0
             and type(value["born"]) in (float,int) and 0<value["born"]<time.time(),
             "R4G_WITNESS_REVIEW")
+    from .md08_f5n_authority import validate_process_identity
+    validate_process_identity(value["process"])
     return value,pin
 
 
@@ -506,6 +508,8 @@ def verify_witness(value,request,monitor_pid):
             and 0<value["witness_born"]<value["monitor_started"]<=value["observed"]<request["expires"]
             and 0<value["observed_mono"]<request["mono_end"],
             "R4G_WITNESS_RECEIPT")
+    from .md08_f5n_authority import validate_process_identity
+    validate_process_identity(value["witness_process"])
     return value
 
 

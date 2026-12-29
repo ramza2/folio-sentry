@@ -277,7 +277,20 @@ def _bounded_checker(connect, review, review_sha, phase, request):
             require(reaped, "DB_R2_CHECKER_UNREAPED")
 
 
-def _bounded_work(work, expires, mono_end, *, return_value=False, keep_fds=(), hard_end=None):
+# Only an opted-in owned child can shorten its supervisor's deadline.
+# Nested bounded operations never inherit the outer update channel.
+from contextvars import ContextVar
+_DEADLINE_UPDATE = ContextVar("r4g_deadline_update",default=None)
+
+
+def tighten_worker_deadline(wall,mono):
+    update=_DEADLINE_UPDATE.get()
+    require(update is not None,"R4G_DEADLINE_CHANNEL")
+    update(wall,mono)
+
+
+def _bounded_work(work, expires, mono_end, *, return_value=False, keep_fds=(), hard_end=None,
+                  deadline_updates=False):
     """Bound the ENTIRE independent phase operation (including readback and
     publication), not just connector I/O. A single owned worker; no nested
     process, no automatic restart. Never return a late digest.
@@ -292,6 +305,7 @@ def _bounded_work(work, expires, mono_end, *, return_value=False, keep_fds=(), h
         require(left>0,"DB_R2_CHECKER_DEADLINE")
         return left
     remaining()
+    require(not deadline_updates or hard_end is not None,"R4G_DEADLINE_CHANNEL")
     # Strict callers reserve reaping before the absolute hard deadline.
     if hard_end is not None:
         require(expires <= hard_end[0]-.02 and mono_end <= hard_end[1]-.02,
@@ -319,7 +333,24 @@ def _bounded_work(work, expires, mono_end, *, return_value=False, keep_fds=(), h
                 if number>2 and number!=keep and number not in keep_fds:
                     try:os.close(number)
                     except OSError:pass
-            digest=work()
+            updated=False
+            def update(wall,mono):
+                nonlocal expires,mono_end,hard_end,updated
+                import math
+                require(not updated and all(type(x) in (float,int) and math.isfinite(x) for x in (wall,mono))
+                        and time.time()+d.REAP_SECONDS<wall<=hard_end[0]
+                        and time.monotonic()+d.REAP_SECONDS<mono<=hard_end[1],
+                        "R4G_DEADLINE_UPDATE")
+                d._send(child,{"deadline":[wall,mono]},remaining)
+                updated=True
+                hard_end=(wall,mono)
+                expires=min(expires,wall-d.REAP_SECONDS)
+                mono_end=min(mono_end,mono-d.REAP_SECONDS)
+                remaining()
+            token=_DEADLINE_UPDATE.set(update if deadline_updates else None)
+            try:
+                digest=work()
+            finally:_DEADLINE_UPDATE.reset(token)
             require(return_value or ops.hex64(digest),"DB_R2_CHECKER_OUTCOME")
             d._send(child,{"receipt":digest},remaining)
         except BaseException as exc:
@@ -337,6 +368,17 @@ def _bounded_work(work, expires, mono_end, *, return_value=False, keep_fds=(), h
     reaped=False
     try:
         result=d._recv(parent,remaining)
+        if type(result) is dict and set(result)=={"deadline"}:
+            import math
+            ends=result["deadline"]
+            require(deadline_updates and type(ends) is list and len(ends)==2
+                    and all(type(x) in (float,int) and math.isfinite(x) for x in ends)
+                    and 0<ends[0]<=hard_end[0] and 0<ends[1]<=hard_end[1],
+                    "R4G_DEADLINE_UPDATE")
+            hard_end=tuple(ends)
+            expires=min(expires,ends[0]-d.REAP_SECONDS)
+            mono_end=min(mono_end,ends[1]-d.REAP_SECONDS)
+            result=d._recv(parent,remaining)
         while True:
             done,status=os.waitpid(pid,os.WNOHANG)
             if done:

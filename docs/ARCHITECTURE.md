@@ -248,3 +248,14 @@ namespace의 주소 검증, root 독립 archive 후보와 원본 재검증을 �
 격리 lab의 UID 분리 config/peer/observer 연결 및 실제 시간 실측은 미완료로
 남아 검증 실행과 운영 전환 gate는 OFF를 유지한다.
 상세: `docs/MD08C5F5N_R4G_INDEPENDENT_MEASUREMENT.md`.
+
+### MD08C5-F5N R4-G-R5 isolated review boundary (OFF)
+
+R5 isolates config publication (UID1000/70), fixed pre-staged peer identity
+and COMMIT observer originals from the root runner. The final worker's
+wall/monotonic window can only shrink the supervisor's hard deadline; an
+archive candidate requires separately pinned original ledgers and terminal
+witness review. The isolated provider's full owner/refresh/SQL/peer and
+observer lifecycle is not yet connected. Both validation and production gates
+remain OFF; no measured timing, operational approval or actual transition is
+issued. See `MD08C5F5N_R4G_INDEPENDENT_MEASUREMENT.md` for precise gaps.

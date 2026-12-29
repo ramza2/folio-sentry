@@ -67,6 +67,11 @@ def verify_receipt(receipt, value, monitor_pid, *, now, mono):
             "R4G_TERMINAL_MONITOR_REQUEST")
     from .md08_f5n_r4g_connect import verify_witness
     witness=verify_witness(m["witness"],request,monitor_pid)
+    from .md08_f5n_authority import validate_process_identity
+    monitor=validate_process_identity(m["monitor"])
+    observer=validate_process_identity(witness["witness_process"])
+    require(monitor["pid"]!=observer["pid"] and monitor["boot"]==observer["boot"],
+            "R4G_TERMINAL_PROCESS_ALIAS")
     require(witness["observed"]<=receipt["observed"] and witness["observed_mono"]<=receipt["observed_mono"],
             "R4G_TERMINAL_MONITOR_TIME")
     require(all(type(x) in (int,float) and math.isfinite(x) for x in
@@ -75,3 +80,21 @@ def verify_receipt(receipt, value, monitor_pid, *, now, mono):
             and receipt["observed_mono"]<=mono<value["mono_end"],
             "R4G_TERMINAL_LATE")
     return ops.digest(encode(receipt))
+
+
+def verify_witness_review(review, receipt, *, expected_pin):
+    """Archive must retain the independently pinned original witness review.
+    A hash-shaped value in the receipt is not the reviewed process identity.
+    """
+    from .md08_f5n_authority import validate_process_identity
+    witness=receipt["monitor"]["witness"]
+    request=receipt["monitor"]["finish_request"]
+    require(type(review) is dict and set(review)=={"run","cluster","generation","process",
+            "backend_pid","born","production_admission"}
+            and ops.digest(encode(review))==expected_pin==witness["witness_pin"]
+            and all(review[k]==request[k] for k in ("run","cluster","generation"))
+            and review["backend_pid"]==witness["witness_pid"]
+            and review["born"]==witness["witness_born"]
+            and validate_process_identity(review["process"])==witness["witness_process"]
+            and review["production_admission"]=="HOLD","R4G_TERMINAL_WITNESS_REVIEW")
+    return expected_pin

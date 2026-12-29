@@ -540,7 +540,7 @@ def _strict_records(candidate, records, *, review, document, bound, independent=
     if independent:
         extras.add("session-ledger-bundle.json")
         if scenario=="commit_uncertain_inverse_verified":
-            extras.add("pg-commit-observation.json")
+            extras.update(("pg-commit-observation.json","pg-commit-observer-review.json"))
     for phase in phases:
         core.update((d.PHASE_RECORDS[phase],p.REQUEST_NAMES[phase],phase+".root-proof",phase+".root-witness"))
         extras.add(phase+".root-proof-attempt")
@@ -646,6 +646,14 @@ def _strict_records(candidate, records, *, review, document, bound, independent=
     if independent and scenario=="commit_uncertain_inverse_verified":
         verify_commit_observation(values["pg-commit-observation.json"], candidate, values[n.ACL_INTENT],
                                   values["forward.root-proof"], review, monitor_pid=monitor_pid)
+        from .md08_f5n_authority import validate_process_identity
+        observer=values["pg-commit-observer-review.json"]
+        require(observer["run"]==run and observer["cluster"]==review["cluster"]
+                and observer["backend_pid"]==monitor_pid and observer["production_admission"]=="HOLD"
+                and observer["runner"]==values["forward.root-witness"]["parent"]
+                and validate_process_identity(observer["observer"])["pid"]!=observer["runner"]["pid"]
+                and observer["observer"]["boot"]==observer["runner"]["boot"],
+                "R4G_ARCHIVE_COMMIT_OBSERVER_IDENTITY")
     if n.ACL_INVERSE in records:
         require(inverse and n.ACL_READY in records and values[n.ACL_INVERSE]==
                 {"ready":values[n.ACL_READY],"review_sha":run,"phase":"acl-inverse"},
@@ -775,7 +783,7 @@ def _audit_validation_records(records,pin,*,review,document,bound):
             "capture_sha":ops.digest(records["validation-capture.json"]),"production_admission":"HOLD"},
             "R4G_VALIDATION_ARCHIVE_RESERVATION")
     from . import md08_f5n_r4g_terminal as terminal
-    terminal_names={terminal.INTENT,"terminal.root-receipt"}
+    terminal_names={terminal.INTENT,"terminal.root-receipt","terminal.witness-review.json"}
     require(terminal_names<=set(records),"R4G_VALIDATION_TERMINAL_MISSING")
     intent=json.loads(records[terminal.INTENT])
     receipt=json.loads(records["terminal.root-receipt"])
@@ -789,6 +797,10 @@ def _audit_validation_records(records,pin,*,review,document,bound):
     # Same independent monitor across all session ledgers and terminal receipt.
     monitor_pid=verify_session_bundle(ledgers,candidate,{k:json.loads(raw) for k,raw in records.items()},review)
     terminal.verify_receipt(receipt,intent,monitor_pid,now=candidate["wall"]["final"],mono=candidate["mono"]["final"])
+    witness_raw=records["terminal.witness-review.json"]
+    witness_review=json.loads(witness_raw)
+    require(encode(witness_review)==witness_raw,"R4G_TERMINAL_WITNESS_REVIEW")
+    terminal.verify_witness_review(witness_review,receipt,expected_pin=ops.digest(witness_raw))
     require(intent["catalog_sha"]==ops.digest(records[phase+".root-catalog"]) and
             receipt["monitor"]["finish_request"]["cluster"]==review["cluster"] and
             receipt["monitor"]["finish_request"]["generation"]==review["sql_generation"],
@@ -919,8 +931,13 @@ def _review_validation_package(bundles, historical):
         _validation_catalog(b["catalog_evidence"],doc)
         p.validate_md06_refresh_receipt(b["refresh_receipt"],doc)
         m.refresh_source_digests(b["refresh_source"],proof)
-        checked=audit_validation_archive(b["archive"],expected_pin=b["expected_pin"],
-                                         review=review,document=doc,bound=bound)
+        from . import md08_f5n_r4g_archive as archive
+        from pathlib import Path
+        require(Path(b["archive"])==archive.archive_path(candidate["run"]),
+                "R4G_VALIDATION_ARCHIVE_SCOPE")
+        checked,independent_review=archive.reviewed_originals(candidate["run"],b["expected_pin"])
+        require(independent_review["review"]==review and independent_review["document"]==doc
+                and independent_review["bound"]==bound,"R4G_ARCHIVE_REVIEW_DRIFT")
         require(checked["run"]==candidate["run"]
                 and checked["candidate_sha256"]==ops.digest(encode(candidate)),
                 "R4G_VALIDATION_CAPTURE_DRIFT")

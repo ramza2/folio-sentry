@@ -14,6 +14,23 @@ from .md08_f5d_evidence import encode
 from .md08_f5d_transition import require
 
 
+def validate_process_identity(value):
+    """Exact Linux process identity, including boot and PID-reuse fence."""
+    import re
+    import uuid
+    require(type(value) is dict and set(value)=={"pid","start","boot"}
+            and type(value["pid"]) is int and value["pid"]>0
+            and type(value["start"]) is str
+            and re.fullmatch("[1-9][0-9]{0,19}",value["start"]) is not None
+            and type(value["boot"]) is str,"R4G_PROCESS_IDENTITY")
+    try:
+        valid=str(uuid.UUID(value["boot"]))==value["boot"]
+    except (ValueError,AttributeError):
+        valid=False
+    require(valid,"R4G_PROCESS_IDENTITY")
+    return value
+
+
 def process_identity(pid):
     from .md08_f5f_prepare import _process_start, _proc_read
     require(type(pid) is int and pid > 0, "DB_R3_PARENT_PID")
@@ -22,7 +39,7 @@ def process_identity(pid):
     import uuid
     require(str(uuid.UUID(boot)) == boot and _process_start(pid) == start,
             "DB_R3_PROCESS_DRIFT")
-    return {"pid": pid, "start": start, "boot": boot}
+    return validate_process_identity({"pid": pid, "start": start, "boot": boot})
 
 
 def lock_paths(root, paths):

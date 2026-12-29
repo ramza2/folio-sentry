@@ -1190,7 +1190,7 @@ def execute_once(machine, boundary):
     return _execute_once(machine,boundary,_production_attempt,_production_final_history)
 
 
-def _execute_once(machine, boundary, record_attempt, final_history):
+def _execute_once(machine, boundary, record_attempt, final_history, *, final_start=None, before_inverse=None):
     """Shared execution engine. Only the separate, pinned validation runtime
     may call this private core with its own isolated reservation/history.
     apply_reviewed never accepts injectable callbacks or a validation switch.
@@ -1227,6 +1227,8 @@ def _execute_once(machine, boundary, record_attempt, final_history):
                 outcome = Outcome("HOLD", "FORWARD", code, "NOT_STARTED")
             else:
                 try:
+                    if before_inverse is not None:
+                        before_inverse(machine,code)
                     machine.select_inverse()
                     require(machine.quiet(), "DB_PRIORITY")
                     ops.once(machine.root/INVERSE, encode({"review_sha": machine.review_sha,
@@ -1246,7 +1248,8 @@ def _execute_once(machine, boundary, record_attempt, final_history):
         # Final slack protects full historical readback and result publication.
         if isinstance(getattr(machine,"budget",None),r2.Deadline):
             try:
-                machine.budget.begin_final()
+                if final_start is None:machine.budget.begin_final()
+                else:final_start(machine.budget)
                 machine.budget.final_guard()
                 final_history(machine)
                 machine.budget.final_guard()
