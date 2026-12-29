@@ -330,7 +330,9 @@ def _audit_phase_records(candidate, records, *, expected_pin, review, document, 
     require(candidate["purpose"] == PURPOSE and candidate["scope"] == "UNREVIEWED_CAPTURE"
             and candidate["production_admission"] == "HOLD"
             and candidate["bindings"] == {k: document[k] for k in BINDINGS}
-            and ops.digest(encode(review)) == run == bound["review"]
+            and run == bound["review"]
+            and (ops.digest(encode(review))==run if validation is None else
+                 document.get("review_sha",ops.digest(encode(review)))==run==validation["run"])
             and ops.digest(encode(document)) == bound["prearm"]
             and ready.binding(run, bound["prearm"], document, bound["timing"],
                               bound["refresh_evidence"]) == bound, "R4G_RECORD_BINDING")
@@ -457,6 +459,7 @@ def review_package(bundles):
 # The pin includes every directory entry, its metadata, the exact candidate,
 # the independently recorded fault and complete ownership/late inventory.
 ARCHIVE_ROOT = "/home/ramza/.foliosentry-archive/evidence"
+VALIDATION_ARCHIVE_ROOT = "/var/lib/folio-sentry/f5n-r4g-validation/independent-archives"
 ARCHIVE_PURPOSE = "F5N_R4G_INDEPENDENT_COMPLETE_ARCHIVE_V1"
 
 
@@ -706,14 +709,22 @@ def audit_validation_archive(archive, *, expected_pin, review, document, bound):
     from . import md08_f5n_r4g_validation as v
     from . import md08_f5n_transition as n, md08_f5n_prearm as prearm
     path=Path(archive)
-    require(path.parent==Path(ARCHIVE_ROOT) and path.name=="r4g-validation-independent-"+bound["review"],
+    require(path.parent==Path(VALIDATION_ARCHIVE_ROOT) and path.name=="r4g-validation-independent-"+bound["review"],
             "R4G_VALIDATION_ARCHIVE_SCOPE")
     records,pin=_read_complete_archive(path,0)
     require(ops.hex64(expected_pin) and pin==expected_pin,"R4G_ARCHIVE_PIN")
+    return _audit_validation_records(records,pin,review=review,document=document,bound=bound)
+
+
+def _audit_validation_records(records,pin,*,review,document,bound):
+    import json
+    from . import md08_f5n_r4g_validation as v
+    from . import md08_f5n_prearm as prearm
     required={"validation-manifest.json","validation-reservation.json","validation-complete.json",
               "validation-capture.json","validation-inventory.json",
               "validation-refresh-proof.json","validation-refresh-source.json",
-              "validation-catalog-evidence.json","validation-md06-refresh.json"}
+              "validation-catalog-evidence.json","validation-md06-refresh.json",
+              "validation-initial-state.json"}
     require(required<=set(records) and "validation-hold.json" not in records,"R4G_VALIDATION_ARCHIVE_RECORDS")
     values={k:json.loads(records[k]) for k in required}
     require(all(encode(values[k])==records[k] for k in required),"R4G_VALIDATION_ARCHIVE_CANONICAL")
@@ -728,6 +739,8 @@ def audit_validation_archive(archive, *, expected_pin, review, document, bound):
     run=bound["review"]
     v.validate_manifest(manifest,manifest["timer_checked"])
     _validation_prearm(document,review,bound["review"])
+    from .md08_f5n_r4g_lab import verify_initial_binding
+    verify_initial_binding(manifest,values["validation-initial-state.json"],review,document)
     from . import md08_f5n_ready as ready, md08_f5n_measured as measured
     proof_raw=records["validation-refresh-proof.json"]
     proof=ready.validate_refresh(proof_raw,document)
@@ -740,6 +753,8 @@ def audit_validation_archive(archive, *, expected_pin, review, document, bound):
     _validation_catalog(records["validation-catalog-evidence.json"],document)
     prearm.validate_md06_refresh_receipt(records["validation-md06-refresh.json"],document)
     measured.refresh_source_digests(source_raw,proof)
+    require(measured.capture_digests(json.loads(source_raw)["before"])==
+            values["validation-initial-state.json"]["initial_sources"],"R4G_VALIDATION_INITIAL_SOURCES")
     manifest_sha=ops.digest(records["validation-manifest.json"])
     require(review["approval"] is None and manifest["run"]==run==candidate["run"]
             and manifest["cluster"]==review["cluster"]
@@ -759,7 +774,37 @@ def audit_validation_archive(archive, *, expected_pin, review, document, bound):
             and values["validation-complete.json"]=={"purpose":v.PURPOSE,"run":run,
             "capture_sha":ops.digest(records["validation-capture.json"]),"production_admission":"HOLD"},
             "R4G_VALIDATION_ARCHIVE_RESERVATION")
-    original={k:raw for k,raw in records.items() if k not in required}
+    from . import md08_f5n_r4g_terminal as terminal
+    terminal_names={terminal.INTENT,"terminal.root-receipt"}
+    require(terminal_names<=set(records),"R4G_VALIDATION_TERMINAL_MISSING")
+    intent=json.loads(records[terminal.INTENT])
+    receipt=json.loads(records["terminal.root-receipt"])
+    require(encode(intent)==records[terminal.INTENT] and encode(receipt)==records["terminal.root-receipt"],
+            "R4G_VALIDATION_TERMINAL_CANONICAL")
+    phase="forward" if candidate["scenario"]=="forward_verified" else "inverse"
+    common=json.loads(records[prearm.BUDGET_RECORD])
+    terminal.validate_intent(intent,run,phase,common,now=receipt["observed"]-.000001,
+        mono=receipt["observed_mono"]-.000001,expires=intent["wall_end"],mono_end=intent["mono_end"])
+    ledgers=json.loads(records["session-ledger-bundle.json"])
+    # Same independent monitor across all session ledgers and terminal receipt.
+    monitor_pid=verify_session_bundle(ledgers,candidate,{k:json.loads(raw) for k,raw in records.items()},review)
+    terminal.verify_receipt(receipt,intent,monitor_pid,now=candidate["wall"]["final"],mono=candidate["mono"]["final"])
+    require(intent["catalog_sha"]==ops.digest(records[phase+".root-catalog"]) and
+            receipt["monitor"]["finish_request"]["cluster"]==review["cluster"] and
+            receipt["monitor"]["finish_request"]["generation"]==review["sql_generation"],
+            "R4G_VALIDATION_TERMINAL_BINDING")
+    from . import md08_f5n_transition as n, md08_f5n_deadline as d
+    result=json.loads(records[n.RESULT])
+    final=json.loads(records[d.FINAL_RECORD])
+    require(intent["outcome"]=={"status":result["candidate_status"],"code":result["candidate_code"],
+                "stage":result["stage"],"inverse":result["inverse"]}
+            and intent["wall_end"]==final["final_wall_end"] and intent["mono_end"]==final["final_monotonic_end"]
+            and candidate["wall"][phase+"_closed"]<=receipt["observed"]<=final["observed_wall"]
+            and candidate["mono"][phase+"_closed"]<=receipt["observed_mono"]<=final["observed_monotonic"],
+            "R4G_VALIDATION_TERMINAL_TIME")
+    original={k:raw for k,raw in records.items() if k not in required|terminal_names}
+    # The core inventory is bound to the pre-terminal source records. The
+    # outer inventory binds both additional terminal originals as well.
     core=_strict_records(candidate,original,review=review,document=document,bound=bound,independent=True)
     core_pin=ops.digest(encode({k:ops.digest(raw) for k,raw in core.items()}))
     result=_audit_phase_records(candidate,core,expected_pin=core_pin,review=review,
@@ -833,8 +878,12 @@ def validation_binding(review, document, refresh_proof):
     """Separate timing *binding*, not a production timing receipt or anchor."""
     from . import md08_f5n_ready as ready, md08_f5n_r4g_validation as validation
     require(review["approval"] is None,"R4G_VALIDATION_RECORD_SCOPE")
-    run=ops.digest(encode(review))
+    # Reservation identity is pinned before refresh. Binding also includes
+    # the full post-refresh review digest, which cannot be known beforehand.
+    run=document["review_sha"]
+    require(ops.hex64(run),"R4G_VALIDATION_RUN")
     marker=ops.digest(encode({"purpose":validation.PURPOSE,"run":run,
+                             "review_sha":ops.digest(encode(review)),
                              "timing":"UNREVIEWED_VALIDATION_ONLY"}))
     return ready.binding(run,ops.digest(encode(document)),document,marker,
                          ops.digest(refresh_proof))

@@ -26,6 +26,7 @@ from . import md08_f5n_ownership as ownership
 from . import md08_f5n_prearm as prearm
 from . import md08_f5n_deadline as r2, md08_f5n_ready as ready, md08_f5n_authority as authority
 from .md08_f5n_r4g_trace import note as timing_note
+from .md08_f5n_r4g_terminal import INTENT as TERMINAL_INTENT
 
 PURPOSE = "MD08_F5N_DB_TRANSITION_ONLY"
 ANCHOR = Path("/etc/folio-sentry/f5n-db-transition.sha256")
@@ -39,7 +40,7 @@ ACL_READY = "f5n-db-transition.acl-ready.json"
 ACL_COMMIT = "f5n-db-transition.acl-commit.json"
 ACL_INVERSE = "f5n-db-transition.acl-inverse.json"
 CATALOG_REQUESTS = {p: "f5n-db-r4g-"+p+".catalog-request.json" for p in ("forward","inverse")}
-RECORDS = tuple(CATALOG_REQUESTS.values()) + (ATTEMPT, RESULT, FORWARD, INVERSE, ACL_INTENT, ACL_READY, ACL_COMMIT, ACL_INVERSE) + ownership.RECORDS + tuple(prearm.REQUEST_NAMES.values()) + (prearm.BUDGET_RECORD,) + tuple(r2.PHASE_RECORDS.values()) + tuple(r2.RELOAD_DISPATCH.values()) + (r2.FINAL_RECORD,r2.LATE_RECORD)
+RECORDS = tuple(CATALOG_REQUESTS.values()) + (ATTEMPT, RESULT, FORWARD, INVERSE, ACL_INTENT, ACL_READY, ACL_COMMIT, ACL_INVERSE) + ownership.RECORDS + tuple(prearm.REQUEST_NAMES.values()) + (prearm.BUDGET_RECORD,) + tuple(r2.PHASE_RECORDS.values()) + tuple(r2.RELOAD_DISPATCH.values()) + (r2.FINAL_RECORD,r2.LATE_RECORD,TERMINAL_INTENT)
 # These are independent from the runtime review / owner / approval file names.
 DIGESTS = frozenset(("evidence", "prior_r4_journal", "baseline_catalog", "installed_catalog",
     "rollback_catalog", "baseline_hba", "baseline_tls", "candidate_hba", "candidate_tls",
@@ -1249,6 +1250,9 @@ def _execute_once(machine, boundary, record_attempt, final_history):
                 machine.budget.final_guard()
                 final_history(machine)
                 machine.budget.final_guard()
+                if isinstance(getattr(machine,"deadline_ready",None),ready.Checker):
+                    machine.deadline_ready.finalize(machine,outcome)
+                    machine.budget.final_guard()
             except Exception as exc:
                 outcome = Outcome("HOLD","FINAL",error_code(exc),outcome.inverse)
         # R2 RESULT is provisional even when all SQL checks passed. Never

@@ -139,12 +139,29 @@ class ACLProgram:
         self.guard,self.verify_loaded=guard,verify_loaded
         self.intent=None
         self.ready=None
+        self.identities={}
+        self.commit_observation=None
 
     def _write(self,name,value):
         self.guard()
         ops.once(self.root/name,encode(value))
-        require(ops.read(self.root/name,limit=65536)==encode(value),"R4G_LAB_ACL_RECORD")
+        from .md08_f5n_ownership import read_record
+        raw,info=read_record(self.root,name)
+        require(raw==encode(value),"R4G_LAB_ACL_RECORD")
+        self.identities[name]=info
         self.guard()
+
+    def _matches(self,name,value):
+        from .md08_f5n_ownership import read_record
+        return read_record(self.root,name)==(encode(value),self.identities[name])
+
+    def _loaded(self,db):
+        loaded=self.verify_loaded(db)
+        require(type(loaded) is dict and set(loaded)=={"generation","reload","hba","config_seal"}
+                and all(ops.hex64(loaded[k]) for k in ("generation","hba","config_seal"))
+                and type(loaded["reload"]) in (float,int) and loaded["reload"]>0,
+                "R4G_LAB_CONFIG_GENERATION")
+        return loaded
 
     def forward(self,db,seen):
         from . import md08_f5n_transition as n, md08_f5d_transition as tx
@@ -155,68 +172,117 @@ class ACLProgram:
         db.execute("BEGIN");program.begin()
         tx._admin(db)
         db.execute(tx.PREFLIGHT)
-        self.verify_loaded(db)
+        loaded=self._loaded(db)
         require(n.catalog_pin(db)==self.review["baseline_catalog"],"R4G_LAB_BASELINE_CATALOG")
         xid=n.xid8(db.execute("SELECT pg_current_xact_id()::text").fetchone()[0])
-        self.intent={"run":self.manifest["run"],"cluster":seen["cluster"],
-                     "generation":seen["generation"],"xid":xid,
-                     "baseline":self.review["baseline_catalog"],"installed":self.review["installed_catalog"],
-                     "production_admission":"HOLD"}
-        self._write("lab-acl-intent.json",self.intent)
+        self.intent={"review_sha":self.manifest["run"],"phase":"acl-install",
+                     "db_cid":self.review["db_cid"],"sql_generation":seen["generation"],"xid":xid,
+                     "baseline_catalog":self.review["baseline_catalog"],
+                     "installed_catalog":self.review["installed_catalog"],**loaded}
+        self._write(n.ACL_INTENT,self.intent)
         for statement in tx.INSTALL:
             self.guard();program.statement(statement,"forward");db.execute(statement)
         db.execute(tx.REVOKE_GUARD)
         require(n.catalog_pin(db)==self.review["installed_catalog"],"R4G_LAB_INSTALLED_CATALOG")
-        self.ready={"intent_sha":ops.digest(encode(self.intent)),
-                    "objects":n.acl_object_identity(db,xid),"production_admission":"HOLD"}
-        self._write("lab-acl-ready.json",self.ready)
+        require(self._loaded(db)==loaded,"R4G_LAB_ACL_GENERATION")
+        self.ready={"intent":ops.digest(encode(self.intent)),
+                    "objects":n.acl_object_identity(db,xid)}
+        self._write(n.ACL_READY,self.ready)
         def before_commit():
-            self.guard();self.verify_loaded(db)
-            require(ops.read(self.root/"lab-acl-intent.json")==encode(self.intent)
-                    and ops.read(self.root/"lab-acl-ready.json")==encode(self.ready)
+            self.guard()
+            require(self._loaded(db)==loaded and self._matches(n.ACL_INTENT,self.intent)
+                    and self._matches(n.ACL_READY,self.ready)
                     and n.catalog_pin(db)==self.review["installed_catalog"]
                     and n.acl_object_identity(db,xid)==self.ready["objects"]
                     and n.xid8(db.execute("SELECT pg_current_xact_id()::text").fetchone()[0])==xid,
                     "R4G_LAB_ACL_PRECOMMIT")
             program.commit()
         db.execute("COMMIT",before_dispatch=before_commit)
-        self._write("lab-acl-commit.json",self.ready)
+        # A driver COMMIT return alone isn't a post-commit catalogue proof.
+        require(n.acl_xact_status(db,xid)=="committed" and self._loaded(db)==loaded
+                and n.catalog_pin(db)==self.review["installed_catalog"]
+                and n.acl_object_identity(db,xid)==self.ready["objects"],
+                "R4G_LAB_COMMIT_READBACK")
+        self._write(n.ACL_COMMIT,self.ready)
+
+    def capture_commit(self,monitor,expected_generation):
+        """Called in the forward->inverse handoff, before inverse dispatch.
+        Retain the original independently observed XID, not merely its digest.
+        """
+        from . import md08_f5n_transition as n
+        require(self.intent is not None and self.ready is not None and
+                self.commit_observation is None and self._matches(n.ACL_INTENT,self.intent)
+                and self._matches(n.ACL_READY,self.ready),"R4G_LAB_ACL_INVERSE_OWNERSHIP")
+        value=observe_commit(monitor,self.manifest,self.intent,
+                             expected_generation=expected_generation,guard=self.guard)
+        self._write("pg-commit-observation.json",value)
+        self.commit_observation=value
+        return value
 
     def inverse(self,db,seen,monitor):
-        """Only exact independently observed committed forward XID and owned objects."""
+        """No DROP on absent or aborted work; committed work requires identity,
+        exact config/reload seal and the original independent handoff record.
+        """
+        import os
         from . import md08_f5n_transition as n, md08_f5d_transition as tx
         self.guard()
-        require(self.intent is not None and self.ready is not None,"R4G_LAB_ACL_INVERSE_OWNERSHIP")
-        observation=observe_commit(monitor,self.manifest,self.intent,
-                                     expected_generation=seen["generation"],guard=self.guard)
-        require(seen["generation"]==self.review["sql_generation"]
-                and seen["cluster"]==self.manifest["cluster"]
-                and observation["cluster"]==seen["cluster"]
-                and observation["generation"]==seen["generation"]
-                and observation["monitor_pid"]!=seen["pid"]
-                and observation["intent_sha"]==ops.digest(encode(self.intent))
-                and observation["xid"]==self.intent["xid"] and observation["status"]=="committed"
-                and ops.read(self.root/"lab-acl-intent.json")==encode(self.intent)
-                and ops.read(self.root/"lab-acl-ready.json")==encode(self.ready),
-                "R4G_LAB_ACL_INVERSE_OWNERSHIP")
+        require(seen["generation"]==self.review["sql_generation"] and
+                seen["cluster"]==self.manifest["cluster"],"R4G_LAB_ACL_ID")
         program=d.SQLProgram()
         db.execute("BEGIN");program.begin();tx._admin(db)
         db.execute(tx.REVOKE_GUARD)
-        self.verify_loaded(db)
-        require(n.catalog_pin(db)==self.review["installed_catalog"] and
-                n.acl_object_identity(db,self.intent["xid"])==self.ready["objects"],
+        loaded=self._loaded(db)
+        actual=n.catalog_pin(db)
+        if self.intent is None:
+            require(actual==self.review["baseline_catalog"] and not any(
+                os.path.lexists(self.root/x) for x in (n.ACL_INTENT,n.ACL_READY,n.ACL_COMMIT,n.ACL_INVERSE)),
+                "R4G_LAB_ACL_NOT_OWNED")
+            db.execute(tx.PREFLIGHT)
+            program.commit();db.execute("COMMIT")
+            return "NO_ACL_MUTATION"
+        require(self._matches(n.ACL_INTENT,self.intent) and
+                loaded=={k:self.intent[k] for k in loaded},"R4G_LAB_ACL_INVERSE_OWNERSHIP")
+        status=n.acl_xact_status(db,self.intent["xid"])
+        if status=="aborted":
+            require(actual==self.review["baseline_catalog"] and
+                    not os.path.lexists(self.root/n.ACL_COMMIT) and
+                    (self._matches(n.ACL_READY,self.ready) if self.ready is not None else
+                     not os.path.lexists(self.root/n.ACL_READY)),
+                    "R4G_LAB_ACL_ABORTED_DRIFT")
+            db.execute(tx.PREFLIGHT)
+            program.commit();db.execute("COMMIT")
+            return "NO_ACL_MUTATION"
+        require(status=="committed" and self.ready is not None and
+                self._matches(n.ACL_READY,self.ready) and
+                actual==self.review["installed_catalog"] and
+                n.acl_object_identity(db,self.intent["xid"])==self.ready["objects"] and
+                (not os.path.lexists(self.root/n.ACL_COMMIT) or self._matches(n.ACL_COMMIT,self.ready)),
                 "R4G_LAB_ACL_INVERSE_OWNERSHIP")
-        self._write("lab-acl-inverse.json",{"ready":self.ready,"observation_sha":ops.digest(encode(observation)),
-                                           "production_admission":"HOLD"})
+        observation=self.commit_observation
+        # Confirmed COMMIT has its own durable readback; an uncertain COMMIT
+        # requires the pre-inverse independent raw witness.
+        if not os.path.lexists(self.root/n.ACL_COMMIT):
+            require(observation is not None and self._matches("pg-commit-observation.json",observation)
+                    and observation["monitor_pid"]!=seen["pid"]
+                    and observation["intent_sha"]==ops.digest(encode(self.intent))
+                    and observation["xid"]==self.intent["xid"] and observation["status"]=="committed"
+                    and observation["generation"]==seen["generation"],
+                    "R4G_LAB_COMMIT_WITNESS")
+        record={"ready":self.ready,"review_sha":self.manifest["run"],"phase":"acl-inverse"}
+        self._write(n.ACL_INVERSE,record)
         for statement in tx.REMOVE:
             self.guard();program.statement(statement,"inverse");db.execute(statement)
         db.execute(tx.PREFLIGHT)
         def before_commit():
-            self.guard();self.verify_loaded(db)
-            require(n.catalog_pin(db)==self.review["rollback_catalog"],"R4G_LAB_INVERSE_CATALOG")
+            self.guard()
+            require(self._loaded(db)==loaded and n.catalog_pin(db)==self.review["rollback_catalog"]
+                    and n.acl_xact_status(db,self.intent["xid"])=="committed"
+                    and self._matches(n.ACL_INTENT,self.intent) and self._matches(n.ACL_READY,self.ready)
+                    and self._matches(n.ACL_INVERSE,record),"R4G_LAB_INVERSE_CATALOG")
             program.commit()
         db.execute("COMMIT",before_dispatch=before_commit)
-        self._write("lab-acl-inverse-commit.json",{"ready":self.ready,"production_admission":"HOLD"})
+        require(n.catalog_pin(db)==self.review["rollback_catalog"],"R4G_LAB_INVERSE_POSTCOMMIT")
+        return "ACL_INVERSE_VERIFIED"
 
 
 def build(run_dir,socket,value,clock):
@@ -231,3 +297,62 @@ def build(run_dir,socket,value,clock):
     require(v.LAB_EXECUTION_READY and socket==v.SOCKET and
             run_dir==v.ROOT/("run-"+value["run"]),"R4G_VALIDATION_CONCRETE_PATH_NOT_READY")
     require(False,"R4G_LAB_CONFIG_PEER_REFRESH_BINDING_REQUIRED")
+
+
+def verify_initial_binding(manifest,initial,review,document):
+    """Separate immutable reservation from a freshly measured review digest.
+
+    The initial material must be independently pinned before refresh; only
+    the linked observation/projection fields may be derived afterwards.
+    The new review digest is bound in validation_binding, never an approval.
+    """
+    from . import md08_f5n_prearm as p, md08_f5n_r4g_trace as trace
+    from . import md08_f5n_transition as n
+    dynamic={"projection","md06_generation","md06_observation","md06_refresh_receipt"}
+    require(type(initial) is dict and set(initial)=={"run","review_template","document_template",
+                "initial_sources","production_admission"}
+            and initial["run"]==manifest["run"]==document["review_sha"]
+            and initial["production_admission"]=="HOLD"
+            and ops.digest(encode(initial))==manifest["initial_state_sha"],
+            "R4G_LAB_INITIAL_STATE_PIN")
+    require(set(review)==n.FIELDS and set(document)==p.FIELDS and review["approval"] is None
+            and review["cluster"]==manifest["cluster"] and
+            initial["review_template"]=={k:v for k,v in review.items() if k!="projection"}
+            and initial["document_template"]=={k:v for k,v in document.items() if k not in dynamic},
+            "R4G_LAB_INITIAL_REVIEW_DRIFT")
+    require(all(manifest[k]==document[k] for k in ("runtime_tree","acl_program","candidate_history")),
+            "R4G_LAB_INITIAL_SOURCE")
+    require(type(initial["initial_sources"]) is dict and set(initial["initial_sources"])==
+            {"md06-schedule.json","md06-last-KR.json","md06-last-US.json","md06-ro-generation.json",
+             "md06-host-observation.json","md06-ops-link.json"}
+            and all(ops.hex64(x) for x in initial["initial_sources"].values()),"R4G_LAB_INITIAL_SOURCES")
+    trace._validation_prearm(document,review,manifest["run"])
+    return True
+
+
+def bind_refreshed_review(manifest,initial,before,after,source_before,source_after):
+    """Derive only the dynamically selected clock/snapshot fields from the
+    validated six-source captures. Does not refresh, trust a synthetic clock,
+    publish a root pin, or touch PostgreSQL.
+    """
+    from . import md08_f5n_ready as ready, md08_f5n_measured as measured
+    from .md08_c4b_oneshot import snapshot_digest
+    require(ops.digest(encode(initial))==manifest["initial_state_sha"] and
+            measured.capture_digests(source_before)==initial["initial_sources"],
+            "R4G_LAB_INITIAL_STATE_PIN")
+    review={**initial["review_template"],"projection":snapshot_digest(after)}
+    doc={**initial["document_template"],"projection":review["projection"],
+         "md06_generation":after.generation.generation_id,
+         "md06_observation":after.observation_written_at.isoformat()}
+    require(doc["md06_previous_projection"]==snapshot_digest(before),"R4G_LAB_PRIOR_PROJECTION")
+    refresh=encode({"purpose":"MD06_LINKED_REFRESH_REVIEW_V1","before":doc["md06_previous_projection"],
+                    "after":doc["projection"],"generation":doc["md06_generation"],"observed":doc["md06_observation"]})
+    doc["md06_refresh_receipt"]=ops.digest(refresh)
+    verify_initial_binding(manifest,initial,review,doc)
+    source=encode({"purpose":measured.REFRESH_PURPOSE,"before":source_before,
+                  "after":source_after,"refresh":doc["md06_refresh_receipt"]})
+    proof=ready.refresh_material(before,after,doc,ops.digest(source))
+    measured.refresh_source_digests(source,proof)
+    from .md08_f5n_prearm import validate_md06_refresh_receipt
+    validate_md06_refresh_receipt(refresh,doc)
+    return review,doc,proof,source,refresh

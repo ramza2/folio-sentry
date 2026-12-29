@@ -1,0 +1,133 @@
+"""Independent isolated evidence archive, no timing/refresh/approval authority.
+
+The runner cannot attest its own archive closure. Each copy requires a separate
+root-pinned review of the exact source directory snapshot, including original
+terminal/monitor records. No missing records are synthesized.
+"""
+import json
+import os
+from pathlib import Path
+import time
+
+from . import md08_f5d_ops as ops, md08_f5d_site as site
+from . import md08_f5n_r4g_trace as trace, md08_f5n_r4g_validation as v
+from .md08_f5d_evidence import encode
+from .md08_f5d_transition import require
+
+PURPOSE="F5N_R4G_INDEPENDENT_ARCHIVE_REVIEW_V2"
+
+
+def _input(run):
+    require(ops.hex64(run),"R4G_ARCHIVE_RUN")
+    path=v.ROOT/("reviewed-archive-input-"+run+".json")
+    pin=site._root_pin(path.with_suffix(".sha256"))
+    raw=v._read(path,65536)
+    value=json.loads(raw)
+    require(encode(value)==raw and ops.digest(raw)==pin and
+            set(value)=={"purpose","run","source_sha","independent_sha","review","document","bound","production_admission"}
+            and value["purpose"]==PURPOSE and value["run"]==run
+            and ops.hex64(value["source_sha"]) and ops.hex64(value["independent_sha"]) and value["bound"]["review"]==run
+            and value["review"]["approval"] is None and value["production_admission"]=="HOLD",
+            "R4G_ARCHIVE_REVIEW_PIN")
+    return value,pin
+
+
+def archive_path(run):
+    require(ops.hex64(run),"R4G_ARCHIVE_RUN")
+    return Path(trace.VALIDATION_ARCHIVE_ROOT)/("r4g-validation-independent-"+run)
+
+
+def _sources(run,reviewed):
+    source=v.ROOT/("run-"+run)
+    raw,pin=trace._read_complete_archive(source,0)
+    require(pin==reviewed["source_sha"] and "validation-hold.json" not in raw
+            and "validation-inventory.json" not in raw,"R4G_ARCHIVE_SOURCE_PIN")
+    # Independent originals must be in a separate, fixed source directory.
+    # The worker is not permitted to substitute any root proof/observer bytes.
+    independent,independent_pin=trace._read_complete_archive(v.ROOT/("observer-"+run),0)
+    require(independent_pin==reviewed["independent_sha"] and not set(raw)&set(independent),
+            "R4G_ARCHIVE_INDEPENDENT_PIN")
+    candidate=json.loads(raw["validation-capture.json"])["candidate"]
+    phases=("forward",) if candidate["scenario"]=="forward_verified" else ("forward","inverse")
+    names={"fault.json","session-ledger-bundle.json","terminal.root-receipt"}
+    if candidate["scenario"]=="commit_uncertain_inverse_verified":
+        names.add("pg-commit-observation.json")
+    for phase in phases:
+        names.update(phase+x for x in (".root-proof",".root-proof-attempt",".root-witness"))
+        if phase=="inverse" or len(phases)==1:
+            names.update(phase+x for x in (".root-catalog",".root-catalog-attempt"))
+    require(set(independent)==names and "inventory.json" not in raw,
+            "R4G_ARCHIVE_INDEPENDENT_SET")
+    combined={**raw,**independent}
+    # Mechanical inventories only. No missing observation/receipt synthesized.
+    validation_names={"validation-manifest.json","validation-reservation.json","validation-complete.json",
+              "validation-capture.json","validation-refresh-proof.json","validation-refresh-source.json",
+              "validation-catalog-evidence.json","validation-md06-refresh.json","validation-initial-state.json"}
+    from .md08_f5n_r4g_terminal import INTENT
+    core={k:data for k,data in combined.items() if k not in validation_names|{INTENT,"terminal.root-receipt"}}
+    combined["inventory.json"]=encode({"purpose":trace.ARCHIVE_PURPOSE,"run":run,
+           "source_records":{k:ops.digest(data) for k,data in core.items()},
+           "late_record":"ABSENT_AT_INDEPENDENT_SOURCE_SCAN","production_admission":"HOLD"})
+    records={**combined,"validation-inventory.json":encode({"purpose":v.PURPOSE,"run":run,
+            "source_records":{k:ops.digest(data) for k,data in combined.items()},
+            "hold_and_late_records":"ABSENT_AT_INDEPENDENT_SOURCE_SCAN","production_admission":"HOLD"})}
+    return raw,records,pin
+
+
+def _publish(run,guard):
+    from .md08_f5n_independent import root_parents
+    from . import md08_f5n_deadline as d
+    require(os.geteuid()==0 and not d.LIVE_ENABLED and not ops.ENABLED,"R4G_ARCHIVE_SCOPE")
+    # This entry is for independent post-run evidence handling ONLY. Never
+    # invoke an isolated worker or authorize anything.
+    reviewed,input_pin=_input(run)
+    raw,records,source_pin=_sources(run,reviewed)
+    # Validate every original before reserving an output directory.
+    trace._audit_validation_records(records,source_pin,review=reviewed["review"],
+                                     document=reviewed["document"],bound=reviewed["bound"])
+    guard()
+    path=archive_path(run)
+    root_parents(path.parent)
+    require(_input(run)==(reviewed,input_pin) and _sources(run,reviewed)==(raw,records,source_pin),
+            "R4G_ARCHIVE_SOURCE_DRIFT")
+    path.mkdir(mode=0o700)  # explicit exclusive slot; partial publication remains HOLD
+    ops.sync(path.parent)
+    for name,data in sorted(records.items()):
+        guard()
+        require(Path(name).name==name and name not in (".",".."),"R4G_ARCHIVE_NAME")
+        ops.once(path/name,data)
+    guard()
+    copied,pin=trace._read_complete_archive(path,0)
+    require(copied==records and _input(run)==(reviewed,input_pin)
+            and _sources(run,reviewed)==(raw,records,source_pin),"R4G_ARCHIVE_SOURCE_DRIFT")
+    checked=trace.audit_validation_archive(path,expected_pin=pin,review=reviewed["review"],
+                                          document=reviewed["document"],bound=reviewed["bound"])
+    guard()
+    # No root-pin or closure issuance by this publisher.
+    return {"scope":"INDEPENDENT_ARCHIVE_CANDIDATE_ONLY","run":run,"archive_sha":pin,
+            "source_sha":source_pin,"review_pin":input_pin,"candidate_sha":checked["candidate_sha256"],
+            "production_admission":"HOLD"}
+
+
+def publish_validation_archive(run):
+    """Explicit root-only offline entry; no arbitrary paths or auto retry."""
+    from .md08_f5n_independent import _bounded_work
+    from .md08_f5n_r4g_checker import _remaining
+    wall,mono=time.time()+10,time.monotonic()+10
+    return _bounded_work(lambda:_publish(run,lambda:_remaining(mono-.2,wall-.2)),
+                          wall-.2,mono-.2,hard_end=(wall,mono),return_value=True)
+
+
+def verify_prior_archive(run,archive_sha,complete,capture,reservation):
+    reviewed,_=_input(run)
+    raw,records,_=_sources(run,reviewed)
+    path=archive_path(run)
+    copied,pin=trace._read_complete_archive(path,0)
+    require(pin==archive_sha and copied==records and
+            raw["validation-complete.json"]==complete and raw["validation-capture.json"]==capture
+            and raw["validation-reservation.json"]==reservation,"R4G_PRIOR_ARCHIVE_DRIFT")
+    checked=trace.audit_validation_archive(path,expected_pin=archive_sha,
+        review=reviewed["review"],document=reviewed["document"],bound=reviewed["bound"])
+    require(checked["run"]==run and checked["bundle_sha256"]==archive_sha,
+            "R4G_PRIOR_ARCHIVE_DRIFT")
+    return checked

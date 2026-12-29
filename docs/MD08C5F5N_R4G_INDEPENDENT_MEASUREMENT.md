@@ -60,3 +60,47 @@
 - D05: JSON map insertion order와 무관하게 backend → MD06 → backup 순서로 사전 지정된 role을 처리한다.
 
 새 코드의 운영/격리 hard gate는 OFF. 25+25+5, refresh 5초, total 60초, 타이머 600초, MD06 우선권, 승인/재실행 차단, PGDATA/Secret 및 과거 증적 보존은 변경하지 않는다. 실제 DB/Docker/접속/재실행·운영 변경·KIS·승인/토큰 발급/소비·MD08 활성화·병합은 수행하지 않았다. 현 단계는 **부분 개발**, 실제 전체 기한과 독립 증적 보장을 입증하기 전 병합/운영 전환 HOLD다.
+
+## R4-G-R4 — 명시적 종료·독립 원본 완결성 보완 (Draft, 실행 HOLD)
+
+기준 R3 HEAD `643886099df5035b1704cb18df25d4336b4224b0`. R3 집중
+647개 및 Hosted CI 2,400개 PASS와 기존 PASS/HOLD 이력을 보존한다.
+
+- D01-R3 (부분 보완): 격리 ACL intent/ready/commit/inverse를 실제 R7
+  소유권·generation·catalog·XID와 결합하고 미실행/abort 때 DROP을
+  금지한다. lost COMMIT ACK에서 inverse 전에 독립 원본 XID receipt를
+  요구한다. manifest의 고정 run과 refresh 후 review digest를 구분하며
+  immutable template와 원래 6개 MD06 원본의 digest를 다시 검증한다.
+  **UID 1000/70 config 소유권·namespace와 실제 격리 peer/observer 및
+  fault injection을 shared engine에 연결하는 부분은 미완료다.**
+  `LAB_EXECUTION_READY=False`, `build()`의 명시적 HOLD를 유지한다.
+- D02-R4: 별도 root-reviewed worker/observer 원본 디렉터리와 metadata
+  snapshot을 엄격히 검증한 뒤 별도 immutable archive 후보를 생성하고
+  전체 readback을 재검증한다. inventory 외 증적은 생성하지 않는다.
+  다음 예약은 closure pin뿐 아니라 실제 archive 및 원본 재검증을 요구한다.
+  독립 원본을 생성하는 실제 lab/observer 연결 및 외부 root pin 발행은
+  아직 준비되지 않았고, 이 publisher 자체는 closure/timing/approval
+  authority가 아니다.
+- D03-R3: 마지막 catalog 확인과 final-history 이후 EOF가 아닌 명시적
+  terminal intent → root Monitor finish → preexisting witness receipt →
+  root terminal receipt → 정확한 ACK를 요구한다. forward/inverse 및
+  공통·최종 wall/monotonic 기한에 결합한다. root prep, worker, Monitor
+  handshake/finish, readback을 기존 공통 기한 내 제한한다. 실제 kernel
+  I/O/reap/DB 시간 전체 보증은 실측 전 HOLD다.
+- D04-R3: Relay·비교 연결은 별도 root-pinned namespace context를 검증하며
+  일반 host route로 대체하지 않는다. 실제 PG 관측 주소 및 별도 peer
+  proof를 요구한다. Monitor 종료 후 새 DB verifier session을 만들지 않고
+  선재 독립 read-only witness의 정확한 요청/응답 digest, generation,
+  PID/생성 시각과 부재 증거를 요구한다. 실제 context/witness 서비스 설치,
+  외부 witness 전체 수명 및 root 소유권 검증은 별도 준비 대상으로 남는다.
+- D06 관련 종료 완결성: ACK 유실, late receipt, 이전 catalog/phase/공통
+  budget 재사용, 잘못된 PID/generation 및 자기 증명을 HOLD로 처리한다.
+  원본 raw final request·receipt를 archive에 결합한다. 실제 producer 및
+  end-to-end 경로가 미완료이므로 증적 완결성 PASS로 승격하지 않는다.
+
+집중 검증: 기존 647 + 신규 28 = 675 PASS (오프라인 파일, IPC, 경계,
+장애 주입). 기존 시험 파일 변경 없음. 25+25+5, refresh 5초, total 60초,
+timer 600초, MD06 우선권 및 기존 production/validation gates를 유지한다.
+운영/격리/실제 DB 접속, KIS, 토큰/운영 승인 발급·소비, MD08 활성화,
+과거 증적 변경·삭제, 병합 없음. **미완료 경계에 대해 병합/실측/운영
+진입 승인으로 해석하지 않는다.**

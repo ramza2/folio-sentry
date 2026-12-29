@@ -168,6 +168,19 @@ def _worker(value, raw, pin, facts, run_dir):
                     and document["candidate_history"]==value["candidate_history"]
                     and document["acl_program"]==value["acl_program"],"R4G_VALIDATION_SOURCE_BINDING")
             capture.bind_refresh(before,after,document,proof,source)
+            initial,catalog,refresh=lab.initial_material
+            provider.verify_initial_binding(value,initial,machine.review,document)
+            trace._validation_catalog(catalog,document)
+            require(ops.digest(catalog)==document["catalog_evidence"] and
+                    ops.digest(refresh)==document["md06_refresh_receipt"],"R4G_VALIDATION_CATALOG_REFRESH_PIN")
+            p.validate_md06_refresh_receipt(refresh,document)
+            for name,data in (("validation-initial-state.json",encode(initial)),
+                    ("validation-refresh-proof.json",encode(proof)),
+                    ("validation-refresh-source.json",source),
+                    ("validation-catalog-evidence.json",catalog),
+                    ("validation-md06-refresh.json",refresh)):
+                guard()
+                ops.once(run_dir/name,data)
             require(machine.prearm_document==document and lab.initial_state_sha()==value["initial_state_sha"]
                     and lab.cluster()==value["cluster"],"R4G_VALIDATION_BASELINE")
             guard()
@@ -200,6 +213,7 @@ def _worker(value, raw, pin, facts, run_dir):
                 "candidate":candidate,"fault":capture.fault_capture(),"manifest_sha":pin,
                 "production_admission":"HOLD"}
         data=encode(result)
+        ops.once(run_dir/"capture.json",encode(candidate))
         ops.once(run_dir/"validation-capture.json",data)
         machine.budget.final_guard()
         return ops.digest(data)
@@ -231,7 +245,8 @@ def _prior_complete(prior):
     raw=_read(prior/"validation-complete.json",65536)
     result=json.loads(raw)
     capture=_read(prior/"validation-capture.json",65536)
-    reservation=json.loads(_read(prior/"validation-reservation.json",65536))
+    reservation_raw=_read(prior/"validation-reservation.json",65536)
+    reservation=json.loads(reservation_raw)
     require(encode(result)==raw and result=={"purpose":PURPOSE,"run":run,
             "capture_sha":ops.digest(capture),"production_admission":"HOLD"}
             and reservation["run"]==run and reservation["purpose"]==PURPOSE
@@ -247,6 +262,9 @@ def _prior_complete(prior):
         "complete_sha":ops.digest(raw),"archive_sha":checked["archive_sha"],
         "worker_reaped":True,"owned_sessions_absent":True,"production_admission":"HOLD"}
         and ops.hex64(checked["archive_sha"]),"R4G_VALIDATION_PRIOR_UNRESOLVED")
+    from .md08_f5n_r4g_archive import verify_prior_archive
+    verify_prior_archive(run,checked["archive_sha"],raw,capture,reservation_raw)
+
 
 
 def _reserved_validation(value,raw,pin,facts,expires,mono_end):
@@ -269,6 +287,7 @@ def _reserved_validation(value,raw,pin,facts,expires,mono_end):
                   "run":value["run"],"source":pin,"production_admission":"HOLD"}))
         try:
             guard()
+            ops.once(run_dir/"validation-manifest.json",raw)
             digest=_worker(value,raw,pin,facts,run_dir)
             guard()
             require(digest==ops.digest(_read(run_dir/"validation-capture.json",65536)),
@@ -299,15 +318,29 @@ def run_validation():
     """
     from .md08_f5n_independent import _bounded_work
     require(os.geteuid()==0 and not d.LIVE_ENABLED,"R4G_VALIDATION_OFF_OR_RUNTIME")
-    pin=site._root_pin(ANCHOR)
-    raw=_read(MANIFEST,65536)
-    value=validate_manifest(json.loads(raw),time.time())
-    require(encode(value)==raw and ops.digest(raw)==pin,"R4G_VALIDATION_MANIFEST")
-    facts=_guard_manifest(value,raw,pin,None)
-    require(LAB_EXECUTION_READY,"R4G_VALIDATION_CONCRETE_PATH_NOT_READY")
     wall,mono=time.time(),time.monotonic()
-    expires=min(value["expires"],wall+60,value["timer_due"]-600)
+    hard_wall,hard_mono=wall+60,mono+60
+    def read_preflight():
+        try:
+            pin=site._root_pin(ANCHOR)
+            raw=_read(MANIFEST,65536)
+        except FileNotFoundError:
+            return {"missing":True}
+        value=validate_manifest(json.loads(raw),time.time())
+        require(encode(value)==raw and ops.digest(raw)==pin,"R4G_VALIDATION_MANIFEST")
+        facts=_guard_manifest(value,raw,pin,None)
+        require(LAB_EXECUTION_READY,"R4G_VALIDATION_CONCRETE_PATH_NOT_READY")
+        return {"value":value,"pin":pin,"facts":facts}
+    prepared=_bounded_work(read_preflight,wall+2,mono+2,hard_end=(wall+2.2,mono+2.2),
+                           return_value=True)
+    if prepared=={"missing":True}:
+        raise FileNotFoundError("R4G_VALIDATION_REVIEW_MISSING")
+    value,pin=prepared["value"],prepared["pin"]
+    facts=tuple(prepared["facts"]);facts=(facts[0],facts[1],tuple(facts[2]))
+    raw=encode(value)
+    expires=min(value["expires"],hard_wall,value["timer_due"]-600)
     end=mono+expires-wall
+    require(min(expires-time.time(),end-time.monotonic())>=55.2,"R4G_VALIDATION_WINDOW")
     digest=_bounded_work(lambda:_reserved_validation(value,raw,pin,facts,expires-.2,end-.2),
                         expires-.2,end-.2,hard_end=(expires,end))
     check_time=min(expires-time.time(),end-time.monotonic())

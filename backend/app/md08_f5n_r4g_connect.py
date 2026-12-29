@@ -17,6 +17,8 @@ from .md08_f5d_transition import require
 from .md08_f5d_evidence import encode
 from . import md08_f5d_ops as ops
 
+CONTEXT_ROOT = Path("/run/folio-sentry-f5n-r4g-contexts")
+WITNESS_SOCKET = Path("/run/folio-sentry-f5n-r4g-witness/observer.sock")
 MONITOR_SOCKET = Path("/run/folio-sentry-f5n-r4g-monitor/observer.sock")
 MONITOR_QUERIES = {"identity":check.ADMIN_SQL,"born":check.MONITOR_SQL,"absent":check.ABSENT_SQL}
 
@@ -34,7 +36,7 @@ class Connections:
     """Only the reviewed root runtime may construct the actual driver adapter."""
     def __init__(self, review, document):
         self.review,self.document=review,document
-        self.guard()
+        require(d.LIVE_ENABLED and os.geteuid()==0,"R4G_CONNECT_OFF")
 
     def guard(self):
         n._runtime_off()
@@ -74,16 +76,97 @@ class Connections:
     def admin(self,end):
         return self._open(end,local=True)
 
+    @contextmanager
     def service(self,role,end):
         require(role in (*check.ROLES,"relay","comparison"),"R4G_CONNECT_ROLE")
-        # Existing service roles only. The server-side peer observer must
-        # independently establish the exact reviewed source, not assume it.
         spec=self.review["clients"].get(role)
-        return self._open(end,local=spec is not None and spec["address"] is None)
+        address=(self.review["source"] if role=="relay" else
+                 check._comparison(self.review) if role=="comparison" else spec["address"])
+        if address is None:
+            with self._open(end,local=True) as conn:
+                yield conn
+            return
+        # No host-default source substitution. Establish the TCP socket in
+        # the fixed root-reviewed preexisting namespace, then restore the
+        # worker namespace before exposing the connection to the checker.
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            with source_context(self.review,role,address,end):
+                conn=stack.enter_context(self._open(end,local=False))
+                require(conn.execute("SELECT host(inet_client_addr())").fetchone()==(address,),
+                        "R4G_CONNECT_SOURCE_MISMATCH")
+                require(end>time.monotonic(),"R4G_CONNECT_WINDOW")
+            yield conn
 
     def observer(self,end):
-        self.guard()
+        from .md08_f5n_independent import _bounded_work
+        wall=time.time()+end-time.monotonic()
+        def verify():
+            self.guard()
+            return ops.digest(encode(self.review))
+        _bounded_work(verify,min(wall-.2,time.time()+1),min(end-.2,time.monotonic()+1),
+                      hard_end=(wall,end))
         return BoundedMonitorClient.connect(self.review,end)
+
+
+@contextmanager
+def source_context(review,role,address,end):
+    """Enter an independently pinned preexisting network namespace only.
+
+    No namespace or route creation. Never look up a path provided by the
+    caller. The server-observed address is checked independently afterwards.
+    """
+    from .md08_f5n_independent import root_parents
+    from .md08_f5d_site import _root_pin
+    require(d.LIVE_ENABLED and os.geteuid()==0 and hasattr(os,"setns"),"R4G_SOURCE_CONTEXT_OFF")
+    root_parents(CONTEXT_ROOT)
+    pin=_root_pin(CONTEXT_ROOT/"review.sha256")
+    value,_=n._root_record_snapshot(CONTEXT_ROOT/"review.json")
+    require(ops.digest(encode(value))==pin and value["run"]==ops.digest(encode(review))
+            and value["production_admission"]=="HOLD","R4G_SOURCE_CONTEXT_PIN")
+    contexts=value["contexts"]
+    expected={k:s["address"] for k,s in review["clients"].items() if s["address"] is not None}
+    expected.update(relay=review["source"],comparison=check._comparison(review))
+    require(set(contexts)==set(expected) and role in contexts and address==expected[role],
+            "R4G_SOURCE_CONTEXT_SET")
+    for name,entry in contexts.items():
+        require(set(entry)=={"address","dev","ino"} and entry["address"]==expected[name]
+                and type(entry["dev"]) is int and type(entry["ino"]) is int and entry["ino"]>0,
+                "R4G_SOURCE_CONTEXT_ID")
+    require(all((a["dev"],a["ino"])!=(b["dev"],b["ino"])
+                for a in contexts.values() for b in contexts.values() if a["address"]!=b["address"]),
+            "R4G_SOURCE_CONTEXT_ALIAS")
+    path=CONTEXT_ROOT/role
+    require(path.resolve(strict=True)==path,"R4G_SOURCE_CONTEXT_PATH")
+    original=os.open("/proc/self/ns/net",os.O_RDONLY|os.O_CLOEXEC)
+    try:
+        target=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
+        try:
+            ident=lambda st:(st.st_dev,st.st_ino)
+            entry=contexts[role]
+            require(ident(os.fstat(target))==ident(path.lstat())==(entry["dev"],entry["ino"]),
+                    "R4G_SOURCE_CONTEXT_ID")
+            require(end>time.monotonic(),"R4G_SOURCE_CONTEXT_DEADLINE")
+            os.setns(target,0x40000000) # CLONE_NEWNET, not a namespace mutation
+            try:
+                require(ident(os.stat("/proc/self/ns/net"))==ident(os.fstat(target)),
+                        "R4G_SOURCE_CONTEXT_ENTER")
+                # UDP connect selects a local source without sending a packet.
+                with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as probe:
+                    probe.settimeout(check._remaining(end,time.time()+end-time.monotonic()))
+                    probe.connect((review["db_ip"],5432))
+                    require(probe.getsockname()[0]==address,"R4G_SOURCE_ROUTE_MISMATCH")
+                yield
+            finally:
+                os.setns(original,0x40000000)
+                require(ident(os.stat("/proc/self/ns/net"))==ident(os.fstat(original)),
+                        "R4G_SOURCE_CONTEXT_RESTORE")
+            require(ident(path.lstat())==ident(os.fstat(target)) and
+                    _root_pin(CONTEXT_ROOT/"review.sha256")==pin and
+                    n._root_record_snapshot(CONTEXT_ROOT/"review.json")[0]==value
+                    and end>time.monotonic(),"R4G_SOURCE_CONTEXT_DRIFT")
+        finally:os.close(target)
+    finally:os.close(original)
 
 
 class _Row:
@@ -158,29 +241,45 @@ class BoundedMonitorClient(MonitorClient):
     def connect(cls,review,end):
         from .md08_f5n_ready import peer
         from .md08_f5n_authority import process_identity
+        from .md08_f5n_independent import _bounded_work
+        wall=time.time()+end-time.monotonic()
         path=MONITOR_SOCKET
-        info=path.lstat()
-        parent=path.parent.lstat()
-        require(path.resolve(strict=True)==path and parent.st_uid==0
-                and stat.S_ISDIR(parent.st_mode) and stat.S_IMODE(parent.st_mode)==0o700
-                and stat.S_ISSOCK(info.st_mode) and info.st_uid==0
-                and stat.S_IMODE(info.st_mode)==0o600,"R4G_MONITOR_SOCKET")
+        def inspect():
+            info=path.lstat()
+            parent=path.parent.lstat()
+            require(path.resolve(strict=True)==path and parent.st_uid==0
+                    and stat.S_ISDIR(parent.st_mode) and stat.S_IMODE(parent.st_mode)==0o700
+                    and stat.S_ISSOCK(info.st_mode) and info.st_uid==0
+                    and stat.S_IMODE(info.st_mode)==0o600,"R4G_MONITOR_SOCKET")
+            return list(p._sig(info))
+        info=_bounded_work(inspect,min(wall-.2,time.time()+.5),
+            min(end-.2,time.monotonic()+.5),hard_end=(wall,end),return_value=True)
         sock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
         try:
-            left=check._remaining(end,time.time()+end-time.monotonic())
+            left=check._remaining(end,wall)
             sock.settimeout(min(.5,left))
             sock.connect(str(path))
             pid=peer(sock,0)
-            require(pid!=os.getpid() and p._sig(info)==p._sig(path.lstat()),"R4G_MONITOR_PEER")
+            require(pid!=os.getpid(),"R4G_MONITOR_PEER")
             obj=cls(sock,end,review["cluster"])
-            obj.peer_identity=process_identity(pid)
+            obj.wall_end=min(obj.wall_end,wall)
             obj.run=ops.digest(encode(review))
             obj.generation=review["sql_generation"]
             obj.invalid=False
-            row=obj.execute(check.ADMIN_SQL).fetchone()
-            require(len(row)==7 and row[0]==review["cluster"] and row[2:]==
-                    (True,"folio","folio",True,17),"R4G_MONITOR_CLUSTER")
-            obj.info=SimpleNamespace(backend_pid=row[1])
+            obj.strict_terminal=True
+            def handshake():
+                require(inspect()==info,"R4G_MONITOR_SOCKET_DRIFT")
+                obj.peer_identity=process_identity(pid)
+                row=obj.execute(check.ADMIN_SQL).fetchone()
+                require(len(row)==7 and row[0]==review["cluster"] and row[2:]==
+                        (True,"folio","folio",True,17),"R4G_MONITOR_CLUSTER")
+                return {"peer":obj.peer_identity,"worker":obj.worker_identity,"pid":row[1]}
+            result=_bounded_work(handshake,min(wall-.2,time.time()+1),
+                min(end-.2,time.monotonic()+1),hard_end=(wall,end),
+                keep_fds=(sock.fileno(),),return_value=True)
+            obj.peer_identity,obj.worker_identity=result["peer"],result["worker"]
+            obj.info=SimpleNamespace(backend_pid=result["pid"])
+            check._remaining(end,wall)
             return obj
         except BaseException:
             sock.close()
@@ -237,8 +336,8 @@ class BoundedMonitorClient(MonitorClient):
         import secrets
         from .md08_f5n_authority import process_identity
         require(not self.invalid,"R4G_MONITOR_INVALID")
-        end=min(self.end,time.monotonic()+3)
-        wall=min(self.wall_end,time.time()+3)
+        end=min(self.end,self.limit,time.monotonic()+3)
+        wall=min(self.wall_end,getattr(self,"wall_limit",self.wall_end),time.time()+3)
         def left():return check._remaining(end,wall)
         request={"op":"finish","arg":self.info.backend_pid,"run":self.run,
                  "cluster":self.cluster,"generation":self.generation,
@@ -246,8 +345,12 @@ class BoundedMonitorClient(MonitorClient):
         try:
             d._send(self.sock,request,left)
             response=d._recv(self.sock,left)
-            require(response=={"request":ops.digest(encode(request)),"monitor":self.peer_identity,
+            expected={"request":ops.digest(encode(request)),"monitor":self.peer_identity,
                     "closed_backend":self.info.backend_pid,"absent":True}
+            if getattr(self,"strict_terminal",False):
+                expected["witness"]=verify_witness(response["witness"],request,self.info.backend_pid)
+                expected["finish_request"]=request
+            require(response==expected
                     and process_identity(self.peer_identity["pid"])==self.peer_identity,
                     "R4G_MONITOR_FINAL_RECEIPT")
             left()
@@ -339,6 +442,7 @@ def supervise_monitor(review, channel, end, wall_end):
     require(d.LIVE_ENABLED and os.geteuid()==0,"R4G_MONITOR_OFF")
     from .md08_f5n_authority import process_identity
     supervisor=process_identity(os.getpid())
+    started=time.time()
     # Concrete local review and socket validation occur inside this worker.
     # No parent-side disk/driver calls are necessary after dispatch.
     def work():
@@ -357,20 +461,157 @@ def supervise_monitor(review, channel, end, wall_end):
         cap,cap_mono=min(request["expires"],wall_end),min(request["mono_end"],end)
         def remaining():return check._remaining(cap_mono,cap)
         def verify():
-            from .md08_f5n_independent import _review
-            observed,doc,_=_review(request["run"])
-            require(observed==review,"R4G_CONNECT_REVIEW")
-            with Connections(review,doc).admin(cap_mono-.2) as db:
-                pid=check._admin(db,review,remaining)
-                require(pid!=request["arg"],"R4G_MONITOR_FINAL_PID")
-                _monitor_generation(db,review,remaining)
-                require(check._query(db,check.ABSENT_SQL,remaining,(request["arg"],))==(True,),
-                        "R4G_MONITOR_FINAL_SESSION_REMAINS")
-            remaining()
-            return ops.digest(encode(request))
-        receipt=_bounded_work(verify,cap-.3,cap_mono-.3,hard_end=(cap-.1,cap_mono-.1))
-        require(receipt==ops.digest(encode(request)),"R4G_MONITOR_FINAL_RECEIPT")
+            return witness_absence(review,request,started,cap-.15,cap_mono-.15)
+        witness=_bounded_work(verify,cap-.3,cap_mono-.3,hard_end=(cap-.1,cap_mono-.1),
+                              return_value=True)
+        verify_witness(witness,request,request["arg"])
+        receipt=ops.digest(encode(request))
         d._send(channel,{"request":receipt,"monitor":supervisor,
-                         "closed_backend":request["arg"],"absent":True},remaining)
+                         "closed_backend":request["arg"],"absent":True,"witness":witness,"finish_request":request},remaining)
         return receipt
+    finally:channel.close()
+
+
+def _witness_review(review):
+    """Root-owned external observation session identity, not issued here."""
+    path=WITNESS_SOCKET.parent
+    from .md08_f5n_independent import root_parents
+    from .md08_f5d_site import _root_pin
+    root_parents(path)
+    pin=_root_pin(path/"review.sha256")
+    value,_=n._root_record_snapshot(path/"review.json")
+    require(ops.digest(encode(value))==pin and set(value)=={"run","cluster","generation",
+            "process","backend_pid","born","production_admission"}
+            and value["run"]==ops.digest(encode(review)) and value["cluster"]==review["cluster"]
+            and value["generation"]==review["sql_generation"] and value["production_admission"]=="HOLD"
+            and type(value["backend_pid"]) is int and value["backend_pid"]>0
+            and type(value["born"]) in (float,int) and 0<value["born"]<time.time(),
+            "R4G_WITNESS_REVIEW")
+    return value,pin
+
+
+def verify_witness(value,request,monitor_pid):
+    import math
+    require(type(value) is dict and set(value)=={"request","run","cluster","generation",
+            "monitor_pid","witness_pid","witness_born","monitor_started","observed","observed_mono",
+            "witness_pin","witness_process","absent","scope"}
+            and value["request"]==ops.digest(encode(request))
+            and all(value[k]==request[k] for k in ("run","cluster","generation"))
+            and value["monitor_pid"]==monitor_pid and type(value["witness_pid"]) is int
+            and value["witness_pid"]>0 and value["witness_pid"]!=monitor_pid
+            and value["scope"]=="PREEXISTING_INDEPENDENT_SESSION"
+            and value["absent"] is True and ops.hex64(value["witness_pin"])
+            and all(type(value[k]) in (float,int) and math.isfinite(value[k]) for k in
+                    ("witness_born","monitor_started","observed","observed_mono"))
+            and 0<value["witness_born"]<value["monitor_started"]<=value["observed"]<request["expires"]
+            and 0<value["observed_mono"]<request["mono_end"],
+            "R4G_WITNESS_RECEIPT")
+    return value
+
+
+def witness_absence(review,request,started,wall_end,mono_end):
+    """No new PG connection during terminal verification. The independent
+    observer is an already existing, externally managed session, not owned
+    by this run. No recursive last-connection verification.
+    """
+    from .md08_f5n_authority import process_identity
+    from .md08_f5n_ready import peer
+    def left():return check._remaining(mono_end,wall_end)
+    value,pin=_witness_review(review)
+    info=WITNESS_SOCKET.lstat()
+    require(WITNESS_SOCKET.resolve(strict=True)==WITNESS_SOCKET and stat.S_ISSOCK(info.st_mode)
+            and info.st_uid==0 and stat.S_IMODE(info.st_mode)==0o600,"R4G_WITNESS_SOCKET")
+    require(value["born"]<started and value["backend_pid"]!=request["arg"],"R4G_WITNESS_PREEXISTING")
+    with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as sock:
+        sock.settimeout(left());sock.connect(str(WITNESS_SOCKET))
+        require(process_identity(peer(sock,0))==value["process"],"R4G_WITNESS_PEER")
+        d._send(sock,{"finish":request,"monitor_started":started,"pin":pin},left)
+        receipt=verify_witness(d._recv(sock,left),request,request["arg"])
+        require(receipt["witness_pin"]==pin and receipt["witness_pid"]==value["backend_pid"]
+                and receipt["witness_born"]==value["born"] and receipt["monitor_started"]==started
+                and receipt["witness_process"]==value["process"]
+                and process_identity(peer(sock,0))==value["process"]
+                and p._sig(info)==p._sig(WITNESS_SOCKET.lstat()) and _witness_review(review)==(value,pin),
+                "R4G_WITNESS_DRIFT")
+        left()
+        return receipt
+
+
+def serve_absence_witness(channel,review,db,end,wall_end):
+    """One request on the separately managed preexisting observer.
+
+    The owner must supervise this process independently. This function
+    never opens, closes, or replaces the externally owned DB session.
+    """
+    from .md08_f5n_ready import peer
+    from .md08_f5n_authority import process_identity
+    import psycopg
+    require(d.LIVE_ENABLED and os.geteuid()==0 and type(db) is psycopg.Connection,
+            "R4G_WITNESS_OFF")
+    def left():return check._remaining(end,wall_end)
+    value,pin=_witness_review(review)
+    require(value["process"]==process_identity(os.getpid()),"R4G_WITNESS_OWNER")
+    client=process_identity(peer(channel,0))
+    message=d._recv(channel,left)
+    require(type(message) is dict and set(message)=={"finish","monitor_started","pin"}
+            and message["pin"]==pin,"R4G_WITNESS_REQUEST")
+    req=message["finish"]
+    require(type(req) is dict and set(req)=={"op","arg","run","cluster","generation",
+            "nonce","expires","mono_end"} and req["op"]=="finish"
+            and all(req[k]==value[k] for k in ("run","cluster","generation"))
+            and type(req["arg"]) is int and req["arg"]>0 and req["arg"]!=value["backend_pid"]
+            and ops.hex64(req["nonce"]),"R4G_WITNESS_REQUEST")
+    end=min(end,req["mono_end"]);wall_end=min(wall_end,req["expires"])
+    started=message["monitor_started"]
+    require(value["born"]<started<time.time(),"R4G_WITNESS_PREEXISTING")
+    def identity():
+        require(check._admin(db,review,left)==value["backend_pid"] and
+                check._query(db,check.MONITOR_SQL,left)==(value["born"],),"R4G_WITNESS_IDENTITY")
+        _monitor_generation(db,review,left)
+    identity()
+    require(check._query(db,check.ABSENT_SQL,left,(req["arg"],))==(True,),"R4G_WITNESS_SESSION_REMAINS")
+    identity()
+    require(_witness_review(review)==(value,pin) and process_identity(peer(channel,0))==client,
+            "R4G_WITNESS_DRIFT")
+    receipt={"request":ops.digest(encode(req)),"run":req["run"],"cluster":req["cluster"],
+             "generation":req["generation"],"monitor_pid":req["arg"],"witness_pid":value["backend_pid"],
+             "witness_born":value["born"],"monitor_started":started,"observed":time.time(),
+             "observed_mono":time.monotonic(),"witness_pin":pin,"witness_process":value["process"],
+             "absent":True,"scope":"PREEXISTING_INDEPENDENT_SESSION"}
+    d._send(channel,verify_witness(receipt,req,req["arg"]),left)
+
+
+def serve_concrete_monitor(review_sha,listener):
+    """Fixed one-shot entry for the separately pre-staged monitor listener.
+
+    No service creation, install, start, approval or re-connection.
+    """
+    from .md08_f5n_independent import _bounded_work,_review,root_parents
+    require(d.LIVE_ENABLED and os.geteuid()==0 and ops.hex64(review_sha),"R4G_MONITOR_OFF")
+    wall,mono=time.time(),time.monotonic()
+    hard=(wall+60,mono+60)
+    def startup():
+        review,doc,_=_review(review_sha)
+        root_parents(MONITOR_SOCKET.parent)
+        info=MONITOR_SOCKET.lstat()
+        require(MONITOR_SOCKET.resolve(strict=True)==MONITOR_SOCKET and
+                stat.S_ISSOCK(info.st_mode) and info.st_uid==0 and stat.S_IMODE(info.st_mode)==0o600,
+                "R4G_MONITOR_SOCKET")
+        expires=min(hard[0],review["expires"],p.observation_epoch(doc)+60)
+        return review,expires,list(p._sig(info))
+    review,expires,identity=_bounded_work(startup,wall+2,mono+2,return_value=True,
+                                          hard_end=(wall+2.2,mono+2.2))
+    end=mono+expires-wall
+    require(type(listener) is socket.socket and listener.family==socket.AF_UNIX
+            and listener.getsockname()==str(MONITOR_SOCKET),"R4G_MONITOR_LISTENER")
+    listener.settimeout(check._remaining(end,expires))
+    channel,_=listener.accept()
+    try:
+        # Path revalidation charged to same absolute deadline in a reaped worker.
+        def same():
+            require(list(p._sig(MONITOR_SOCKET.lstat()))==identity,"R4G_MONITOR_SOCKET_DRIFT")
+            return ops.digest(encode(identity))
+        _bounded_work(same,min(expires-.2,time.time()+.5),min(end-.2,time.monotonic()+.5),
+                      hard_end=(expires,end))
+        return supervise_monitor(review,channel,end,expires)
     finally:channel.close()
