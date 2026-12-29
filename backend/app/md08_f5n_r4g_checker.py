@@ -217,7 +217,7 @@ def reviewed_connections(review, end, open_admin, open_service, admin_observer, 
     return _sessions(review, end, open_admin, open_service, admin_observer, peers=peers, catalog_only=catalog_only)
 
 
-def catalog_observation(admin, review, phase, guard):
+def catalog_observation(admin, review, phase, guard, *, validation_manifest=None):
     """Observe actual catalog only, never promote isolated predictions to pins.
 
     The caller supplies a live read-only admin connection in an independently
@@ -228,8 +228,19 @@ def catalog_observation(admin, review, phase, guard):
                 "inverse": "rollback_catalog"}
     require(phase in expected, "R4G_CATALOG_PHASE")
     pid = _admin(admin, review, guard)
+    if validation_manifest is not None:
+        from . import md08_f5n_r4g_validation as v, md08_f5n_r4g_lab as lab
+        from .md08_f5d_site import _root_pin
+        require(v.LAB_EXECUTION_READY and not deadline.LIVE_ENABLED and not ops.ENABLED,
+                "R4G_LAB_CATALOG_OFF")
+        raw=v._read(v.MANIFEST,65536)
+        v._guard_manifest(validation_manifest,raw,_root_pin(v.ANCHOR),None)
+        require(lab.identity(admin,validation_manifest,guard)["generation"]==review["sql_generation"],
+                "R4G_LAB_CATALOG_ID")
+        loaded=lab.loaded_metadata
+    else:loaded=site.loaded_metadata
     guard()
-    before = site.loaded_metadata(admin)
+    before = loaded(admin)
     guard()
     rows = admin.execute(site.CATALOG_SQL).fetchall()
     guard()
@@ -239,7 +250,7 @@ def catalog_observation(admin, review, phase, guard):
     digest = fingerprint(rows)
     require(digest == review[expected[phase]] and ops.hex64(digest)
             and (phase != "baseline" or len(rows) == 189), "R4G_CATALOG_PIN")
-    require(site.loaded_metadata(admin) == before and _admin(admin, review, guard) == pid,
+    require(loaded(admin) == before and _admin(admin, review, guard) == pid,
             "R4G_CATALOG_GENERATION")
     guard()
     return {"scope": "OBSERVATION_NOT_INDEPENDENT_PIN", "phase": phase,

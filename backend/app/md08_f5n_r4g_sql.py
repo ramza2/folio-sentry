@@ -1,0 +1,292 @@
+"""Owned isolated SQL transport. No production Session entrypoint or DSN fallback.
+
+The parent owns the real Session trace; the child owns one driver and never
+sends an ACK for the reviewed post-COMMIT fault. A lost response is not proof
+of commit. The independently observed original XID remains mandatory.
+"""
+from contextlib import contextmanager
+import os
+import signal
+import socket
+import subprocess
+import time
+
+from . import md08_f5n_deadline as d, md08_f5n_r4g_trace as trace
+from . import md08_f5d_ops as ops, md08_f5d_transition as tx
+from .md08_f5d_evidence import encode
+from .md08_f5n_r4g_checker import _remaining, CleanupHold
+
+
+class Child:
+    """A waitpid-owned PID, never a name, arbitrary external PID or group."""
+    def __init__(self,pid):
+        self.pid,self.status=pid,None
+
+    def poll(self):
+        if self.status is None:
+            done,status=os.waitpid(self.pid,os.WNOHANG)
+            if done:self.status=os.waitstatus_to_exitcode(status)
+        return self.status
+
+    def kill(self):
+        if self.poll() is None:
+            try:os.kill(self.pid,signal.SIGKILL)
+            except ProcessLookupError:pass
+
+    def wait(self,timeout):
+        end=time.monotonic()+timeout
+        while True:
+            status=self.poll()
+            if status is not None:return status
+            if time.monotonic()>=end:raise subprocess.TimeoutExpired("isolated-sql",timeout)
+            time.sleep(min(.005,max(0.,end-time.monotonic())))
+
+
+def launch(work):
+    import ctypes
+    import threading
+    tx.require(threading.active_count()==1,"R4G_LAB_SQL_THREADS")
+    parent,child=socket.socketpair()
+    owner=os.getpid()
+    try:pid=os.fork()
+    except BaseException:
+        parent.close();child.close();raise
+    if pid==0:
+        try:
+            parent.close()
+            libc=ctypes.CDLL(None,use_errno=True)
+            tx.require(libc.prctl(1,signal.SIGKILL,0,0,0)==0 and os.getppid()==owner,
+                       "R4G_LAB_SQL_PARENT")
+            for value in os.listdir("/proc/self/fd"):
+                fd=int(value)
+                if fd>2 and fd!=child.fileno():
+                    try:os.close(fd)
+                    except OSError:pass
+            work(child)
+        except BaseException:
+            child.close();os._exit(1)
+        child.close();os._exit(0)
+    child.close()
+    return parent,Child(pid)
+
+
+class ACLSession(d.Session):
+    """Map the actual ACLProgram calls to the shared bounded IPC Session.
+    Pre-COMMIT revalidation runs before the physical frame; the trace marks
+    ACL COMMIT only after it passes, never by inspecting a returned digest.
+    """
+    def execute(self,statement,args=None,*,before_dispatch=None):
+        if statement=="BEGIN":
+            tx.require(self.tx_end is None and self.budget()>=d.TRANSACTION_SECONDS,"DB_R2_TRANSACTION_RESERVE")
+            self.tx_end=time.monotonic()+d.TRANSACTION_SECONDS
+            self.tx_wall_end=time.time()+d.TRANSACTION_SECONDS
+            return self.call({"op":"begin"})
+        if statement=="COMMIT":
+            tx.require(self.tx_end is not None,"DB_R4_CHILD_TX_STATE")
+            try:
+                if before_dispatch is not None:before_dispatch()
+                self.remaining()
+                if getattr(self,"acl_forward",False) and before_dispatch is not None:
+                    trace.note("acl_commit_expected",self)
+                return self.call({"op":"commit"})
+            except BaseException:
+                self.failed=True
+                raise
+            finally:self.tx_end=self.tx_wall_end=None
+        tx.require(before_dispatch is None,"R4G_LAB_SQL_CALLBACK")
+        return super().execute(statement,args)
+
+
+def acl_statements():
+    from . import md08_f5n_transition as n, md08_f5d_site as site
+    from . import md08_f5n_r4g_lab as lab
+    return frozenset({tx.IDENTITY,tx.PREFLIGHT,tx.REVOKE_GUARD,site.CATALOG_SQL,
+        n.ACL_OBJECT_SQL,*tx.INSTALL,*tx.REMOVE,lab.LOADED_SQL,
+        "SET LOCAL lock_timeout='1s'",d.LEGACY_LOCAL_TIMEOUT,
+        "SET LOCAL search_path=pg_catalog,pg_temp","SELECT pg_try_advisory_xact_lock(80505)",
+        "SELECT pg_current_xact_id()::text",lab.STATUS})
+
+
+def precommit(db,phase,program,root,review,run,guard,config_seal):
+    """The child checks durable ownership and the actual SQL state again
+    inside the raw driver's last pre-dispatch callback. No partial COMMIT.
+    """
+    import json
+    from . import md08_f5n_transition as n, md08_f5n_r4g_lab as lab
+    from .md08_f5n_ownership import read_record
+    def record(name):
+        guard()
+        raw,info=read_record(root,name)
+        val=json.loads(raw)
+        tx.require(encode(val)==raw,"R4G_LAB_SQL_RECORD")
+        return val,info
+    guard()
+    if program.phase is None:
+        tx.require(phase=="inverse" and n.catalog_pin(db)==review["baseline_catalog"],
+                   "R4G_LAB_SQL_EMPTY_COMMIT")
+        return
+    intent,info=record(n.ACL_INTENT)
+    ready,ready_info=record(n.ACL_READY)
+    tx.require(intent["review_sha"]==run and intent["phase"]=="acl-install"
+               and intent["sql_generation"]==review["sql_generation"]
+               and intent["db_cid"]==review["db_cid"]
+               and intent["baseline_catalog"]==review["baseline_catalog"]
+               and intent["installed_catalog"]==review["installed_catalog"]
+               and ready["intent"]==ops.digest(encode(intent)),"R4G_LAB_SQL_OWNERSHIP")
+    gen,hba,epoch=lab.loaded_metadata(db)
+    tx.require((gen,hba,epoch,config_seal())==(intent["generation"],intent["hba"],
+               intent["reload"],intent["config_seal"]),"R4G_LAB_SQL_LOADED_DRIFT")
+    xid=n.xid8(intent["xid"])
+    if phase=="forward":
+        tx.require(n.catalog_pin(db)==review["installed_catalog"] and
+                   n.acl_object_identity(db,xid)==ready["objects"] and
+                   db.execute("SELECT pg_current_xact_id()::text").fetchone()==(xid,),
+                   "R4G_LAB_SQL_COMMIT_CATALOG")
+    else:
+        inverse,inverse_info=record(n.ACL_INVERSE)
+        tx.require(inverse=={"ready":ready,"review_sha":run,"phase":"acl-inverse"} and
+                   n.catalog_pin(db)==review["rollback_catalog"] and
+                   n.acl_xact_status(db,xid)=="committed" and
+                   record(n.ACL_INVERSE)==(inverse,inverse_info),"R4G_LAB_SQL_INVERSE_CATALOG")
+    tx.require(record(n.ACL_INTENT)==(intent,info) and record(n.ACL_READY)==(ready,ready_info),
+               "R4G_LAB_SQL_RECORD_DRIFT")
+    guard()
+
+
+def serve(channel,db,seen,phase,scenario,ends,guard,*,verify_commit):
+    """The fixed lab child command loop. Driver and scope are opened by
+    `owned_acl_session`, not received from the IPC wire. Only reviewed SQL.
+    """
+    from . import md08_f5n_r4g_lab as lab
+    clock=d.ChildDeadline(list(ends))
+    statements=acl_statements()
+    program=d.SQLProgram()
+    first=True
+    locked=False
+    def remaining():
+        guard()
+        return clock.remaining()
+    if isinstance(db,d.SQLBoundary):
+        previous=db.guard
+        db.remaining=remaining
+        db.guard=lambda:(previous(),remaining())
+    while True:
+        envelope=d._recv(channel,remaining)
+        req=clock.receive(envelope)
+        if first:
+            tx.require(req=={"op":"ready"},"R4G_LAB_SQL_READY")
+            rows=[[seen["pid"],seen["cluster"],seen["generation"]]];first=False
+        elif req=={"op":"close"}:
+            tx.require(not program.in_tx,"R4G_LAB_SQL_CLOSE_TX")
+            d._send(channel,{"rows":[]},remaining);return
+        elif req=={"op":"begin"}:
+            program.begin();db.execute("BEGIN");rows=[];locked=False
+        elif req=={"op":"commit"}:
+            tx.require(locked,"R4G_LAB_SQL_ADVISORY_LOCK")
+            def before():
+                verify_commit(db,program,remaining)
+                program.commit()
+            db.execute("COMMIT",before_dispatch=before);rows=[];locked=False
+            if phase=="forward" and scenario=="commit_uncertain_inverse_verified":
+                # PostgreSQL processed COMMIT. Deliberately lose the response;
+                # independent pg_xact_status, not this branch, decides inverse.
+                return
+        else:
+            tx.require(set(req)=={"op","sql","args"} and req["op"]=="execute","R4G_LAB_SQL_REQUEST")
+            sql,args=req["sql"],req["args"]
+            if sql==lab.LOADED_SQL:tx.require(args is None,"R4G_LAB_SQL_ARGS")
+            else:
+                # The production allowlist contains path/role operations not
+                # usable here. Never accept production paths or reload SQL.
+                tx.require(type(sql) is str and "pg_reload_conf" not in sql and
+                           "pg_stat_file" not in sql and "pg_read_binary_file" not in sql,
+                           "R4G_LAB_SQL_SCOPE")
+                d.verified_sql(sql,args,statements)
+            if sql in (*tx.INSTALL,*tx.REMOVE):tx.require(locked,"R4G_LAB_SQL_ADVISORY_LOCK")
+            program.statement(sql,phase)
+            result=db.execute(sql,args) if args is not None else db.execute(sql)
+            rows=result.fetchall() if getattr(result,"description",None) is not None else []
+            if sql=="SELECT pg_try_advisory_xact_lock(80505)":
+                tx.require(program.in_tx and rows==[(True,)],"R4G_LAB_SQL_ADVISORY_LOCK")
+                locked=True
+            if phase=="forward" and scenario=="forward_timeout_inverse_verified" and sql==tx.INSTALL[0]:
+                # First real statement, never COMMIT; timeout at this request's
+                # fixed wall/mono cap. Parent must reap and prove PID absent.
+                # Stay unacknowledged a short bounded interval beyond the
+                # parent cutoff; PDeathSig and exact reaping still apply.
+                # Exiting first would falsely classify a timeout as EOF.
+                stop=clock.request_end[1]+.1
+                while time.monotonic()<stop:
+                    time.sleep(min(.01,max(0.,stop-time.monotonic())))
+                return
+        remaining()
+        d._send(channel,{"rows":[list(row) for row in rows]},remaining)
+        clock.finish(req)
+
+
+@contextmanager
+def owned_acl_session(machine,phase,monitor):
+    """Wire the actual bounded SQL/trace primitives to a fixed lab reservation.
+    The monitor is a separate preexisting connection proxy, never inherited
+    by the SQL child. Unknown PID or cleanup prevents any subsequent inverse.
+    """
+    from . import md08_f5n_r4g_validation as v, md08_f5n_r4g_lab as lab
+    from . import md08_f5n_r4g_checker as check
+    tx.require(v.LAB_EXECUTION_READY and not d.LIVE_ENABLED and not ops.ENABLED
+               and machine.budget.phase==phase,"R4G_LAB_SQL_OFF")
+    from .md08_f5n_r4g_connect import BoundedMonitorClient
+    tx.require(type(monitor) is BoundedMonitorClient and not monitor.invalid
+               and monitor.cluster==machine.manifest["cluster"]
+               and monitor.generation==machine.review["sql_generation"],"R4G_LAB_SQL_MONITOR")
+    root=machine.root
+    intent=root/("sql-"+phase+".intent.json")
+    pid_path=root/("sql-"+phase+".pid.json")
+    absence=root/("sql-"+phase+".absence.json")
+    begun=time.time();machine.require_budget()
+    ops.once(intent,encode({"run":machine.review_sha,"phase":phase,"begun":begun,"production_admission":"HOLD"}))
+    ends=(machine.budget.phase_wall_end,machine.budget.phase_mono_end)
+    def child(channel):
+        def connected(pid):
+            ops.once(pid_path,encode({"run":machine.review_sha,"phase":phase,"pid":pid,"production_admission":"HOLD"}))
+        with lab.write_admin(machine.manifest,machine.raw_manifest,machine.manifest_pin,
+             machine.namespace_facts,root,ends[1],ends[0],on_connected=connected) as (db,seen):
+            serve(channel,db,seen,phase,machine.manifest["scenario"],ends,machine.require_budget,
+                verify_commit=lambda conn,program,guard:precommit(conn,phase,program,root,
+                    machine.review,machine.review_sha,guard,machine.config_seal))
+    channel,process=launch(child)
+    session=ACLSession(channel,process,machine.require_budget,bind_deadline=True)
+    session.acl_forward=phase=="forward"
+    trace.note("session_open",session)
+    primary=None
+    try:
+        row=session.call({"op":"ready"}).fetchone()
+        tx.require(type(row) is tuple and len(row)==3 and type(row[0]) is int and row[0]>0
+                   and row[1:]==(machine.manifest["cluster"],machine.review["sql_generation"]),"R4G_LAB_SQL_ID")
+        session.backend_pid=row[0]
+        yield session,{"pid":row[0],"cluster":row[1],"generation":row[2]}
+    except BaseException as exc:
+        primary=exc;session.failed=True;raise
+    finally:
+        try:
+            session.close()
+            tx.require(process.poll() is not None,"DB_R2_OWNED_SESSION_UNREAPED")
+            # Only the handoff reserve may be used for teardown/absence.
+            wall=min(machine.budget.wall_end-d.FINAL_SECONDS-(d.INVERSE_SECONDS if phase=="forward" else 0),
+                     machine.budget.phase_wall_end+d.HANDOFF_SECONDS)
+            mono=min(machine.budget.monotonic_end-d.FINAL_SECONDS-(d.INVERSE_SECONDS if phase=="forward" else 0),
+                     machine.budget.phase_mono_end+d.HANDOFF_SECONDS)
+            left=lambda:_remaining(mono,wall)
+            import json
+            raw=v._read(pid_path,65536);record=json.loads(raw)
+            pid=record["pid"]
+            tx.require(encode(record)==raw and record=={"run":machine.review_sha,"phase":phase,"pid":pid,"production_admission":"HOLD"}
+                       and type(pid) is int and pid>0 and session.backend_pid in (None,pid),"R4G_LAB_SQL_PID_UNKNOWN")
+            tx.require(monitor.prove_absent(pid,begun,wall,mono) is True,"R4G_LAB_SQL_ABSENCE")
+            left()
+            ops.once(absence,encode({"run":machine.review_sha,"phase":phase,"pid":pid,
+                          "pid_record":ops.digest(raw),"scope":"RUNNER_TRANSCRIPT_NOT_INDEPENDENT_ARCHIVE","production_admission":"HOLD"}))
+            left();trace.note("session_closed",session)
+        except BaseException:
+            machine.session_unreaped=True
+            raise CleanupHold(primary,["LAB_SQL_ABSENCE_OR_REAP_UNKNOWN"]) from None
+        if primary is None:tx.require(not session.failed,"R4G_LAB_SQL_CLOSE_FAILED")

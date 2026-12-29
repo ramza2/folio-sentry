@@ -163,14 +163,15 @@ class ConfigOwner(tx.ConfigFiles):
                    ((phase=="forward" and self.ownership.phase is None) or
                     (phase=="inverse" and self.ownership.phase=="forward" and
                      self.ownership.pending_reload is None)),"R4G_OWNER_PHASE")
+        reserve=d.FINAL_SECONDS+d.HANDOFF_SECONDS+(d.INVERSE_SECONDS if phase=="forward" else 0)
         raw=_root_control(ROOT/("owner-phase-"+self.run+"-"+phase+".json"))
         record=json.loads(raw)
         import math
         tx.require(encode(record)==raw and set(record)=={"run","phase","owner_pin","wall_end","mono_end"}
                    and record["run"]==self.run and record["phase"]==phase and record["owner_pin"]==self.pin
                    and all(type(record[k]) in (float,int) and math.isfinite(record[k]) for k in ("wall_end","mono_end"))
-                   and time.time()<record["wall_end"]<=min(self.wall_end-d.FINAL_SECONDS,time.time()+23)
-                   and time.monotonic()<record["mono_end"]<=min(self.mono_end-d.FINAL_SECONDS,time.monotonic()+23),
+                   and time.time()<record["wall_end"]<=min(self.wall_end-reserve,time.time()+d.FORWARD_SECONDS-d.HANDOFF_SECONDS)
+                   and time.monotonic()<record["mono_end"]<=min(self.mono_end-reserve,time.monotonic()+d.INVERSE_SECONDS-d.HANDOFF_SECONDS),
                    "R4G_OWNER_PHASE_WINDOW")
         self.phase_end=(record["wall_end"],record["mono_end"])
         self.guard()

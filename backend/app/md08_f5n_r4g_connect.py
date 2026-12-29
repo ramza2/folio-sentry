@@ -329,6 +329,41 @@ class BoundedMonitorClient(MonitorClient):
             self.close()
             raise
 
+    def prove_absent(self,pid,begun,wall_end,mono_end):
+        """Bounded handoff check on the *existing* independent monitor.
+        Never acquire a replacement connection or extend its lifetime.
+        """
+        import math
+        require(not self.invalid and type(pid) is int and pid>0
+                and pid!=self.info.backend_pid and type(begun) in (int,float)
+                and math.isfinite(begun) and begun<=time.time(),
+                "R4G_MONITOR_ABSENCE_SCOPE")
+        previous=(self.limit,getattr(self,"wall_limit",self.wall_end))
+        self.tighten(min(previous[0],mono_end),min(previous[1],wall_end))
+        def guard():return check._remaining(self.limit,self.wall_limit)
+        try:
+            first=check._query(self,check.ADMIN_SQL,guard)
+            require(first==(self.cluster,self.info.backend_pid,True,"folio","folio",True,17),
+                    "R4G_MONITOR_ABSENCE_ID")
+            _monitor_generation(self,{"sql_generation":self.generation,"cluster":self.cluster},guard)
+            born=check._query(self,check.MONITOR_SQL,guard)
+            require(len(born)==1 and type(born[0]) in (int,float) and
+                    math.isfinite(born[0]) and born[0]<begun,"R4G_MONITOR_NOT_PREEXISTING")
+            require(check._query(self,check.ABSENT_SQL,guard,(pid,))==(True,),
+                    "R4G_MONITOR_SESSION_REMAINS")
+            require(check._query(self,check.ADMIN_SQL,guard)==first,"R4G_MONITOR_ABSENCE_ID")
+            _monitor_generation(self,{"sql_generation":self.generation,"cluster":self.cluster},guard)
+            guard()
+            return True
+        except BaseException:
+            self.invalid=True
+            self.close()
+            raise
+        finally:
+            # Restore only the previously granted phase bound, not a new
+            # lifetime. No further operations on a failed monitor.
+            if not self.invalid:self.limit,self.wall_limit=previous
+
     def finish(self):
         """Require independently observed server-PID absence after worker reap.
         No retry or success inferred from closing a Unix socket.

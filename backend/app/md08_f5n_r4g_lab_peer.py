@@ -6,6 +6,8 @@ checker still has to corroborate the address and PID through pg_stat_activity.
 No synthetic address, reconnect or credentials accepted by this protocol.
 """
 import json
+import math
+import secrets
 import os
 import socket
 import stat
@@ -65,29 +67,33 @@ def serve_peer(channel,manifest,review,role,connection,end,wall_end):
     """Preexisting peer owned by this process. A bounded caller owns reaping.
     The channel conveys no arbitrary SQL and permits exactly one query.
     """
-    from .md08_f5n_ready import peer
-    value,pin=_review(manifest,review)
-    require(role in ROLES,"R4G_LAB_PEER_ROLE")
-    row=value["roles"][role]
-    identity=process_identity(os.getpid())
-    require(identity==row["process"] and os.readlink("/proc/self/ns/net")==row["net"]
-            and process_identity(peer(channel,0))==value["checker"],"R4G_LAB_PEER_IDENTITY")
-    import psycopg
-    require(type(connection) is psycopg.Connection and connection.autocommit,
-            "R4G_LAB_PEER_DRIVER")
-    def remaining():return check._remaining(end,wall_end)
-    req=d._recv(channel,remaining)
-    require(type(req) is dict and set(req)=={"run","role","pin","expires","mono_end"}
-            and req["run"]==manifest["run"] and req["role"]==role and req["pin"]==pin,
-            "R4G_LAB_PEER_REQUEST")
-    import math
-    require(all(type(req[k]) in (int,float) and math.isfinite(req[k]) for k in ("expires","mono_end")),
-            "R4G_LAB_PEER_DEADLINE")
-    end=min(end,req["mono_end"]);wall_end=min(wall_end,req["expires"])
-    pid=check._driver_pid(connection)
+    primary=None
     try:
+        from .md08_f5n_ready import peer
+        value,pin=_review(manifest,review)
+        require(role in ROLES,"R4G_LAB_PEER_ROLE")
+        row=value["roles"][role]
+        identity=process_identity(os.getpid())
+        require(identity==row["process"] and os.readlink("/proc/self/ns/net")==row["net"]
+                and process_identity(peer(channel,0))==value["checker"],"R4G_LAB_PEER_IDENTITY")
+        import psycopg
+        require(type(connection) is psycopg.Connection and connection.autocommit,
+                "R4G_LAB_PEER_DRIVER")
+        def remaining():return check._remaining(end,wall_end)
+        req=d._recv(channel,remaining)
+        require(type(req) is dict and set(req)=={"run","role","pin","expires","mono_end","phase","started","nonce"}
+                and req["run"]==manifest["run"] and req["role"]==role and req["pin"]==pin
+                and req["phase"] in ("forward","inverse") and ops.hex64(req["nonce"])
+                and type(req["started"]) in (int,float) and math.isfinite(req["started"])
+                and 0<=time.time()-req["started"]<=d.FORWARD_SECONDS,
+                "R4G_LAB_PEER_REQUEST")
+        require(all(type(req[k]) in (int,float) and math.isfinite(req[k]) for k in ("expires","mono_end")),
+                "R4G_LAB_PEER_DEADLINE")
+        end=min(end,req["mono_end"]);wall_end=min(wall_end,req["expires"])
+        pid=check._driver_pid(connection)
         actual=check._query(connection,check.SELF_SQL,remaining)
-        require(len(actual)==8 and actual[0]==pid and actual[2:5]==("folio","folio",row["address"])
+        require(len(actual)==8 and actual[0]==pid and type(actual[1]) in (int,float)
+                and req["started"]<=actual[1]<=time.time() and actual[2:5]==("folio","folio",row["address"])
                 and actual[5] is False and actual[6] is True and actual[7]==manifest["cluster"],
                 "R4G_LAB_PEER_OBSERVATION")
         require(_review(manifest,review)==(value,pin)
@@ -97,15 +103,18 @@ def serve_peer(channel,manifest,review,role,connection,end,wall_end):
         d._send(channel,receipt,remaining)
         require(d._recv(channel,remaining)=={"observed":ops.digest(encode(receipt))},
                 "R4G_LAB_PEER_ACK")
+    except BaseException as exc:
+        primary=exc
+        raise
     finally:
-        # Connection belongs to this separately supervised role worker.
-        # ACK is not absence; caller still verifies server-side PID removal.
-        connection.close()
+        try:connection.close()
+        except BaseException:
+            raise check.CleanupHold(primary,["PEER_CLOSE_UNKNOWN"]) from None
     d._send(channel,{"closed":pid,"request":receipt["request"]},remaining)
     remaining()
 
 
-def inspect_peer(manifest,review,role,admin,monitor,end,wall_end):
+def inspect_peer(manifest,review,role,admin,monitor,end,wall_end,*,phase,started,ledger):
     """Root checker consumes the exact role observation, corroborates via
     PG, then requires monitor-observed absence after the close handshake.
     The role supervisor must independently reap the peer process.
@@ -122,14 +131,23 @@ def inspect_peer(manifest,review,role,admin,monitor,end,wall_end):
     info=path.lstat()
     require(path.resolve(strict=True)==path and info.st_uid==0 and
             info.st_mode==stat.S_IFSOCK|0o600,"R4G_LAB_PEER_SOCKET")
-    req={"run":manifest["run"],"role":role,"pin":pin,"expires":wall_end,"mono_end":end}
-    begun=time.time()
+    from .md08_f5n_r4g_sessions import Ledger
+    require(type(ledger) is Ledger and ledger.phase==phase and ledger.operation=="phase"
+            and ledger.run==manifest["run"] and ledger.cluster==manifest["cluster"]
+            and phase in ("forward","inverse") and type(started) in (int,float)
+            and math.isfinite(started) and 0<=time.time()-started<=d.FORWARD_SECONDS,
+            "R4G_LAB_PEER_PHASE")
+    req={"run":manifest["run"],"role":role,"pin":pin,"expires":wall_end,"mono_end":end,
+         "phase":phase,"started":started,"nonce":secrets.token_hex(32)}
+    begun=started
     from .md08_f5n_r4g_connect import _monitor_generation
     monitor_pid=check._admin(monitor,review,remaining)
     _monitor_generation(monitor,review,remaining)
     require(check._query(monitor,check.MONITOR_SQL,remaining)[0]<begun,"R4G_LAB_PEER_MONITOR")
     admin_pid=check._admin(admin,review,remaining)
     require(admin_pid!=monitor_pid,"R4G_LAB_PEER_MONITOR_ALIAS")
+    # Durable intent before dispatch. A missing PID is unresolved, not absent.
+    slot=ledger.intent(role)
     with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as channel:
         channel.settimeout(remaining());channel.connect(str(path))
         require(process_identity(peer(channel,0))==row["process"],"R4G_LAB_PEER_IDENTITY")
@@ -140,8 +158,10 @@ def inspect_peer(manifest,review,role,admin,monitor,end,wall_end):
                 and type(received["row"]) is list and len(received["row"])==8,
                 "R4G_LAB_PEER_RESPONSE")
         pid,born,user,session,address,ssl,readonly,cluster=received["row"]
-        require(type(pid) is int and pid>0 and pid not in (admin_pid,monitor_pid)
-                and user==session=="folio" and address==row["address"] and ssl is False
+        require(type(pid) is int and pid>0,"R4G_LAB_PEER_PID")
+        ledger.connected(slot,pid)
+        require(pid not in (admin_pid,monitor_pid) and type(born) in (int,float)
+                and started<=born<=time.time() and user==session=="folio" and address==row["address"] and ssl is False
                 and readonly is True and cluster==manifest["cluster"]
                 and check._query(admin,check.PEER_SQL,remaining,(pid,))==(born,user,address,ssl),
                 "R4G_LAB_PEER_OBSERVATION")

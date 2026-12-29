@@ -158,3 +158,53 @@ refresh 5초, total 60초, timer 600초 및 MD06 우선권 유지.
 **이 변경은 실제 전체 경로 종결이 아니다.** 남은 물리 연결을
 실행 가능한 고정 lab runtime으로 통합하고 독립 검토하기 전
 실측/병합/운영 전환 HOLD이며, 원본 증적이나 timing pin을 발행하지 않는다.
+
+## R4-G-R6 — SQL dispatch, independent absence and parent phase windows (Draft / HOLD)
+
+기준 R5 HEAD `ac706fbaad9ca105f30f9cdd433ac2ff68b850c2`.
+기존 714개 집중 PASS, 2,467개 Hosted CI PASS (run 52426859583)
+및 이전 PASS/HOLD 이력을 보존한다. 실제 서버 증적은 재발행하지 않는다.
+
+- D01-R5 (부분): 고정 lab ACL SQL allowlist, 실제 `Session` IPC와
+  소유한 fork/driver, advisory lock 및 ordered ACL program, child의
+  COMMIT 직전 원본 intent/ready/inverse 및 catalog/XID/loaded seal 재검증,
+  실제 COMMIT 뒤 ACK 유실과 첫 reviewed statement 후 timeout 분리,
+  정확한 PID의 close/kill/reap, 새 세션 생성 금지로 ACL 전환/원복을
+  연결한다. `ACLExecution`은 forward/inverse/COMMIT handoff를 묶되
+  독립 monitor의 PID 부재와 기존 원본 기록이 없으면 진행하지 않는다.
+  공유 엔진 inverse 진입 전에 unresolved session을 재차 차단한다.
+  **실제 six-source refresh/UID1000 owner IPC/config reload/independent
+  phase checker/terminal coordinator를 하나의 고정 provider로 구성하는
+  경계는 여전히 미완료다.** `build()` 명시적 HOLD와
+  `LAB_EXECUTION_READY=False` 유지.
+- D02-R6 (부분): phase-scoped peer request, nonce 및 실제 backend birth,
+  durable connect intent/PID, 기존 독립 monitor의 generation/PID/absence
+  결합, early failure에도 peer/COMMIT observer driver close 및 primary/
+  cleanup 분리. 고정 isolated catalog SQL 경계 추가. SQL runner의
+  absence record는 `RUNNER_TRANSCRIPT_NOT_INDEPENDENT_ARCHIVE`로
+  표시하며 독립 원본 archive/closure/root pin으로 승격하지 않는다.
+  실제 별도 root-checker phase/catalog/terminal producer 및 원본
+  archive/closure 연결은 미완료다.
+- D03-R5 (부분): opt-in fork 부모와 자식이 refresh/forward/handoff/
+  inverse/final wall+mono cap를 함께 검증한다. 5초 refresh, 25초 forward,
+  2초 handoff 포함 및 25초 inverse, 5초 final을 넘기거나 inverse reserve
+  차용, expired phase 연장, phase replay, late final/worker reap을 차단한다.
+  기존 독립 monitor가 동일 cluster/generation이며 SQL session보다
+  선재하고 실제 PID 부재를 관측한 경우에만 handoff 가능. 실패 시
+  monitor 재연결 없이 무효화한다. 기존 peer/observer 초기 오류에도
+  close 시도. 실제 monitor supervisor부터 witness 종료까지의 전체
+  현장 시간 실측 및 물리 수명 검증은 수행하지 않았다.
+
+집중 검증: **714 + 신규 36 = 750 PASS** (Python 3.12, ACL 지원
+workspace TMPDIR). 기존 시험 파일 변경 없음. 최초 기본 TMPDIR(tmpfs)
+에서 기존 ACL 시험 43개 실패/오류가 발생했으며, ACL이 지원되는 기존
+시험 방식으로 재실행해 기존 714 및 통합 750 PASS를 확인했다. 신규
+시험은 실제 로컬 Unix IPC/fork/reap, 합성 SQL driver 및 monitor 결과,
+공유 예약/forward/inverse/final 저널과 precommit 장애 주입을 사용한다.
+실제 PG17, MiniPC 커널 UID70 ACL 재검증 및 production timing 측정 아님.
+새 Hosted CI는 별도 확인 대상.
+
+운영/격리 실행/실제 DB 접속·KIS·토큰/승인 발급/소비·MD08 활성화·기존
+증적 변경/삭제·자동 재시도·병합 없음. 기존 600초, 25+25+5, 5초 refresh,
+60초 전체 및 MD06 우선권, hard OFF 유지. **실제 실행기와 독립 producer의
+물리 통합이 종결되지 않았으므로 실제 실측/병합/운영 전환은 HOLD.**

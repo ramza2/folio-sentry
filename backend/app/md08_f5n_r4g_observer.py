@@ -126,7 +126,7 @@ class CommitObserver:
                 and first==_sig((root/NAME).lstat()) and raw==encode(value))
 
 
-def serve_commit(channel,manifest,db,end,wall_end):
+def _serve_commit(channel,manifest,db,end,wall_end):
     """Single request from the pinned runner; db is an already owned RO
     independent PG session. Caller supervises this process under both ends.
     """
@@ -161,3 +161,17 @@ def serve_commit(channel,manifest,db,end,wall_end):
             "R4G_COMMIT_OBSERVER_DRIFT")
     d._send(channel,{"request":ops.digest(encode(req)),"observation":ops.digest(raw)},left)
     left()
+
+
+def serve_commit(channel,manifest,db,end,wall_end):
+    """Own the RO driver from entry, including failed manifest or IPC checks."""
+    primary=None
+    try:
+        return _serve_commit(channel,manifest,db,end,wall_end)
+    except BaseException as exc:
+        primary=exc
+        raise
+    finally:
+        try:db.close()
+        except BaseException:
+            raise check.CleanupHold(primary,["COMMIT_OBSERVER_CLOSE_UNKNOWN"]) from None

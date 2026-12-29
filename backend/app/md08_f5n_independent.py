@@ -281,6 +281,59 @@ def _bounded_checker(connect, review, review_sha, phase, request):
 # Nested bounded operations never inherit the outer update channel.
 from contextvars import ContextVar
 _DEADLINE_UPDATE = ContextVar("r4g_deadline_update",default=None)
+_PHASE_UPDATE = ContextVar("r4g_phase_update",default=None)
+
+
+def worker_phase_deadline(phase, wall, mono):
+    """Notify the owned parent before a potentially blocking phase operation."""
+    update=_PHASE_UPDATE.get()
+    require(update is not None,"R4G_PHASE_CHANNEL")
+    update(phase,wall,mono)
+
+
+class PhaseCutoff:
+    """Both sides validate the same monotone phase protocol. The temporary
+    cutoff may advance only to the next pre-reserved phase, never by retry.
+    No expiry is refreshed by a repeated message or by successful I/O.
+    """
+    def __init__(self,hard):
+        self.hard=tuple(hard)
+        self.current=self.hard
+        self.phase=None
+        self.refresh=None
+        self.forward=None
+
+    def advance(self,phase,ends,*,wall=None,mono=None):
+        import math
+        from . import md08_f5n_deadline as d
+        now=(time.time() if wall is None else wall,time.monotonic() if mono is None else mono)
+        allowed={None:{"refresh"},"refresh":{"forward"},"forward":{"handoff","inverse"},
+                 "handoff":{"inverse"},"inverse":set()}
+        require(type(phase) is str and phase in allowed.get(self.phase,set()) and type(ends) is list and len(ends)==2
+                and all(type(x) in (float,int) and math.isfinite(x) for x in ends)
+                and all(a+d.REAP_SECONDS<b and b<=h and a<old-d.REAP_SECONDS
+                        for a,b,h,old in zip(now,ends,self.hard,self.current)),"R4G_PHASE_UPDATE")
+        limit={"refresh":d.ARM_AGE_SECONDS,"forward":d.FORWARD_SECONDS,
+               "handoff":d.HANDOFF_SECONDS,"inverse":d.INVERSE_SECONDS}[phase]
+        require(all(b<=a+limit for a,b in zip(now,ends)),"R4G_PHASE_WINDOW")
+        if phase=="refresh":self.refresh=tuple(ends)
+        if phase=="forward":
+            require(all(b<=h-d.INVERSE_SECONDS-d.FINAL_SECONDS for b,h in zip(ends,self.hard)),"R4G_PHASE_INVERSE_RESERVE")
+            self.forward=tuple(ends)
+        if phase=="handoff":
+            require(all(b<=old for b,old in zip(ends,self.current)),"R4G_PHASE_HANDOFF_EXTENSION")
+        if phase=="inverse":
+            require(all(b<=min(h-d.FINAL_SECONDS,f+d.INVERSE_SECONDS) for b,h,f in zip(ends,self.hard,self.forward)),"R4G_PHASE_FINAL_RESERVE")
+        self.phase,self.current=phase,tuple(ends)
+        return self.current
+
+    def finalize(self,ends,*,wall=None,mono=None):
+        from . import md08_f5n_deadline as d
+        now=(time.time() if wall is None else wall,time.monotonic() if mono is None else mono)
+        require(self.phase in ("forward","handoff","inverse") and
+                all(a+d.REAP_SECONDS<b<=min(h,a+d.FINAL_SECONDS) and a<old-d.REAP_SECONDS
+                    for a,b,h,old in zip(now,ends,self.hard,self.current)),"R4G_FINAL_PHASE_WINDOW")
+        self.phase="final"
 
 
 def tighten_worker_deadline(wall,mono):
@@ -290,7 +343,7 @@ def tighten_worker_deadline(wall,mono):
 
 
 def _bounded_work(work, expires, mono_end, *, return_value=False, keep_fds=(), hard_end=None,
-                  deadline_updates=False):
+                  deadline_updates=False, phase_updates=False):
     """Bound the ENTIRE independent phase operation (including readback and
     publication), not just connector I/O. A single owned worker; no nested
     process, no automatic restart. Never return a late digest.
@@ -300,12 +353,16 @@ def _bounded_work(work, expires, mono_end, *, return_value=False, keep_fds=(), h
     import threading
     from . import md08_f5n_deadline as d
     require(threading.active_count()==1,"DB_R2_CHECKER_THREADS")
+    phase_cap=PhaseCutoff(hard_end) if phase_updates and hard_end is not None else None
     def remaining():
         left=min(expires-time.time(),mono_end-time.monotonic())
+        if phase_cap is not None:
+            left=min(left,phase_cap.current[0]-time.time()-d.REAP_SECONDS,
+                     phase_cap.current[1]-time.monotonic()-d.REAP_SECONDS)
         require(left>0,"DB_R2_CHECKER_DEADLINE")
         return left
     remaining()
-    require(not deadline_updates or hard_end is not None,"R4G_DEADLINE_CHANNEL")
+    require(not (deadline_updates or phase_updates) or hard_end is not None,"R4G_DEADLINE_CHANNEL")
     # Strict callers reserve reaping before the absolute hard deadline.
     if hard_end is not None:
         require(expires <= hard_end[0]-.02 and mono_end <= hard_end[1]-.02,
@@ -341,16 +398,28 @@ def _bounded_work(work, expires, mono_end, *, return_value=False, keep_fds=(), h
                         and time.time()+d.REAP_SECONDS<wall<=hard_end[0]
                         and time.monotonic()+d.REAP_SECONDS<mono<=hard_end[1],
                         "R4G_DEADLINE_UPDATE")
+                if phase_cap is not None:
+                    phase_cap.finalize([wall,mono])
                 d._send(child,{"deadline":[wall,mono]},remaining)
                 updated=True
                 hard_end=(wall,mono)
+                if phase_cap is not None:phase_cap.current=hard_end
                 expires=min(expires,wall-d.REAP_SECONDS)
                 mono_end=min(mono_end,mono-d.REAP_SECONDS)
                 remaining()
+            def phase_update(phase,wall,mono):
+                require(not updated and phase_cap is not None,"R4G_PHASE_CHANNEL")
+                remaining()
+                phase_cap.advance(phase,[wall,mono])
+                d._send(child,{"phase":[phase,wall,mono]},remaining)
+                remaining()
             token=_DEADLINE_UPDATE.set(update if deadline_updates else None)
+            phase_token=_PHASE_UPDATE.set(phase_update if phase_updates else None)
             try:
                 digest=work()
-            finally:_DEADLINE_UPDATE.reset(token)
+            finally:
+                _PHASE_UPDATE.reset(phase_token)
+                _DEADLINE_UPDATE.reset(token)
             require(return_value or ops.hex64(digest),"DB_R2_CHECKER_OUTCOME")
             d._send(child,{"receipt":digest},remaining)
         except BaseException as exc:
@@ -368,6 +437,11 @@ def _bounded_work(work, expires, mono_end, *, return_value=False, keep_fds=(), h
     reaped=False
     try:
         result=d._recv(parent,remaining)
+        while type(result) is dict and set(result)=={"phase"}:
+            data=result["phase"]
+            require(phase_cap is not None and type(data) is list and len(data)==3,"R4G_PHASE_CHANNEL")
+            phase_cap.advance(data[0],data[1:])
+            result=d._recv(parent,remaining)
         if type(result) is dict and set(result)=={"deadline"}:
             import math
             ends=result["deadline"]
@@ -375,7 +449,9 @@ def _bounded_work(work, expires, mono_end, *, return_value=False, keep_fds=(), h
                     and all(type(x) in (float,int) and math.isfinite(x) for x in ends)
                     and 0<ends[0]<=hard_end[0] and 0<ends[1]<=hard_end[1],
                     "R4G_DEADLINE_UPDATE")
+            if phase_cap is not None:phase_cap.finalize(ends)
             hard_end=tuple(ends)
+            if phase_cap is not None:phase_cap.current=hard_end
             expires=min(expires,ends[0]-d.REAP_SECONDS)
             mono_end=min(mono_end,ends[1]-d.REAP_SECONDS)
             result=d._recv(parent,remaining)
@@ -405,13 +481,16 @@ def _bounded_work(work, expires, mono_end, *, return_value=False, keep_fds=(), h
                 except ProcessLookupError:pass
                 end=time.monotonic()+d.REAP_SECONDS
                 if hard_end is not None:end=min(end,hard_end[1])
-                while time.monotonic()<end and (hard_end is None or time.time()<hard_end[0]):
+                kill_wall=hard_end[0] if hard_end is not None else float("inf")
+                if phase_cap is not None:
+                    end=min(end,phase_cap.current[1]);kill_wall=min(kill_wall,phase_cap.current[0])
+                while time.monotonic()<end and time.time()<kill_wall:
                     done,_=os.waitpid(pid,os.WNOHANG)
                     if done:
                         reaped=True
                         break
                     left=end-time.monotonic()
-                    if hard_end is not None:left=min(left,hard_end[0]-time.time())
+                    left=min(left,kill_wall-time.time())
                     if left>0:time.sleep(min(.01,left))
             except OSError:
                 require(False,"DB_R2_CHECKER_UNREAPED")

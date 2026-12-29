@@ -5,6 +5,7 @@ credentials, Docker calls, or arbitrary SQL endpoints.
 """
 from contextlib import contextmanager
 import time
+import math
 
 from . import md08_f5n_deadline as d, md08_f5n_r4g_checker as check
 from . import md08_f5d_ops as ops
@@ -20,6 +21,28 @@ current_setting('hba_file'),current_user,session_user,inet_client_addr() IS NULL
 extract(epoch FROM pg_postmaster_start_time())::text
 FROM pg_control_system()"""
 STATUS = "SELECT pg_xact_status(%s::xid8)"
+# Literal lab path only. No production config path passed through SQL.
+LOADED_SQL = """SELECT extract(epoch FROM pg_postmaster_start_time())::text,
+extract(epoch FROM (pg_stat_file(current_setting('hba_file'))).modification)::text,
+pg_conf_load_time() >= (pg_stat_file(current_setting('hba_file'))).modification
+AND pg_conf_load_time() >= (pg_stat_file('/run/f5n-r4g-validation/config/md08-tls.conf')).modification,
+extract(epoch FROM (pg_stat_file('/run/f5n-r4g-validation/config/md08-tls.conf')).modification)::text,
+encode(sha256(pg_read_binary_file(current_setting('hba_file'),0,1048577)),'hex'),
+encode(sha256(pg_read_binary_file('/run/f5n-r4g-validation/config/md08-tls.conf',0,1048577)),'hex'),
+extract(epoch FROM pg_conf_load_time())::text,
+(SELECT json_agg(json_build_array(type,database,user_name,address,netmask,auth_method,options)
+ORDER BY rule_number) FROM pg_hba_file_rules),extract(epoch FROM pg_conf_load_time())::float8"""
+
+
+def loaded_metadata(db):
+    from .md08_f5d_evidence import fingerprint
+    row=db.execute(LOADED_SQL).fetchone()
+    require(type(row) is tuple and len(row)==9 and row[2] is True and ops.hex64(row[4])
+            and ops.hex64(row[5]) and type(row[7]) is list and row[7]
+            and all(type(rule) is list and len(rule)==7 for rule in row[7])
+            and type(row[8]) in (int,float) and math.isfinite(row[8]) and row[8]>0,"R4G_LAB_LOADED_METADATA")
+    return fingerprint([*row[:2],*row[3:7]]),fingerprint(row[7]),row[8]
+
 
 
 def identity(raw, manifest, guard):
@@ -101,7 +124,7 @@ def _write_scope(manifest, raw_manifest, manifest_pin, namespace_facts, run_dir,
 
 
 @contextmanager
-def write_admin(manifest,raw_manifest,manifest_pin,namespace_facts,run_dir,end,wall_end):
+def write_admin(manifest,raw_manifest,manifest_pin,namespace_facts,run_dir,end,wall_end,*,on_connected=None):
     """Only the pre-provisioned lab PG17 socket, no credentials or role leases.
     Caller must run inside the owned, hard-bounded lab process.
     """
@@ -109,13 +132,14 @@ def write_admin(manifest,raw_manifest,manifest_pin,namespace_facts,run_dir,end,w
     def left():return check._remaining(end,wall_end)
     def guard():_write_scope(manifest,raw_manifest,manifest_pin,namespace_facts,run_dir,left)
     guard()
-    initial=d.dispatch_timeout(left)
+    initial=min(500,d.dispatch_timeout(left))
     import psycopg
     remain=left()
     require(remain>=2,"R4G_LAB_CONNECT_WINDOW")
     with psycopg.connect(host=str(v.SOCKET.parent),port=55432,user="folio",dbname="folio",
         passfile="/dev/null",connect_timeout=min(3,int(remain)),autocommit=True,
         options=d.startup_options(left,cap=initial)) as raw:
+        if on_connected is not None:on_connected(check._driver_pid(raw))
         actual=identity(raw,manifest,guard)
         require(raw.execute("SHOW transaction_read_only").fetchone()==("off",),
                 "R4G_LAB_WRITE_SCOPE")
@@ -361,3 +385,78 @@ def bind_refreshed_review(manifest,initial,before,after,source_before,source_aft
     from .md08_f5n_prearm import validate_md06_refresh_receipt
     validate_md06_refresh_receipt(refresh,doc)
     return review,doc,proof,source,refresh
+
+
+class ACLExecution:
+    """Own the ACL portion of a shared lab phase, including the independent
+    COMMIT handoff and backend absence. The configuration/peer coordinator
+    must supply the independently observed loaded seal. No public entrypoint.
+    """
+    def __init__(self,machine,monitor,verify_loaded):
+        from .md08_f5n_r4g_connect import BoundedMonitorClient
+        from .md08_f5n_r4g_observer import CommitObserver
+        require(type(monitor) is BoundedMonitorClient and not monitor.invalid
+                and monitor.cluster==machine.manifest["cluster"]
+                and monitor.generation==machine.review["sql_generation"],
+                "R4G_LAB_SQL_MONITOR")
+        self.machine,self.monitor=machine,monitor
+        self.program=ACLProgram(machine.root,machine.manifest,machine.review,
+                                machine.require_budget,verify_loaded)
+        self.observer=CommitObserver(machine.manifest)
+        self.started=set()
+        self.closed=set()
+        self.handoff=False
+
+    def execute(self,phase):
+        from .md08_f5n_r4g_sql import owned_acl_session
+        m=self.machine
+        require(phase in ("forward","inverse") and phase==m.budget.phase
+                and phase not in self.started and not m.session_unreaped
+                and (phase=="forward" or "forward" in self.closed),
+                "R4G_LAB_SQL_PHASE_REPLAY")
+        if phase=="inverse" and m.manifest["scenario"]=="commit_uncertain_inverse_verified":
+            require(self.handoff,"R4G_LAB_COMMIT_WITNESS")
+        self.started.add(phase)
+        primary=None
+        try:
+            with owned_acl_session(m,phase,self.monitor) as (db,seen):
+                if phase=="forward":return self.program.forward(db,seen)
+                return self.program.inverse(db,seen,self.monitor)
+        except BaseException as exc:
+            primary=exc
+            raise
+        finally:
+            if not m.session_unreaped:
+                # Original durable absence is required even when the parent
+                # saw a successful close ACK or an expected fault.
+                from .md08_f5n_r4g_validation import _read
+                import json
+                try:
+                    raw=_read(m.root/("sql-"+phase+".absence.json"),65536)
+                    receipt=json.loads(raw)
+                    pidraw=_read(m.root/("sql-"+phase+".pid.json"),65536)
+                    pid=json.loads(pidraw)["pid"]
+                    require(raw==encode(receipt) and receipt=={
+                        "run":m.review_sha,"phase":phase,"pid":pid,
+                        "pid_record":ops.digest(pidraw),"scope":"RUNNER_TRANSCRIPT_NOT_INDEPENDENT_ARCHIVE","production_admission":"HOLD"},
+                        "R4G_LAB_SQL_ABSENCE_RECORD")
+                    self.closed.add(phase)
+                except BaseException:
+                    m.session_unreaped=True
+                    raise check.CleanupHold(primary,["LAB_SQL_ABSENCE_RECORD_UNKNOWN"]) from None
+
+    def capture_commit(self,wall_end,mono_end):
+        m=self.machine
+        require(not self.handoff and "forward" in self.closed and not m.session_unreaped
+                and m.manifest["scenario"]=="commit_uncertain_inverse_verified",
+                "R4G_LAB_COMMIT_HANDOFF")
+        def guard():
+            m.scope_guard()
+            return check._remaining(mono_end,wall_end)
+        previous=self.program.guard
+        self.program.guard=guard
+        try:
+            self.program.capture_commit(self.observer,m.review["sql_generation"])
+            guard()
+            self.handoff=True
+        finally:self.program.guard=previous

@@ -152,6 +152,11 @@ def _worker(value, raw, pin, facts, run_dir):
 
     with trace.collect() as capture:
         clock=capture.refresh_clock()
+        from .md08_f5n_independent import worker_phase_deadline, _PHASE_UPDATE
+        supervised=_PHASE_UPDATE.get() is not None
+        if supervised:
+            worker_phase_deadline("refresh",capture.wall["refresh"]+d.ARM_AGE_SECONDS,
+                                  capture.mono["refresh"]+d.ARM_AGE_SECONDS)
         # Fixed signature. No approval/production path or timing pin input.
         lab=provider.build(run_dir,SOCKET,value,clock)
         # Once the provider returns ownership, close even on a failed precheck.
@@ -195,6 +200,13 @@ def _worker(value, raw, pin, facts, run_dir):
                 tighten_worker_deadline(min(budget.wall_end,wall+d.FINAL_SECONDS),
                                         min(budget.monotonic_end,mono+d.FINAL_SECONDS))
                 budget.begin_final(wall=wall,monotonic=mono)
+            def phase_start(budget):
+                # Include work, session teardown and handoff, not just SQL.
+                reserve=d.FINAL_SECONDS+(d.INVERSE_SECONDS if budget.phase=="forward" else 0)
+                if supervised:
+                    worker_phase_deadline(budget.phase,
+                        min(budget.wall_end-reserve,budget.phase_wall_end+d.HANDOFF_SECONDS),
+                        min(budget.monotonic_end-reserve,budget.phase_mono_end+d.HANDOFF_SECONDS))
             def before_inverse(m,code):
                 if value["scenario"]!="commit_uncertain_inverse_verified":
                     return
@@ -208,10 +220,11 @@ def _worker(value, raw, pin, facts, run_dir):
                          time.monotonic()+d.HANDOFF_SECONDS)
                 from .md08_f5n_r4g_checker import _remaining
                 require(_remaining(mono,wall)>0,"R4G_LAB_COMMIT_HANDOFF")
+                if supervised:worker_phase_deadline("handoff",wall,mono)
                 lab.capture_commit(wall,mono)
                 _remaining(mono,wall)
             outcome=n._execute_once(machine,boundary,lambda m:_attempt(m,value),final_history,
-                                    final_start=final_start,before_inverse=before_inverse)
+                                    final_start=final_start,before_inverse=before_inverse,phase_start=phase_start)
         except BaseException as exc:
             primary=exc
             raise
@@ -378,7 +391,7 @@ def run_validation():
     end=mono+expires-wall
     require(min(expires-time.time(),end-time.monotonic())>=55.2,"R4G_VALIDATION_WINDOW")
     digest=_bounded_work(lambda:_reserved_validation(value,raw,pin,facts,expires-.2,end-.2),
-                        expires-.2,end-.2,hard_end=(expires,end),deadline_updates=True)
+                        expires-.2,end-.2,hard_end=(expires,end),deadline_updates=True,phase_updates=True)
     check_time=min(expires-time.time(),end-time.monotonic())
     require(check_time>0,"R4G_VALIDATION_READBACK_LATE")
     return {"scope":"ISOLATED_VALIDATION_CANDIDATE_ONLY","capture_sha":digest,
