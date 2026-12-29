@@ -85,7 +85,9 @@ class CommitObserver:
                 "R4G_COMMIT_OBSERVER_RUNNER")
         # Burn the attempt before connecting. Failure cannot be retried.
         self.used=True
-        path=root.parent/("commit-"+self.manifest["run"]+".sock")
+        from .md08_f5n_r4g_supervisor import socket_path,socket_identity
+        path=socket_path("commit")
+        socket_sig=socket_identity(path)
         info=path.lstat()
         require(path.resolve(strict=True)==path and info.st_uid==0 and
                 info.st_mode==stat.S_IFSOCK|0o600,"R4G_COMMIT_OBSERVER_SOCKET")
@@ -110,7 +112,7 @@ class CommitObserver:
                     and value["generation"]==generation and value["status"]=="committed"
                     and process_identity(peer(sock,0))==reviewed["observer"]
                     and _review(self.manifest)==(reviewed,pin)
-                    and path.lstat().st_ino==info.st_ino and path.lstat().st_dev==info.st_dev,"R4G_COMMIT_OBSERVER_DRIFT")
+                    and socket_identity(path)==socket_sig,"R4G_COMMIT_OBSERVER_DRIFT")
             remaining()
             from .md08_f5n_prearm import _sig
             self.original=(raw,ops.digest(raw),_sig((root/NAME).lstat()))
@@ -124,6 +126,17 @@ class CommitObserver:
         raw=_read(root/NAME,65536)
         return (getattr(self,"original",None)==(raw,ops.digest(raw),first)
                 and first==_sig((root/NAME).lstat()) and raw==encode(value))
+
+
+def original_intent(manifest,intent):
+    """Bind to the durable runner record, not just an IPC-provided XID."""
+    from . import md08_f5n_r4g_validation as v, md08_f5n_transition as n
+    from .md08_f5n_ownership import read_record
+    path=v.ROOT/("run-"+manifest["run"])
+    raw,ident=read_record(path,n.ACL_INTENT)
+    require(intent.get("review_sha")==manifest["run"] and intent.get("phase")=="acl-install"
+            and raw==encode(intent),"R4G_COMMIT_ORIGINAL_INTENT")
+    return raw,ident
 
 
 def _serve_commit(channel,manifest,db,end,wall_end):
@@ -149,6 +162,7 @@ def _serve_commit(channel,manifest,db,end,wall_end):
     end=min(end,req["mono_end"]);wall_end=min(wall_end,req["expires"])
     require(check._query(db,"SHOW transaction_read_only",left)==("on",),
             "R4G_COMMIT_OBSERVER_READONLY")
+    original=original_intent(manifest,req["intent"])
     value=observe_commit(db,manifest,req["intent"],expected_generation=req["generation"],guard=left)
     require(value["monitor_pid"]==reviewed["backend_pid"] and
             _review(manifest)==(reviewed,pin),"R4G_COMMIT_OBSERVER_DRIFT")
@@ -157,7 +171,8 @@ def _serve_commit(channel,manifest,db,end,wall_end):
     ops.once(root/NAME,encode(value))
     require(_read(root/REVIEW_NAME,65536)==encode(reviewed),"R4G_COMMIT_OBSERVER_DRIFT")
     raw=_read(root/NAME,65536)
-    require(raw==encode(value) and process_identity(peer(channel,0))==reviewed["runner"],
+    require(raw==encode(value) and process_identity(peer(channel,0))==reviewed["runner"]
+            and original_intent(manifest,req["intent"])==original,
             "R4G_COMMIT_OBSERVER_DRIFT")
     d._send(channel,{"request":ops.digest(encode(req)),"observation":ops.digest(raw)},left)
     left()

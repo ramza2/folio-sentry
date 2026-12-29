@@ -107,7 +107,7 @@ def _guard_manifest(value, raw, pin, initial):
             and Path(sys.prefix)==RUNTIME/"venv" and Path(__file__).resolve().is_relative_to(RUNTIME)
             and not any(k.startswith("PG") for k in os.environ),"R4G_VALIDATION_OFF_OR_RUNTIME")
     require(site._root_pin(ANCHOR)==pin and _read(MANIFEST,65536)==raw
-            and ops.digest(raw)==pin,"R4G_VALIDATION_REVIEW_DRIFT")
+            and ops.digest(raw)==pin and encode(value)==raw,"R4G_VALIDATION_REVIEW_DRIFT")
     require(time.time()<value["expires"] and value["timer_due"]-time.time()>=600,
             "R4G_VALIDATION_EXPIRED")
     facts=_kernel_facts()
@@ -280,11 +280,10 @@ def _worker(value, raw, pin, facts, run_dir):
         _guard_manifest(value,raw,pin,facts)
         complete=encode({"purpose":PURPOSE,"run":value["run"],
                          "capture_sha":digest,"production_admission":"HOLD"})
-        from .md08_f5n_r4g_archive import verify_precompletion
+        from .md08_f5n_r4g_archive import publish_verified_completion
         bound=trace.validation_binding(machine.review,document,encode(proof))
-        verify_precompletion(value["run"],run_dir,complete,machine.review,document,bound,
+        publish_verified_completion(value["run"],run_dir,complete,machine.review,document,bound,
                              machine.budget.final_guard)
-        ops.once(run_dir/"validation-complete.json",complete)
         require(_read(run_dir/"validation-complete.json",65536)==complete,
                 "R4G_VALIDATION_COMPLETION_DRIFT")
         machine.budget.final_guard()

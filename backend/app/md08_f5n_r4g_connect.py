@@ -239,11 +239,45 @@ class BoundedMonitorClient(MonitorClient):
     """
     @classmethod
     def connect(cls,review,end):
+        return cls._connect_reviewed(review,end,time.time()+end-time.monotonic(),
+                                     MONITOR_SOCKET,ops.digest(encode(review)))
+
+    @classmethod
+    def connect_lab(cls,manifest,review,end,wall_end):
+        """Validation-only transport with the reservation run, not review hash.
+        The fixed short pathname cannot be redirected to the production socket.
+        The independently reviewed supervisor, worker and live backend must
+        agree before a client is returned. No fallback and no reconnect.
+        """
+        from . import md08_f5n_r4g_supervisor as supervisor
+        scope=supervisor.Scope(manifest,review,end,wall_end)
+        control=scope.lifecycle()
+        from .md08_f5n_authority import process_identity
+        require(process_identity(os.getpid())==scope.runner(), "R4G_R8_MONITOR_RUNNER")
+        path=supervisor.socket_path("monitor")
+        socket_sig=supervisor.socket_identity(path)
+        obj=cls._connect_reviewed(review,end,wall_end,path,
+                                  manifest["run"],expected_peer=control["roles"]["monitor"]["process"])
+        try:
+            monitor=scope.monitor()
+            require(obj.worker_identity==monitor["monitor"] and
+                    obj.info.backend_pid==monitor["backend_pid"]==control["roles"]["monitor"]["backend"]["pid"]
+                    and supervisor.backend_identity(obj.info.backend_pid,manifest)==control["roles"]["monitor"]["backend"]
+                    and supervisor.socket_identity(path)==socket_sig,
+                    "R4G_R8_MONITOR_RUNTIME")
+            scope.guard()
+            obj.lab_terminal=True
+            return obj
+        except BaseException:
+            obj.invalid=True
+            obj.close()
+            raise
+
+    @classmethod
+    def _connect_reviewed(cls,review,end,wall,path,run,*,expected_peer=None):
         from .md08_f5n_ready import peer
         from .md08_f5n_authority import process_identity
         from .md08_f5n_independent import _bounded_work
-        wall=time.time()+end-time.monotonic()
-        path=MONITOR_SOCKET
         def inspect():
             info=path.lstat()
             parent=path.parent.lstat()
@@ -263,13 +297,14 @@ class BoundedMonitorClient(MonitorClient):
             require(pid!=os.getpid(),"R4G_MONITOR_PEER")
             obj=cls(sock,end,review["cluster"])
             obj.wall_end=min(obj.wall_end,wall)
-            obj.run=ops.digest(encode(review))
+            obj.run=run
             obj.generation=review["sql_generation"]
             obj.invalid=False
             obj.strict_terminal=True
             def handshake():
                 require(inspect()==info,"R4G_MONITOR_SOCKET_DRIFT")
                 obj.peer_identity=process_identity(pid)
+                require(expected_peer is None or obj.peer_identity==expected_peer, "R4G_R8_MONITOR_PEER")
                 row=obj.execute(check.ADMIN_SQL).fetchone()
                 require(len(row)==7 and row[0]==review["cluster"] and row[2:]==
                         (True,"folio","folio",True,17),"R4G_MONITOR_CLUSTER")
@@ -389,6 +424,9 @@ class BoundedMonitorClient(MonitorClient):
                     and process_identity(self.peer_identity["pid"])==self.peer_identity,
                     "R4G_MONITOR_FINAL_RECEIPT")
             left()
+            if getattr(self,"lab_terminal",False):
+                d._send(self.sock,{"terminal_ack":ops.digest(encode(response))},left)
+                left()
             return response
         finally:
             self.invalid=True

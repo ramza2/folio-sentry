@@ -255,3 +255,54 @@ original, source drift 및 archive 차단을 검증. 실제 진입점 전체 성
 hard OFF를 유지한다. 기존 증적의 변경/삭제·운영 변경·DB/격리 접속·
 KIS·토큰/승인 발급/소비·MD08 활성화·자동 재시도·병합 없음.
 **실제 경로 종결, 병합, 실측 및 운영 전환은 HOLD.**
+
+## R4-G-R8 — Fixed path primitives and original closure checks (Draft / HOLD)
+
+Baseline: R7 HEAD `01d113eb4dbac612e83a9c5ac69ffcae88faa388`,
+783 focused PASS. No historical receipt is regenerated or promoted.
+
+- D01-R7 (partial): fixed validation-only six-source refresh primitive;
+  independently pinned immutable staged source and timer facts, one shared
+  clock, source/output inotify and exact source readback. These staged timer
+  facts are not actual production timer measurements. No live systemd
+  query or host MD06 publication from the lab primitive. Fixed provider
+  `build()` still deliberately stops: config/UID owner IPC, independent
+  phase/catalog coordinator, dynamic post-refresh review and full Machine/
+  Boundary composition must be completed before execution is allowed.
+- D02-R8 (partial): phase-specific short Unix paths and distinct peer
+  process pins, reject preconnected peer path. Durable original ledger
+  intent and exclusive claim precede potential peer connect; independently
+  owned peer publishes actual PID, checker reads the original before
+  corroborating and verifies subsequent absence. Independent COMMIT
+  observer now binds the durable ACL intent (bytes and identity), not only
+  caller IPC XID. Candidate publication repeats archive validation after
+  exclusive completion publication and detects same-byte inode replacement.
+  Actual independent phase/catalog/fault/ledger-bundle producer wiring and
+  physical peer network confinement review are still required.
+- D03-R7 (partial): fixed isolated short AF_UNIX endpoints, reservation
+  identity distinct from refreshed review digest, independently pinned
+  supervisor/worker/PG backend and witness identity. Monitor worker's
+  original result on an owned private socketpair must be received and child
+  must exit zero before witness observation and durable terminal receipt.
+  Witness uses an already-open independently pinned readonly session (no
+  new connection at shutdown); driver close precedes ACK. Actual parent
+  lifecycle reaping, backend absence and terminal digest remain mandatory;
+  runner ACK confirms readback before supervisor exit. Reap checks honor
+  both outer and terminal deadline. Separate provisioning/handoff of live
+  dynamic role identities and actual end-to-end provider connection are
+  still missing. Do not promote these primitives to a full-path PASS.
+
+Focused regression: previous 783 + 20 new = 803 PASS on ACL-capable
+workspace TMPDIR (offline local IPC/fork, original files, mocked DB/network
+and fault boundaries). Default tmpfs lacks kernel POSIX ACL support, causing
+18 failures/25 errors in pre-existing tests; no assertion was relaxed, and
+all 783 previously passing tests succeeded on the ACL-capable workspace.
+Existing test sources unchanged. No actual PG17/production connection or
+measurements, no complete real-entrypoint integration test. Hosted CI for
+the updated commit is a separate check.
+
+No change to 600s MD06 priority, single execution reservation, 25+25+5,
+5s refresh, 60s total, ownership/rollback constraints or hard OFF gates.
+No operating change, live isolation, KIS, credentials/approval issuance/
+consumption, activation, historical evidence change/deletion, retry, merge.
+**Not ready for actual validation, merge or production transition.**

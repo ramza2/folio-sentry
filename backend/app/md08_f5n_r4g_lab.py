@@ -317,10 +317,11 @@ class ACLProgram:
 def build(run_dir,socket,value,clock):
     """Fixed source entry; do not invoke external Provider code.
 
-    A complete independently reviewed six-source refresh, isolated config
-    publication and peer-context lifecycle are still required to adapt this
-    concrete SQL boundary to the shared R7 full-path trace. Do not manufacture
-    those receipts or execute a partial mutation sequence.
+    R8 adds a fixed lab-local refresh primitive and separate phase peer and
+    monitor/witness closure protocols. They are NOT yet composed into the
+    concrete Machine/Boundary and independently provisioned dynamic role
+    identities. No partial refresh, config mutation, or simulated completion
+    from this entry. Keep the readiness gate OFF until the composition exists.
     """
     from . import md08_f5n_r4g_validation as v
     require(v.LAB_EXECUTION_READY and socket==v.SOCKET and

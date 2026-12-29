@@ -364,8 +364,9 @@ def publish_lifecycle(manifest,review,children,guard):
             roles["witness"]==receipt["monitor"]["witness"]["witness_process"] and
             backends["witness"]["pid"]==receipt["monitor"]["witness"]["witness_pid"],"R4G_R7_LIFECYCLE_ROLES")
     def left():
-        guard()
-        return _remaining(intent["mono_end"],intent["wall_end"])
+        outer=guard()
+        require(_time(outer), "R4G_R8_LIFECYCLE_WINDOW")
+        return min(outer,_remaining(intent["mono_end"],intent["wall_end"]))
     completed=reap_roles(children,backends,roles,left)
     require(v._read(control,65536)==control_raw and _root_pin(control.with_suffix(".sha256"))==control_pin
             and v._read(root/terminal.INTENT,65536)==intent_raw

@@ -135,6 +135,40 @@ def verify_precompletion(run,root,complete,review,document,bound,guard):
     return result
 
 
+def publish_verified_completion(run,root,complete,review,document,bound,guard):
+    """Re-read both source trees after exclusive completion publication.
+
+    On post-publication drift the outer reservation writes HOLD; the retained
+    completion filename alone cannot authorize reuse or closure.
+    """
+    guard()
+    raw,pin=trace._read_complete_archive(root,0)
+    observer=v.ROOT/("observer-"+run)
+    independent,independent_pin=trace._read_complete_archive(observer,0)
+    from .md08_f5n_ownership import read_record
+    originals={name:read_record(root,name) for name in raw}
+    require(all(originals[name][0]==data for name,data in raw.items()),"R4G_R8_COMPLETION_DRIFT")
+    before=verify_precompletion(run,root,complete,review,document,bound,guard)
+    require(trace._read_complete_archive(root,0)==(raw,pin) and
+            trace._read_complete_archive(observer,0)==(independent,independent_pin),
+            "R4G_R8_COMPLETION_DRIFT")
+    guard();ops.once(root/"validation-complete.json",complete)
+    after,after_pin=trace._read_complete_archive(root,0)
+    require(after=={**raw,"validation-complete.json":complete} and
+            all(read_record(root,name)==record for name,record in originals.items()) and
+            trace._read_complete_archive(observer,0)==(independent,independent_pin),
+            "R4G_R8_COMPLETION_DRIFT")
+    # Revalidate independent pins and ledger originals, not just file names.
+    records=_combine(run,{"review":review,"document":document,"bound":bound},after,independent)
+    result=trace._audit_validation_records(records,after_pin,review=review,document=document,bound=bound)
+    require(result["run"]==before["run"]==run and
+            trace._read_complete_archive(root,0)==(after,after_pin) and
+            trace._read_complete_archive(observer,0)==(independent,independent_pin),
+            "R4G_R8_COMPLETION_DRIFT")
+    guard()
+    return result
+
+
 def require_r7_records(records):
     """Historical consistency alone cannot qualify a NEW measurement or close
     a prior execution slot. The full audit verifies the contents separately."""
