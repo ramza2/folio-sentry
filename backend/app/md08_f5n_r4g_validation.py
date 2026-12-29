@@ -134,6 +134,10 @@ def _load_provider(value):
 
 
 def _attempt(machine, manifest):
+    from .md08_f5n_r4g_completion import window
+    wall,mono=window()
+    require(machine.budget.wall_end<=wall and machine.budget.monotonic_end<=mono,
+            "R4G_R7_COMMON_WINDOW")
     ops.once(machine.root/n.ATTEMPT,encode({"purpose":PURPOSE,"run":manifest["run"],
              "scenario":manifest["scenario"],"production_admission":"HOLD"}))
 
@@ -162,12 +166,21 @@ def _worker(value, raw, pin, facts, run_dir):
         # Once the provider returns ownership, close even on a failed precheck.
         # A failed build has unknown ownership and is never reported clean.
         primary=None
+        closed=False
+        def close_once():
+            nonlocal closed
+            require(not closed,"R4G_R7_CLOSE_REENTRY")
+            closed=True  # unknown close outcome is not retryable
+            lab.close()
+            require(lab.residual_sessions_absent() is True,"R4G_VALIDATION_RESIDUE")
         try:
             machine,boundary=lab.machine,lab.boundary
             require(type(machine) is not n.TransitionMachine and not isinstance(machine,n.TransitionMachine)
                     and not isinstance(boundary,n.TransitionSite) and machine.root==run_dir
                     and boundary.machine is machine and machine.review_sha==value["run"]
-                    and machine.review.get("approval") is None,"R4G_VALIDATION_MACHINE")
+                    and machine.review.get("approval") is None
+                    and getattr(machine,"independent_sql",False) is True
+                    and machine.manifest==value,"R4G_VALIDATION_MACHINE")
             before,after,document,proof,source=lab.refresh_material
             require(document["runtime_tree"]==value["runtime_tree"]
                     and document["candidate_history"]==value["candidate_history"]
@@ -223,15 +236,22 @@ def _worker(value, raw, pin, facts, run_dir):
                 if supervised:worker_phase_deadline("handoff",wall,mono)
                 lab.capture_commit(wall,mono)
                 _remaining(mono,wall)
+            def validation_finish(m,outcome):
+                from . import md08_f5n_r4g_completion as completion
+                m.budget.final_guard()
+                lab.finalize(outcome)
+                close_once()
+                completion.verify_live_terminal(m,capture,outcome)
+                m.budget.final_guard()
             outcome=n._execute_once(machine,boundary,lambda m:_attempt(m,value),final_history,
-                                    final_start=final_start,before_inverse=before_inverse,phase_start=phase_start)
+                                    final_start=final_start,before_inverse=before_inverse,phase_start=phase_start,
+                                    validation_finish=validation_finish)
         except BaseException as exc:
             primary=exc
             raise
         finally:
             try:
-                lab.close()
-                require(lab.residual_sessions_absent() is True,"R4G_VALIDATION_RESIDUE")
+                if not closed:close_once()
             except BaseException:
                 if primary is not None:
                     raise tx.Hold("R4G_VALIDATION_PRIMARY_AND_CLEANUP") from primary
@@ -260,6 +280,10 @@ def _worker(value, raw, pin, facts, run_dir):
         _guard_manifest(value,raw,pin,facts)
         complete=encode({"purpose":PURPOSE,"run":value["run"],
                          "capture_sha":digest,"production_admission":"HOLD"})
+        from .md08_f5n_r4g_archive import verify_precompletion
+        bound=trace.validation_binding(machine.review,document,encode(proof))
+        verify_precompletion(value["run"],run_dir,complete,machine.review,document,bound,
+                             machine.budget.final_guard)
         ops.once(run_dir/"validation-complete.json",complete)
         require(_read(run_dir/"validation-complete.json",65536)==complete,
                 "R4G_VALIDATION_COMPLETION_DRIFT")
@@ -336,7 +360,9 @@ def _reserved_validation(value,raw,pin,facts,expires,mono_end):
         try:
             guard()
             ops.once(run_dir/"validation-manifest.json",raw)
-            digest=_worker(value,raw,pin,facts,run_dir)
+            from .md08_f5n_r4g_completion import common_window
+            with common_window(expires,mono_end):
+                digest=_worker(value,raw,pin,facts,run_dir)
             guard()
             require(digest==ops.digest(_read(run_dir/"validation-capture.json",65536)),
                     "R4G_VALIDATION_CAPTURE_DRIFT")

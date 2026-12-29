@@ -208,3 +208,50 @@ workspace TMPDIR). 기존 시험 파일 변경 없음. 최초 기본 TMPDIR(tmpf
 증적 변경/삭제·자동 재시도·병합 없음. 기존 600초, 25+25+5, 5초 refresh,
 60초 전체 및 MD06 우선권, hard OFF 유지. **실제 실행기와 독립 producer의
 물리 통합이 종결되지 않았으므로 실제 실측/병합/운영 전환은 HOLD.**
+
+## R4-G-R7 — 공통 종료 경계 및 독립 원본 결합 (Draft / HOLD)
+
+재사용 기준: R6 750 집중 PASS 및 기존 PASS/HOLD 이력. R7은 실제
+격리 인수검사 또는 운영 승인/시간 pin 발행을 수행하지 않는다.
+
+- D01-R6 (부분): 고정 진입점의 부모 wall/monotonic cap를 예약 이후
+  worker에 전달하고 attempt 기록 직전 내부 budget의 연장을 차단한다.
+  전체 engine의 최종 history 이후, provisional result 이전에 lab
+  finalize·단 한 번의 close·잔여 세션 확인·독립 terminal 원본 검증을
+  실행한다. 실제 worker에서는 독립 SQL 경로가 필수이며 legacy
+  primitive fixture는 실제 entrypoint를 통과하지 못한다. **six-source
+  MD06 갱신, UID1000 owner IPC/config reload, phase/catalog producer와
+  terminal coordinator를 실제 고정 provider로 조립하는 경계는
+  미완료다.** `build()` 명시적 HOLD, `LAB_EXECUTION_READY=False` 유지.
+- D02-R7 (부분): 별도의 lab Monitor wire operation이 immutable intent/PID
+  원본, 기존 monitor identity·birth·cluster/generation, 실제 PG
+  absence query와 independent observer original SHA를 결합한다.
+  runner transcript를 독립 기록으로 승격하지 않는다. 신규 candidate
+  completion 전에 기존 strict archive audit를 현재 runner/observer
+  원본 및 예정 completion bytes에 대해 실행하고 양쪽 원본을 재읽는다.
+  신규 archive 출판 및 이전 실행 슬롯 종결에는 R7 SQL과 lifecycle
+  원본이 필수다. 역사적 자료의 내용 및 기존 검증 형식은 보존하되
+  새 측정이나 재실행 근거로 승격하지 않는다. 실제 root-reviewed
+  Monitor/phase/terminal producer 전체 배치 및 별도 closure pin 발행은
+  하지 않았다.
+- D03-R6 (부분): final 5초 cap 내 실제 waitpid 소유 child의 정상 exit와
+  같은 PID namespace에 대해 별도로 pin된 PostgreSQL backend의 커널
+  부재를 요구한다. Monitor 및 Witness 각각 프로세스 PID/start/boot,
+  backend identity, terminal receipt·review digest 및 wall/mono 시각을
+  결합하고 alias/late/unknown/visible PID 시 HOLD. 마지막 검사용 새
+  PG connection, 재연결, kill/retry를 하지 않는다. 실제 lab Monitor
+  supervisor/Witness start·close·reap 및 backend identity를 독립
+  pin에 묶는 전체 physical coordinator는 미완료이며 실측하지 않았다.
+
+집중 검증: 기존 750 + 신규 33 = **783 PASS** (offline; ACL 지원
+workspace TMPDIR). 기존 시험 파일 변경 없음. 실제 로컬 Unix IPC,
+fork/waitpid/정상 및 실패 exit, 고정 entrypoint의 부모/child와 실제
+예약 및 HOLD 저널, 공유 최종 engine, 합성 PG driver 경계와 monitor
+original, source drift 및 archive 차단을 검증. 실제 진입점 전체 성공
+경로는 미검증이며, 모든 root pin·PG·운영 변경을 실제 실행한 결과가
+아니다. 새 Hosted CI는 별도 관측 대상.
+
+25+25+5, refresh 5, total 60, 600초 timer/MD06 우선권 및 운영/격리
+hard OFF를 유지한다. 기존 증적의 변경/삭제·운영 변경·DB/격리 접속·
+KIS·토큰/승인 발급/소비·MD08 활성화·자동 재시도·병합 없음.
+**실제 경로 종결, 병합, 실측 및 운영 전환은 HOLD.**

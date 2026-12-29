@@ -47,6 +47,11 @@ def _sources(run,reviewed):
     independent,independent_pin=trace._read_complete_archive(v.ROOT/("observer-"+run),0)
     require(independent_pin==reviewed["independent_sha"] and not set(raw)&set(independent),
             "R4G_ARCHIVE_INDEPENDENT_PIN")
+    return raw,_combine(run,reviewed,raw,independent),pin
+
+
+def _combine(run,reviewed,raw,independent):
+    """Strict source assembly, no observations invented by the publisher."""
     candidate=json.loads(raw["validation-capture.json"])["candidate"]
     phases=("forward",) if candidate["scenario"]=="forward_verified" else ("forward","inverse")
     names={"fault.json","session-ledger-bundle.json","terminal.root-receipt","terminal.witness-review.json"}
@@ -56,6 +61,19 @@ def _sources(run,reviewed):
         names.update(phase+x for x in (".root-proof",".root-proof-attempt",".root-witness"))
         if phase=="inverse" or len(phases)==1:
             names.update(phase+x for x in (".root-catalog",".root-catalog-attempt"))
+    from . import md08_f5n_r4g_completion as completion
+    # The runner may never supply the independent closure or SQL proof.
+    extended={k for k in raw if k.startswith("sql-")}
+    if extended or any(k.startswith("sql-") or k==completion.LIFECYCLE for k in independent):
+        sql_names={name for phase in phases for name in completion.sql_names(phase)}
+        independent_sql={name for name in sql_names if name.endswith(".root-absence.json")}
+        require(extended==sql_names-independent_sql,"R4G_R7_SQL_SOURCE_SET")
+        names.update(independent_sql|{completion.LIFECYCLE,"terminal.lifecycle-review.json"})
+        lifecycle_path=v.ROOT/("lifecycle-review-"+run+".json")
+        lifecycle_raw=v._read(lifecycle_path,65536)
+        require(independent.get("terminal.lifecycle-review.json")==lifecycle_raw and
+                site._root_pin(lifecycle_path.with_suffix(".sha256"))==ops.digest(lifecycle_raw),
+                "R4G_R7_LIFECYCLE_REVIEW_PIN")
     require(set(independent)==names and "inventory.json" not in raw,
             "R4G_ARCHIVE_INDEPENDENT_SET")
     witness_path=v.ROOT/("witness-review-"+run+".json")
@@ -82,14 +100,48 @@ def _sources(run,reviewed):
               "validation-capture.json","validation-refresh-proof.json","validation-refresh-source.json",
               "validation-catalog-evidence.json","validation-md06-refresh.json","validation-initial-state.json"}
     from .md08_f5n_r4g_terminal import INTENT
-    core={k:data for k,data in combined.items() if k not in validation_names|{INTENT,"terminal.root-receipt","terminal.witness-review.json"}}
+    core={k:data for k,data in combined.items() if k not in validation_names|{INTENT,"terminal.root-receipt","terminal.witness-review.json",completion.LIFECYCLE,"terminal.lifecycle-review.json"}
+          and not k.startswith("sql-")}
     combined["inventory.json"]=encode({"purpose":trace.ARCHIVE_PURPOSE,"run":run,
            "source_records":{k:ops.digest(data) for k,data in core.items()},
            "late_record":"ABSENT_AT_INDEPENDENT_SOURCE_SCAN","production_admission":"HOLD"})
     records={**combined,"validation-inventory.json":encode({"purpose":v.PURPOSE,"run":run,
             "source_records":{k:ops.digest(data) for k,data in combined.items()},
             "hold_and_late_records":"ABSENT_AT_INDEPENDENT_SOURCE_SCAN","production_admission":"HOLD"})}
-    return raw,records,pin
+    return records
+
+
+def verify_precompletion(run,root,complete,review,document,bound,guard):
+    """Validate the exact future completion bytes before publishing them.
+    This is candidate-only, NOT a separately reviewed root archive pin.
+    All other bytes must already exist as original runner/observer records.
+    """
+    require(root==v.ROOT/("run-"+run) and review["approval"] is None,"R4G_R7_PRECOMPLETE_SCOPE")
+    guard()
+    raw,pin=trace._read_complete_archive(root,0)
+    independent,independent_pin=trace._read_complete_archive(v.ROOT/("observer-"+run),0)
+    require(not set(raw)&set(independent) and "validation-complete.json" not in raw
+            and "validation-hold.json" not in raw and "validation-inventory.json" not in raw
+            and any(name.startswith("sql-") for name in raw),"R4G_R7_PRECOMPLETE_SET")
+    reviewed={"review":review,"document":document,"bound":bound}
+    records=_combine(run,reviewed,{**raw,"validation-complete.json":complete},independent)
+    guard()
+    result=trace._audit_validation_records(records,pin,review=review,document=document,bound=bound)
+    guard()
+    require(result["run"]==run and trace._read_complete_archive(root,0)==(raw,pin)
+            and trace._read_complete_archive(v.ROOT/("observer-"+run),0)==(independent,independent_pin),
+            "R4G_R7_PRECOMPLETE_DRIFT")
+    guard()
+    return result
+
+
+def require_r7_records(records):
+    """Historical consistency alone cannot qualify a NEW measurement or close
+    a prior execution slot. The full audit verifies the contents separately."""
+    from . import md08_f5n_r4g_completion as completion
+    require(completion.LIFECYCLE in records and "terminal.lifecycle-review.json" in records
+            and set(completion.sql_names("forward"))<=set(records),
+            "R4G_R7_INDEPENDENT_CLOSURE_REQUIRED")
 
 
 def _publish(run,guard):
@@ -100,6 +152,7 @@ def _publish(run,guard):
     # invoke an isolated worker or authorize anything.
     reviewed,input_pin=_input(run)
     raw,records,source_pin=_sources(run,reviewed)
+    require_r7_records(records)
     # Validate every original before reserving an output directory.
     trace._audit_validation_records(records,source_pin,review=reviewed["review"],
                                      document=reviewed["document"],bound=reviewed["bound"])
@@ -167,6 +220,7 @@ def verify_prior_archive(run,archive_sha,complete,capture,reservation):
     require(pin==archive_sha and copied==records and
             raw["validation-complete.json"]==complete and raw["validation-capture.json"]==capture
             and raw["validation-reservation.json"]==reservation,"R4G_PRIOR_ARCHIVE_DRIFT")
+    require_r7_records(records)
     checked=trace.audit_validation_archive(path,expected_pin=archive_sha,
         review=reviewed["review"],document=reviewed["document"],bound=reviewed["bound"])
     require(checked["run"]==run and checked["bundle_sha256"]==archive_sha,

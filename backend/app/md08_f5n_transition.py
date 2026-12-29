@@ -1190,7 +1190,7 @@ def execute_once(machine, boundary):
     return _execute_once(machine,boundary,_production_attempt,_production_final_history)
 
 
-def _execute_once(machine, boundary, record_attempt, final_history, *, final_start=None, before_inverse=None, phase_start=None):
+def _execute_once(machine, boundary, record_attempt, final_history, *, final_start=None, before_inverse=None, phase_start=None, validation_finish=None):
     """Shared execution engine. Only the separate, pinned validation runtime
     may call this private core with its own isolated reservation/history.
     apply_reviewed never accepts injectable callbacks or a validation switch.
@@ -1258,6 +1258,9 @@ def _execute_once(machine, boundary, record_attempt, final_history, *, final_sta
                 machine.budget.final_guard()
                 if isinstance(getattr(machine,"deadline_ready",None),ready.Checker):
                     machine.deadline_ready.finalize(machine,outcome)
+                    machine.budget.final_guard()
+                if validation_finish is not None:
+                    validation_finish(machine,outcome)
                     machine.budget.final_guard()
             except Exception as exc:
                 outcome = Outcome("HOLD","FINAL",error_code(exc),outcome.inverse)

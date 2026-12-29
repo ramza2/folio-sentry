@@ -281,7 +281,12 @@ def owned_acl_session(machine,phase,monitor):
             pid=record["pid"]
             tx.require(encode(record)==raw and record=={"run":machine.review_sha,"phase":phase,"pid":pid,"production_admission":"HOLD"}
                        and type(pid) is int and pid>0 and session.backend_pid in (None,pid),"R4G_LAB_SQL_PID_UNKNOWN")
-            tx.require(monitor.prove_absent(pid,begun,wall,mono) is True,"R4G_LAB_SQL_ABSENCE")
+            if getattr(machine,"independent_sql",False) is True:
+                from .md08_f5n_r4g_completion import prove_owned_absence
+                tx.require(prove_owned_absence(monitor,machine,phase,wall,mono) is True,"R4G_R7_SQL_ABSENCE")
+            else:
+                # Legacy fixture/primitive callers are not R7 complete paths.
+                tx.require(monitor.prove_absent(pid,begun,wall,mono) is True,"R4G_LAB_SQL_ABSENCE")
             left()
             ops.once(absence,encode({"run":machine.review_sha,"phase":phase,"pid":pid,
                           "pid_record":ops.digest(raw),"scope":"RUNNER_TRANSCRIPT_NOT_INDEPENDENT_ARCHIVE","production_admission":"HOLD"}))

@@ -814,7 +814,16 @@ def _audit_validation_records(records,pin,*,review,document,bound):
             and candidate["wall"][phase+"_closed"]<=receipt["observed"]<=final["observed_wall"]
             and candidate["mono"][phase+"_closed"]<=receipt["observed_mono"]<=final["observed_monotonic"],
             "R4G_VALIDATION_TERMINAL_TIME")
-    original={k:raw for k,raw in records.items() if k not in required|terminal_names}
+    from . import md08_f5n_r4g_completion as completion
+    extended={k for k in records if k.startswith("sql-") or k in
+              (completion.LIFECYCLE,"terminal.lifecycle-review.json")}
+    if extended:
+        sql_names=completion.verify_sql(records,candidate,review,monitor_pid)
+        require(extended==sql_names|{completion.LIFECYCLE,"terminal.lifecycle-review.json"},
+                "R4G_R7_LIFECYCLE_MISSING")
+        lifecycle=completion.verify_lifecycle(records[completion.LIFECYCLE],receipt,intent,candidate,review)
+        completion.verify_lifecycle_review(records["terminal.lifecycle-review.json"],lifecycle,manifest,review)
+    original={k:raw for k,raw in records.items() if k not in required|terminal_names|extended}
     # The core inventory is bound to the pre-terminal source records. The
     # outer inventory binds both additional terminal originals as well.
     core=_strict_records(candidate,original,review=review,document=document,bound=bound,independent=True)
