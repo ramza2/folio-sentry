@@ -600,3 +600,75 @@ class R12R4(TestCase):
             os.write(hold_w, b"x")
             os.close(hold_w)
             os.waitpid(pid, 0)
+
+
+class InverseSQLConnection(TestCase):
+    """Exercise the actual forked SQL protocol; no PG or production connection."""
+
+    def run_sql(self, phase, scenario, work):
+        from app import md08_f5n_r4g_sql as sql
+        from test_md08f5n_r4gr6 import SyntheticDriver
+        wall, mono = time.time()+20, time.monotonic()+20
+        def left():
+            return min(wall-time.time(), mono-time.monotonic())
+        def verify(db, program, guard):
+            guard()
+            self.assertTrue(program.phase in (None, phase))
+        channel, child = sql.launch(lambda sock: sql.serve(
+            sock, SyntheticDriver(),
+            {"pid": 55, "cluster": CLUSTER, "generation": GENERATION},
+            phase, scenario, (wall, mono), left, verify_commit=verify))
+        session = sql.ACLSession(channel, child, left, bind_deadline=True)
+        session.acl_forward = phase == "forward"
+        try:
+            self.assertEqual(session.call({"op": "ready"}).fetchone(),
+                             (55, CLUSTER, GENERATION))
+            work(session)
+        finally:
+            session.close()
+            self.assertIsNotNone(child.poll())
+
+    def test_timeout_only_after_admin_and_preflight(self):
+        from app import md08_f5n_r4g_trace as trace
+        with patch.object(d, "SQL_MILLISECONDS", 200), trace.collect() as t:
+            t.phase = "forward"
+            def work(s):
+                trace.note("session_open", s)
+                s.execute("BEGIN")
+                tx._admin(s)
+                s.execute(tx.PREFLIGHT)
+                self.assertIsNone(t.fault)
+                with self.assertRaisesRegex(tx.Hold, "SQL_OUTCOME_UNCERTAIN"):
+                    s.execute(tx.INSTALL[0])
+                self.assertTrue(t.fault["timeout"])
+                self.assertFalse(t.fault["fully_dispatched_commit"])
+            self.run_sql("forward", "forward_timeout_inverse_verified", work)
+
+    def test_aborted_inverse_preflight_and_empty_commit(self):
+        def work(s):
+            s.execute("BEGIN")
+            tx._admin(s)
+            s.execute(tx.PREFLIGHT)
+            s.execute("COMMIT")
+            self.assertFalse(s.failed)
+        self.run_sql("inverse", "forward_timeout_inverse_verified", work)
+
+    def test_committed_inverse_guard_and_full_remove(self):
+        def work(s):
+            s.execute("BEGIN")
+            tx._admin(s)
+            for statement in tx.REMOVE:
+                s.execute(statement)
+            s.execute(tx.PREFLIGHT)
+            s.execute("COMMIT")
+            self.assertFalse(s.failed)
+        self.run_sql("inverse", "commit_uncertain_inverse_verified", work)
+
+    def test_inverse_cannot_skip_revoke_guard(self):
+        def work(s):
+            s.execute("BEGIN")
+            tx._admin(s)
+            s.execute(tx.REMOVE[0])
+            with self.assertRaises(tx.Hold):
+                s.execute(tx.REMOVE[2])
+        self.run_sql("inverse", "commit_uncertain_inverse_verified", work)

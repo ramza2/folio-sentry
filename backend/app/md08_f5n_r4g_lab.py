@@ -300,7 +300,8 @@ class ACLProgram:
                 seen["cluster"]==self.manifest["cluster"],"R4G_LAB_ACL_ID")
         program=d.SQLProgram()
         db.execute("BEGIN");program.begin();tx._admin(db)
-        db.execute(tx.REVOKE_GUARD)
+        # Only a committed, owned installation reaches REMOVE (whose second
+        # statement is REVOKE_GUARD). Aborted/absent work has no roles to revoke.
         loaded=self._loaded(db)
         actual=n.catalog_pin(db)
         if self.intent is None:

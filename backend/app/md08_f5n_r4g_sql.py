@@ -361,7 +361,11 @@ def serve(channel,db,seen,phase,scenario,ends,guard,*,verify_commit,record_fault
             if sql in (*tx.INSTALL,*tx.REMOVE) and sql!=tx.IDENTITY:
                 tx.require(locked,"R4G_LAB_SQL_ADVISORY_LOCK")
             replay = program.programs[phase]
-            if sql==tx.REVOKE_GUARD and program.index==len(replay):
+            if (sql==tx.REVOKE_GUARD and program.index==len(replay)
+                    or phase=="inverse" and sql==tx.PREFLIGHT
+                    and program.index in (0,len(replay))):
+                # Inverse no-mutation and post-REMOVE baseline checks are
+                # read-only guards, not forward replay statements.
                 pass
             elif not (program.index==0 and sql in replay and sql!=replay[0]
                     and sql in (tx.IDENTITY, tx.PREFLIGHT)):
@@ -372,8 +376,11 @@ def serve(channel,db,seen,phase,scenario,ends,guard,*,verify_commit,record_fault
             if sql=="SELECT pg_try_advisory_xact_lock(80505)":
                 tx.require(program.in_tx and rows==[(True,)],"R4G_LAB_SQL_ADVISORY_LOCK")
                 locked=True
-            if phase=="forward" and scenario=="forward_timeout_inverse_verified" and sql==tx.INSTALL[0]:
-                # First real statement, never COMMIT; timeout at this request's
+            if (phase=="forward" and scenario=="forward_timeout_inverse_verified"
+                    and sql==tx.INSTALL[0] and locked and program.phase=="forward"
+                    and program.index==1):
+                # Only the ordered INSTALL after ACL_INTENT/XID is durable,
+                # never the earlier _admin IDENTITY. Timeout at this request's
                 # fixed wall/mono cap. Parent must reap and prove PID absent.
                 # Stay unacknowledged a short bounded interval beyond the
                 # parent cutoff; PDeathSig and exact reaping still apply.

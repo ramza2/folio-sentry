@@ -153,7 +153,11 @@ class SQLTransport(TestCase):
     def test_no_advisory_lock_blocks_mutation(self):
         def work(s):
             s.execute("BEGIN")
-            with self.assertRaises(tx.Hold):s.execute(tx.INSTALL[0])
+            # _admin must read the identity before acquiring the lock.
+            s.execute(tx.IDENTITY)
+            # The first mutation (CREATE ROLE), not the identity check,
+            # must be refused before the advisory lock.
+            with self.assertRaises(tx.Hold):s.execute(tx.INSTALL[2])
         self.assertTrue(self.run_session("forward_verified",work).failed)
 
     def test_unknown_sql_denied(self):
