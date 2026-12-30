@@ -116,6 +116,48 @@ def verify_sql(records, candidate, review, monitor_pid):
     return expected
 
 
+def observe_ledger(manifest, review, db, guard):
+    """Independent monitor publishes the pending session-ledger absence receipt."""
+    from . import md08_f5n_r4g_validation as v
+    from .md08_f5n_r4g_sessions import seal_pending_ledger
+    require(v.LAB_EXECUTION_READY and not d.LIVE_ENABLED and not ops.ENABLED,
+            "R4G_R7_MONITOR_OFF")
+    return seal_pending_ledger(manifest["run"], review, db, guard)
+
+
+def request_ledger_absence(client, machine, wall_end, mono_end):
+    """Runner asks the existing monitor to seal the pending ledger."""
+    import secrets
+    from .md08_f5n_authority import process_identity
+    run=machine.manifest["run"]
+    require(client.run==run and client.generation==machine.review["sql_generation"]
+            and client.cluster==machine.manifest["cluster"] and not client.invalid,
+            "R4G_R7_SQL_CLIENT")
+    wall=min(wall_end,client.wall_end,getattr(client,"wall_limit",client.wall_end),time.time()+3)
+    mono=min(mono_end,client.end,client.limit,time.monotonic()+3)
+    def guard():return _remaining(mono,wall)
+    req={"op":"ledger-absence","arg":None,"run":run,"cluster":client.cluster,
+        "generation":client.generation,"nonce":secrets.token_hex(32),"expires":wall,"mono_end":mono}
+    try:
+        guard();require(process_identity(client.peer_identity["pid"])==client.peer_identity,"R4G_R7_MONITOR_PEER")
+        d._send(client.sock,req,guard)
+        response=d._recv(client.sock,guard)
+        require(type(response) is dict and set(response)=={"request","row","monitor","worker"}
+                and response["request"]==ops.digest(encode(req)) and response["monitor"]==client.peer_identity
+                and response["worker"]==client.worker_identity
+                and process_identity(client.worker_identity["pid"])==client.worker_identity
+                and process_identity(client.peer_identity["pid"])==client.peer_identity
+                and type(response["row"]) is list and len(response["row"])==1,"R4G_R7_MONITOR_RESPONSE")
+        proof=response["row"][0]
+        require(type(proof) is dict and proof.get("monitor_pid")==client.info.backend_pid
+                and proof.get("run")==run and proof.get("scope")=="INDEPENDENT_SERVER_PID_ABSENCE"
+                and proof.get("production_admission")=="HOLD","R4G_LEDGER_MONITOR")
+        guard()
+        return proof
+    except BaseException:
+        client.invalid=True;client.close();raise
+
+
 def observe_sql(manifest, review, phase, db, guard):
     """Independent monitor process reads originals and queries PG itself.
 
@@ -231,7 +273,8 @@ def serve_lab_monitor(channel,manifest,review,db,end,wall_end,*,supervisor):
     require(seen["generation"]==review["sql_generation"],"R4G_R7_MONITOR_GENERATION")
     req=connect._serve_monitor_loop(channel,review,db,end,wall_end=wall_end,
                supervisor=supervisor,run=manifest["run"],
-               sql_absence=lambda phase,left:observe_sql(manifest,review,phase,db,left),scope_guard=guard)
+               sql_absence=lambda phase,left:observe_sql(manifest,review,phase,db,left),
+               ledger_absence=lambda left:observe_ledger(manifest,review,db,left),scope_guard=guard)
     require(type(req) is dict and req["op"]=="finish","R4G_R7_MONITOR_CLOSE_UNKNOWN")
     guard()
     return req

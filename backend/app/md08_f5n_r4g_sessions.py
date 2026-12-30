@@ -93,6 +93,40 @@ class Ledger:
                 "scope":"INDEPENDENT_SERVER_PID_ABSENCE","production_admission":"HOLD"}
 
 
+def seal_pending_ledger(run, review, monitor, guard):
+    """Independent monitor seals the one ledger that still lacks absence.
+
+    The checker records connect originals. Absence must be observed by the
+    same monitor backend later closed in the terminal receipt.
+    """
+    from .md08_f5n_r4g_validation import ROOT
+    from .md08_f5n_independent import root_parents
+    require(ops.hex64(run),"R4G_LEDGER_RUN")
+    root=ROOT/("observer-ledgers-"+run)
+    root_parents(root)
+    prefix="r4g-"+run+"-sessions-"
+    pending=[]
+    for path in sorted(root.glob(prefix+"*")):
+        suffix=path.name[len(prefix):]
+        if path.is_dir() and suffix.isdigit() and not path.with_name(path.name+".absence.json").exists():
+            pending.append(path)
+    require(len(pending)==1,"R4G_LEDGER_PENDING")
+    path=pending[0]
+    start=json.loads((path/"start.json").read_text())
+    require(encode(start)==(path/"start.json").read_bytes()
+            and start=={"run":run,"cluster":review["cluster"],"value":start["value"],
+                        "production_admission":"HOLD"}
+            and set(start["value"])=={"begun","phase","operation"},"R4G_LEDGER_START")
+    ledger=object.__new__(Ledger)
+    ledger.path,ledger.run,ledger.cluster=path,run,review["cluster"]
+    ledger.phase,ledger.operation=start["value"]["phase"],start["value"]["operation"]
+    ledger.begin,ledger.index=start["value"]["begun"],0
+    receipt=ledger.verify(monitor,review,guard)
+    ops.once(path.with_name(path.name+".absence.json"),encode(receipt))
+    guard()
+    return receipt
+
+
 def guarded_work(ledger, monitor, review, work, expires, mono_end, runner):
     """The monitor is owned by the parent; child never borrows its driver FD."""
     from .md08_f5n_r4g_checker import _remaining

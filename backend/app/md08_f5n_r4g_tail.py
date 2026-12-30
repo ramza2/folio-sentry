@@ -95,11 +95,11 @@ def publish(scope,children,document,bound,request,guard):
     return {name:ops.digest(additions[name]) for name in NAMES}
 
 
-def serve(owner,listener,document,bound):
+def serve(owner,listener,document,bound,handoff_bind=None):
     scope=owner.scope
     require(owner.used is True and owner.completed is True,"R4G_R9_TAIL_BEFORE_LIFECYCLE")
     with scope.accept(listener,"archive",scope.runner()) as channel:
-        from .md08_f5n_r4g_coordinator import supervised_recv, supervised_send
+        from .md08_f5n_r4g_coordinator import supervised_recv, supervised_send, parent_final_sessions
         request=supervised_recv(channel,scope.guard)
         require(type(request) is dict and set(request)=={"run","review","capture_sha","wall_end","mono_end"}
                 and request["run"]==scope.run and request["review"]==scope.review_sha
@@ -111,6 +111,26 @@ def serve(owner,listener,document,bound):
                 and request["mono_end"]<=min(scope.end,intent["mono_end"]),"R4G_R9_TAIL_WINDOW")
         def guard():
             return min(scope.guard(),sup.check._remaining(request["mono_end"],request["wall_end"]))
+        # The live parent path seals sessions only after the runner has closed
+        # them and requested the archive. Older supervisor entries omit this.
+        if handoff_bind is not None:
+            from .md08_f5n_r4g_machine import (bind_session_handoff, publish_session_final,
+                                               publish_session_originals, SESSION_FINAL)
+            require(type(handoff_bind) is tuple and len(handoff_bind)==2
+                    and SESSION_FINAL.get() is not None,"R4G_R12_SESSION_UNKNOWN")
+            bind_session_handoff(scope.manifest,handoff_bind[0],handoff_bind[1])
+            from .md08_f5n_r4g_coordinator import PARENT_SUPERVISION, close_owned_ro
+            state=PARENT_SUPERVISION.get()
+            observer=None if state is None else state.get("session_admin")
+            observer_pid=None if state is None else state.get("session_admin_pid")
+            if observer is not None:
+                close_owned_ro(observer,observer_pid,guard)
+                state["session_admin"]=None
+                state["session_admin_pid"]=None
+            parent_final_sessions(scope.manifest,scope.review,scope.root,scope.wall_end,scope.end)
+            published=publish_session_final(scope.manifest)
+            publish_session_originals(scope.manifest,scope.observer)
+            require(type(published) is dict,"R4G_R12_SESSION_UNKNOWN")
         result=publish(scope,owner.children,document,bound,request,guard)
         guard();supervised_send(channel,{"request":ops.digest(encode(request)),"records":result},guard)
         guard()

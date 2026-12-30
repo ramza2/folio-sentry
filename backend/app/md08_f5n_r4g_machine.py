@@ -1580,6 +1580,9 @@ class LabChecker(ready.Checker):
         digest = ops.digest(encode(expected))
         require(self._request("authorize", phase, digest, self.remaining) == digest,
                 "DB_R3_WITNESS_DIGEST")
+        from .md08_f5n_r4g_completion import request_ledger_absence, window
+        wall, mono = window()
+        request_ledger_absence(machine.monitor, machine, wall, mono)
 
     def finalize(self, machine, outcome):
         from . import md08_f5n_r4g_terminal as terminal
@@ -1831,6 +1834,9 @@ class LabBoundary:
                                     self.machine.prearm_sha, self.machine.prearm_document)
         ops.once(self.machine.root / prearm.REQUEST_NAMES[self._phase], encode(request))
         receipt = self.machine.deadline_ready.phase(self._phase, request)
+        from .md08_f5n_r4g_completion import request_ledger_absence, window
+        wall, mono = window()
+        request_ledger_absence(self.machine.monitor, self.machine, wall, mono)
         observer = v.ROOT / ("observer-" + self.machine.review_sha)
         proof = json.loads(v._read(observer / (self._phase + ".root-proof"), 65536))
         require(ops.digest(encode(proof)) == receipt, "DB_R2_CHECKER_RECEIPT")
@@ -1848,6 +1854,10 @@ class LabBoundary:
         receipt = json.loads(v._read(observer / (phase + ".root-catalog"), 65536))
         require(ops.digest(encode(receipt)) == digest, "R4G_CATALOG_RECEIPT_DRIFT")
         check.verify_catalog_receipt(receipt, request, self.review)
+        if phase == "inverse" or self.machine.manifest["scenario"] == "forward_verified":
+            from .md08_f5n_r4g_completion import request_ledger_absence, window
+            wall, mono = window()
+            request_ledger_absence(self.machine.monitor, self.machine, wall, mono)
 
     def install(self, plan):
         target = plan.candidate()
@@ -2011,6 +2021,13 @@ class LabHandle:
         from .md08_f5n_r4g_supervisor import finish_lifecycle
         from .md08_f5n_r4g_completion import window
         wall, mono = window()
+        budget = self.machine.budget
+        # Parent scope is tightened to the supervised final deadline before
+        # lifecycle. The original common window is no longer an accepted end.
+        require(budget is not None and budget.final_wall_end > 0 and budget.final_mono_end > 0,
+                "R4G_R8_LIFECYCLE_WINDOW")
+        wall = min(wall, budget.final_wall_end)
+        mono = min(mono, budget.final_mono_end)
         finish_lifecycle(self.machine.manifest, self.machine.review, mono, wall)
         return outcome
 

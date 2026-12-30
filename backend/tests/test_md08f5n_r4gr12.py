@@ -100,7 +100,9 @@ class R12Entry(TestCase):
         source = Path(coord.__file__).read_text()
         self.assertIn("One observer backend lives for the whole checker", source)
         self.assertIn("close_owned_ro(work, work_seen[\"pid\"], left)", source)
-        self.assertIn("_finish_ledger(ledger, db, review, left)", source)
+        self.assertNotIn("_finish_ledger(ledger, db, review, left)", source)
+        self.assertIn("request_ledger_absence", Path(__file__).resolve().parents[1].joinpath(
+            "app/md08_f5n_r4g_machine.py").read_text())
         self.assertIn("record_ledger = phase == \"inverse\" or manifest[\"scenario\"] == \"forward_verified\"",
                       source)
 

@@ -82,6 +82,33 @@ def report_nested_session(role, backend_pid, *, phase):
                "R4G_R12_SESSION_ACK")
 
 
+def report_runner_session(role, backend_pid, *, phase):
+    """Runner-owned admin/ACL connects are reserved, then independently acquired."""
+    from .md08_f5n_r4g_coordinator import ACQUIRE_CHANNEL, RUNNER_CHANNEL
+    sock = ACQUIRE_CHANNEL.get()
+    from .md08_f5n_r4g_machine import SESSION_HANDOFF
+    if sock is None or sock is not RUNNER_CHANNEL.get() or SESSION_HANDOFF.get() is None:
+        return
+    d._send(sock, {"session": role, "role": role, "backend_pid": backend_pid,
+                   "pid": os.getpid(), "phase": phase}, _nested_left)
+    ack = d._recv(sock, _nested_left)
+    tx.require(ack == {"session_ack": backend_pid, "role": role, "pid": os.getpid()},
+               "R4G_R12_SESSION_ACK")
+
+
+def report_runner_close(role, backend_pid):
+    from .md08_f5n_r4g_coordinator import ACQUIRE_CHANNEL, RUNNER_CHANNEL
+    sock = ACQUIRE_CHANNEL.get()
+    from .md08_f5n_r4g_machine import SESSION_HANDOFF
+    if sock is None or sock is not RUNNER_CHANNEL.get() or SESSION_HANDOFF.get() is None:
+        return
+    d._send(sock, {"session_close": role, "role": role, "backend_pid": backend_pid,
+                   "pid": os.getpid()}, _nested_left)
+    ack = d._recv(sock, _nested_left)
+    tx.require(ack == {"session_close_ack": backend_pid, "role": role, "pid": os.getpid()},
+               "R4G_R12_SESSION_CLOSE_ACK")
+
+
 def report_nested_close(role, backend_pid):
     sock = NESTED_IPC.get()
     if sock is None:
@@ -329,8 +356,17 @@ def serve(channel,db,seen,phase,scenario,ends,guard,*,verify_commit,record_fault
                            "pg_stat_file" not in sql and "pg_read_binary_file" not in sql,
                            "R4G_LAB_SQL_SCOPE")
                 d.verified_sql(sql,args,statements)
-            if sql in (*tx.INSTALL,*tx.REMOVE):tx.require(locked,"R4G_LAB_SQL_ADVISORY_LOCK")
-            program.statement(sql,phase)
+            # _admin sends IDENTITY before the advisory lock, and forward()
+            # probes PREFLIGHT before replaying the reviewed INSTALL sequence.
+            if sql in (*tx.INSTALL,*tx.REMOVE) and sql!=tx.IDENTITY:
+                tx.require(locked,"R4G_LAB_SQL_ADVISORY_LOCK")
+            replay = program.programs[phase]
+            if sql==tx.REVOKE_GUARD and program.index==len(replay):
+                pass
+            elif not (program.index==0 and sql in replay and sql!=replay[0]
+                    and sql in (tx.IDENTITY, tx.PREFLIGHT)):
+                if not (sql==tx.IDENTITY and not locked):
+                    program.statement(sql,phase)
             result=db.execute(sql,args) if args is not None else db.execute(sql)
             rows=result.fetchall() if getattr(result,"description",None) is not None else []
             if sql=="SELECT pg_try_advisory_xact_lock(80505)":

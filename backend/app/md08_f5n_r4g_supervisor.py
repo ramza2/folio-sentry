@@ -327,6 +327,11 @@ def serve_witness(manifest,review,listener,db,end,wall_end):
             left()
             d._send(channel,receipt,left)
             left()
+            # Keep the preexisting listener until the monitor finishes the
+            # post-response socket identity check. Early unlink races that check.
+            channel.settimeout(left())
+            require(channel.recv(1)==b"","R4G_R8_WITNESS_HOLD")
+            left()
     except BaseException as exc:
         primary=exc
         raise

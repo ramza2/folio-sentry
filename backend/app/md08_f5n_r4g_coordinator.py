@@ -62,9 +62,11 @@ def _acquire_channel():
     from .md08_f5n_r4g_sql import CHECKER_PARENT, NESTED_IPC
     if CHECKER_PARENT.get() is not None:
         return CHECKER_PARENT.get()
-    if NESTED_IPC.get() is not None:
-        return NESTED_IPC.get()
-    return ACQUIRE_CHANNEL.get()
+    # ACL children inherit the runner nested socket, which launch() closes.
+    # Their own acquire channel is the live parent socketpair.
+    if ACQUIRE_CHANNEL.get() is not None:
+        return ACQUIRE_CHANNEL.get()
+    return NESTED_IPC.get()
 
 
 def _request_parent_reservation(role, end, wall_end):
@@ -456,6 +458,7 @@ def service_parent_ipc():
     try:
         drain_nested_ipc(state["child"], raw_parent_guard)
         drain_checker_ipc(state)
+        drain_runner_ipc(state)
     finally:
         state["pumping"] = False
 
@@ -549,6 +552,17 @@ def _match_acquire_intent(manifest, role, owner):
     return hits[0][0]
 
 
+def _unused_acquire_intent(manifest, role):
+    """ACL SQL child owns the reserved intent; the runner only forwards the report."""
+    from .md08_f5n_r4g_machine import SESSION_ACQUIRED, load_connect_intents
+    store = SESSION_ACQUIRED.get()
+    used = set() if store is None else {item["intent"] for item in store["items"].values()}
+    hits = [(name, item) for name, item in load_connect_intents(manifest["run"])
+            if item["role"] == role and name not in used]
+    require(len(hits) == 1, "R4G_R12_SESSION_UNKNOWN")
+    return hits[0]
+
+
 def _register_slot(msg, pid, ipc, *, expect_role):
     state = PARENT_SUPERVISION.get()
     require(msg.get("session") == expect_role and msg.get("role") == expect_role
@@ -562,21 +576,53 @@ def _register_slot(msg, pid, ipc, *, expect_role):
             "R4G_R12_SESSION_UNKNOWN")
     from .md08_f5n_r4g_machine import (observe_backend_session, append_owned_slot,
                                        bind_kernel_backend, record_parent_acquisition)
-    if expect_role in ("acl", "peer"):
-        require(msg.get("phase") in ("forward", "inverse"), "R4G_R12_NESTED_IPC")
-        _require_connect_intent(manifest, expect_role, msg["phase"], msg["backend_pid"])
-        owner = msg["pid"] if expect_role == "acl" else pid
+    runner = None if state is None else state.get("runner_channel")
+    if expect_role == "admin" or (expect_role == "acl" and ipc is runner):
+        require(msg.get("phase") in ("forward", "inverse", "close"), "R4G_R12_NESTED_IPC")
+        owner = msg["pid"]
         record = observe_backend_session(observer, manifest, review, msg["backend_pid"],
                                          raw_parent_guard, role=expect_role, owner_process=owner)
-        append_owned_slot(manifest, record)
         binding = bind_kernel_backend(record)
         from .md08_f5n_r4g_machine import registry_active, SESSION_ACQUIRED
         if registry_active(manifest["run"]):
-            intent_role = "acl" if expect_role == "acl" else msg.get("acquire_role", "peer")
-            intent = _match_acquire_intent(manifest, intent_role, owner)
+            intent = _match_acquire_intent(manifest, expect_role, owner)
             store = SESSION_ACQUIRED.get()
             if store is None or msg["backend_pid"] not in store["items"]:
                 record_parent_acquisition(manifest, record, binding, intent=intent, source="ipc")
+    elif expect_role in ("acl", "peer"):
+        require(msg.get("phase") in ("forward", "inverse"), "R4G_R12_NESTED_IPC")
+        _require_connect_intent(manifest, expect_role, msg["phase"], msg["backend_pid"])
+        owner = msg["pid"] if expect_role == "acl" else pid
+        intent = None
+        if expect_role == "acl":
+            from .md08_f5n_r4g_machine import registry_active
+            if registry_active(manifest["run"]):
+                intent, reserved = _unused_acquire_intent(manifest, "acl")
+                owner = reserved["owner"]
+                require(owner == msg["pid"] or owner == pid
+                        or proc_backend_facts_parent(owner) == pid,
+                        "R4G_R12_SESSION_UNKNOWN")
+        record = observe_backend_session(observer, manifest, review, msg["backend_pid"],
+                                         raw_parent_guard, role=expect_role, owner_process=owner)
+        append_owned_slot(manifest, record)
+        from .md08_f5n_r4g_machine import registry_active, SESSION_ACQUIRED
+        intent_role = None
+        if registry_active(manifest["run"]):
+            intent_role = "acl" if expect_role == "acl" else msg.get("acquire_role")
+            require(expect_role == "acl" or intent_role in (
+                "backend", "md06", "backup", "relay", "comparison"),
+                    "R4G_R12_SESSION_UNKNOWN")
+        # Slot inventory stays role=peer. Closure receipts must carry the
+        # concrete reserved role so the final session set can match acquisition.
+        bound = record if intent_role in (None, record["role"]) else {**record, "role": intent_role}
+        binding = bind_kernel_backend(bound)
+        if registry_active(manifest["run"]):
+            if intent is None:
+                intent = _match_acquire_intent(manifest, intent_role, owner)
+            store = SESSION_ACQUIRED.get()
+            if store is None or msg["backend_pid"] not in store["items"]:
+                acquired = record if intent_role == record["role"] else {**record, "role": intent_role}
+                record_parent_acquisition(manifest, acquired, binding, intent=intent, source="ipc")
     else:
         require(expect_role in CHECKER_IPC_ACQUIRE + NESTED_IPC_ACQUIRE,
                 "R4G_R12_NESTED_IPC")
@@ -602,6 +648,11 @@ def _close_slot(msg, pid, ipc, *, expect_role):
     observe_backend_absent(observer, manifest, review, msg["backend_pid"], raw_parent_guard)
     wait_kernel_backend(msg["backend_pid"], raw_parent_guard)
     _ack_nested(ipc, {"session_close_ack": msg["backend_pid"], "role": expect_role, "pid": pid})
+
+
+def proc_backend_facts_parent(pid):
+    from .md08_f5n_r4g_machine import proc_backend_facts
+    return proc_backend_facts(pid)["parent"]
 
 
 def _socket_peercred_pid(sock):
@@ -691,11 +742,14 @@ def _forward_nested_ipc(ipc, pid, guard):
         msg.get("role") == "acl" and type(msg.get("pid")) is int and msg["pid"] > 0)),
             "R4G_R12_NESTED_IPC")
     if state is not None:
-        seen = state.setdefault("frames", [])
-        marker = encode(msg)
-        require(marker not in seen, "R4G_R12_NESTED_DUPLICATE")
-        seen.append(marker)
         require(state.get("closed") is not True, "R4G_R12_NESTED_LATE")
+        # Sequential admin re-acquire repeats the same reserve payload.
+        # Intent sequencing, not frame identity, rejects reserve replay.
+        if not _reserve_frame(msg):
+            seen = state.setdefault("frames", [])
+            marker = encode(msg)
+            require(marker not in seen, "R4G_R12_NESTED_DUPLICATE")
+            seen.append(marker)
     if set(msg) == {"phase", "pid"}:
         update = _PHASE_UPDATE.get()
         require(update is not None, "R4G_PHASE_CHANNEL")
@@ -730,16 +784,64 @@ def _forward_nested_ipc(ipc, pid, guard):
     require(False, "R4G_R12_NESTED_IPC")
 
 
-def _forward_checker_ipc(channel, pid):
+def _checker_nested_msg(msg):
+    if _reserve_frame(msg):
+        return True
+    if type(msg) is not dict:
+        return False
+    keys = set(msg)
+    return keys in ({"session", "role", "backend_pid", "pid", "phase"},
+                    {"session", "role", "backend_pid", "pid", "phase", "acquire_role"},
+                    {"session_close", "role", "backend_pid", "pid"})
+
+
+def _pull_app_rx(sock):
+    buf = _app_rx(sock)
+    sock.settimeout(0)
+    try:
+        while True:
+            try:
+                part = sock.recv(65536)
+            except (BlockingIOError, TimeoutError, socket.timeout):
+                break
+            if not part:
+                require(bool(buf), "DB_R2_SESSION_EOF")
+                break
+            buf.extend(part)
+    finally:
+        sock.settimeout(None)
+    return buf
+
+
+def _peek_app_frame(buf):
+    import struct
+    if len(buf) < 4:
+        return None
+    size, = struct.unpack("!I", buf[:4])
+    require(0 < size <= d.FRAME_CAP, "DB_R2_FRAME_SIZE")
+    if len(buf) < 4 + size:
+        return None
+    return json.loads(bytes(buf[4:4 + size]))
+
+
+def _take_app_frame(buf):
+    import struct
+    size, = struct.unpack("!I", buf[:4])
+    raw = bytes(buf[4:4 + size])
+    del buf[:4 + size]
+    return json.loads(raw)
+
+
+def _dispatch_checker_ipc(channel, pid, msg):
     state = PARENT_SUPERVISION.get()
-    msg = _bounded_nested_recv(channel, raw_parent_guard)
     require(type(msg) is dict and msg.get("pid") == pid, "R4G_R12_NESTED_IPC")
     if state is not None:
-        seen = state.setdefault("frames", [])
-        marker = encode(msg)
-        require(marker not in seen, "R4G_R12_NESTED_DUPLICATE")
-        seen.append(marker)
         require(state.get("closed") is not True, "R4G_R12_NESTED_LATE")
+        if not _reserve_frame(msg):
+            seen = state.setdefault("frames", [])
+            marker = encode(msg)
+            require(marker not in seen, "R4G_R12_NESTED_DUPLICATE")
+            seen.append(marker)
     if set(msg) in ({"session", "role", "backend_pid", "pid", "phase"},
                     {"session", "role", "backend_pid", "pid", "phase", "acquire_role"}):
         role = msg.get("role")
@@ -762,16 +864,72 @@ def _forward_checker_ipc(channel, pid):
     require(False, "R4G_R12_NESTED_IPC")
 
 
+def _forward_checker_ipc(channel, pid):
+    msg = _bounded_nested_recv(channel, raw_parent_guard)
+    _dispatch_checker_ipc(channel, pid, msg)
+
+
+def drain_runner_ipc(state):
+    channel = None if state is None else state.get("runner_channel")
+    child = None if state is None else state.get("child")
+    if channel is None or child is None:
+        return
+    buf = _pull_app_rx(channel)
+    if _rx_assembling(channel):
+        return
+    while True:
+        msg = _peek_app_frame(buf)
+        if msg is None:
+            return
+        if _reserve_frame(msg):
+            _take_app_frame(buf)
+            owner = _confirm_reserve_owner(channel, msg, channel_pid=child.pid)
+            _handle_reserve(channel, msg, owner)
+            continue
+        if type(msg) is dict and msg.get("role") in ("admin", "acl") and (
+                set(msg) == {"session", "role", "backend_pid", "pid", "phase"}
+                or set(msg) == {"session_close", "role", "backend_pid", "pid"}):
+            _take_app_frame(buf)
+            require(msg.get("pid") == child.pid, "R4G_R12_SESSION_UNKNOWN")
+            if "session" in msg:
+                _register_slot(msg, child.pid, channel, expect_role=msg["role"])
+            else:
+                _close_slot(msg, child.pid, channel, expect_role=msg["role"])
+                from .md08_f5n_r4g_machine import record_parent_closure
+                record_parent_closure(msg["backend_pid"])
+            continue
+        return
+
+
 def drain_checker_ipc(state):
     channel = None if state is None else state.get("checker_channel")
     checker = None if state is None else state.get("checker")
     if channel is None or checker is None:
         return
+    try:
+        buf = _pull_app_rx(channel)
+    except Hold as exc:
+        # Checker closes its channel after the finalize receipt. An empty EOF
+        # is the normal end of that preexisting checker, not a lost session.
+        if str(exc) == "DB_R2_SESSION_EOF":
+            status = checker.poll()
+            if status is None:
+                # The checker closes its channel before waitpid observes exit.
+                try:
+                    status = checker.wait(min(0.2, max(0.0, raw_parent_guard())))
+                except Exception:
+                    status = checker.poll()
+            if status == 0:
+                return
+        raise
+    if _rx_assembling(channel):
+        return
     while True:
-        ready, _, _ = select.select([channel], [], [], 0)
-        if not ready or not _ipc_has_frame(channel):
+        msg = _peek_app_frame(buf)
+        if msg is None or not _checker_nested_msg(msg):
             return
-        _forward_checker_ipc(channel, checker.pid)
+        _take_app_frame(buf)
+        _dispatch_checker_ipc(channel, checker.pid, msg)
 
 
 def _app_rx(sock):
@@ -781,10 +939,25 @@ def _app_rx(sock):
     return bufs.setdefault(sock.fileno(), bytearray())
 
 
+def _rx_assembling(sock):
+    state = PARENT_SUPERVISION.get()
+    if state is None:
+        return False
+    return state.get("app_rx_assembling", {}).get(sock.fileno()) is True
+
+
+def _set_rx_assembling(sock, value):
+    state = PARENT_SUPERVISION.get()
+    require(state is not None, "R4G_R12_PARENT_GUARD")
+    state.setdefault("app_rx_assembling", {})[sock.fileno()] = value is True
+
+
 def _supervised_exact(sock, size):
     buf = _app_rx(sock)
     while len(buf) < size:
         service_parent_ipc()
+        if len(buf) >= size:
+            break
         left = raw_parent_guard()
         require(left > 0, "R4G_R12_PARENT_DEADLINE")
         sock.settimeout(min(0.05, left))
@@ -801,17 +974,26 @@ def _supervised_exact(sock, size):
 
 def _supervised_recv_frame(sock):
     import struct
-    while True:
-        size, = struct.unpack("!I", _supervised_exact(sock, 4))
-        require(0 < size <= d.FRAME_CAP, "DB_R2_FRAME_SIZE")
-        value = json.loads(_supervised_exact(sock, size))
-        raw_parent_guard()
-        sock.settimeout(None)
-        if _reserve_frame(value):
-            owner = _confirm_reserve_owner(sock, value)
-            _handle_reserve(sock, value, owner)
-            continue
-        return value
+    _set_rx_assembling(sock, True)
+    try:
+        while True:
+            size, = struct.unpack("!I", _supervised_exact(sock, 4))
+            require(0 < size <= d.FRAME_CAP, "DB_R2_FRAME_SIZE")
+            value = json.loads(_supervised_exact(sock, size))
+            raw_parent_guard()
+            sock.settimeout(None)
+            if _reserve_frame(value):
+                owner = _confirm_reserve_owner(sock, value)
+                _handle_reserve(sock, value, owner)
+                continue
+            state = PARENT_SUPERVISION.get()
+            if (state is not None and sock is state.get("checker_channel")
+                    and state.get("checker") is not None and _checker_nested_msg(value)):
+                _dispatch_checker_ipc(sock, state["checker"].pid, value)
+                continue
+            return value
+    finally:
+        _set_rx_assembling(sock, False)
 
 
 def _supervised_send_frame(sock, obj):
@@ -886,6 +1068,17 @@ def drain_nested_ipc(child, guard):
         _forward_nested_ipc(ipc, child.pid, raw_parent_guard)
 
 
+def _app_rx_has_frame(sock):
+    """A drain may already have pulled a complete application frame."""
+    state = PARENT_SUPERVISION.get()
+    if state is None:
+        return False
+    buf = (state.get("app_rx") or {}).get(sock.fileno())
+    if not buf:
+        return False
+    return _peek_app_frame(buf) is not None
+
+
 def recv_runner(channel, child, guard):
     ipc = getattr(child, "ipc", None)
     supervised = PARENT_SUPERVISION.get() is not None
@@ -893,6 +1086,8 @@ def recv_runner(channel, child, guard):
         if supervised:
             service_parent_ipc()
             raw_parent_guard()
+            if _app_rx_has_frame(channel):
+                return _supervised_recv_frame(channel)
         watch = [channel] + ([ipc] if ipc is not None else [])
         left = raw_parent_guard() if supervised else guard()
         ready, _, _ = select.select(watch, [], [], min(0.05, max(0.0, left)) if supervised else max(0.0, left))
@@ -1050,7 +1245,6 @@ def _checker_main(channel, manifest, end, wall_end):
                 sequence += 1
                 ledger = Ledger(ledger_root / ("r4g-" + manifest["run"] + "-sessions-" + str(sequence)),
                                 manifest["run"], manifest["cluster"], phase, "authorize")
-                _finish_ledger(ledger, db, review, left)
                 ops.once(observer / (phase + ".root-witness"), encode(expected))
                 d._send(sock, {"op": op, "phase": phase, "request": msg["request"],
                                "receipt": digest}, left)
@@ -1087,7 +1281,6 @@ def _checker_main(channel, manifest, end, wall_end):
                 finally:
                     close_owned_ro(work, work_seen["pid"], left)
                     CHECKER_PHASE.reset(phase_token)
-                _finish_ledger(ledger, db, review, left)
                 proof = {"purpose": n.PURPOSE, "review_sha": manifest["run"],
                          "phase": phase,
                          "challenge": review["forward_challenge" if phase == "forward" else "rollback_challenge"],
@@ -1136,8 +1329,6 @@ def _checker_main(channel, manifest, end, wall_end):
                 finally:
                     close_owned_ro(work, work_seen["pid"], left)
                     CHECKER_PHASE.reset(phase_token)
-                if ledger is not None:
-                    _finish_ledger(ledger, db, review, left)
                 raw = encode(receipt)
                 ops.once(observer / (phase + ".root-catalog"), raw)
                 d._send(sock, {"op": op, "phase": phase, "request": msg["request"],
@@ -1478,6 +1669,7 @@ def parent_run(value, raw, pin, facts, run_dir):
     session_observer = None
     session_observer_pid = None
     handoff_bind = None
+    published = None
     final_wall, final_mono = wall_end, mono_end
     try:
         for role in ("lifecycle", "archive"):
@@ -1497,6 +1689,8 @@ def parent_run(value, raw, pin, facts, run_dir):
                 return parent_guard()
             supervision = PARENT_SUPERVISION.set({"manager": manager, "child": launched,
                                                   "runner_channel": runner_ch,
+                                                  "checker_channel": checker_channel,
+                                                  "checker": checker,
                                                   "guard": guard, "raw": manager.guard,
                                                   "scope": None, "pumping": False,
                                                   "frames": [], "closed": False,
@@ -1626,6 +1820,7 @@ def parent_run(value, raw, pin, facts, run_dir):
                 if peer_admin is not None:
                     close_owned_ro(peer_admin, peer_pid, aguard)
                     peer_admin = None
+            PARENT_SUPERVISION.get()["session_admin"] = None
             from .md08_f5n_r4g_machine import wait_kernel_backend
             wait_kernel_backend(admin_seen["pid"], lambda: check._remaining(
                 mono_end - d.REAP_SECONDS, wall_end - d.REAP_SECONDS))
@@ -1634,6 +1829,7 @@ def parent_run(value, raw, pin, facts, run_dir):
                 "session_observer", expected_ns=expected_ns)
             session_observer_pid = session_seen["pid"]
             PARENT_SUPERVISION.get()["session_admin"] = session_observer
+            PARENT_SUPERVISION.get()["session_admin_pid"] = session_observer_pid
             PARENT_SUPERVISION.get()["checker_channel"] = checker_channel
             PARENT_SUPERVISION.get()["checker"] = checker
             scope = sup.Scope(value, review, mono_end - d.REAP_SECONDS, wall_end - d.REAP_SECONDS)
@@ -1641,7 +1837,11 @@ def parent_run(value, raw, pin, facts, run_dir):
             lifecycle = sup.LifecycleOwner(scope, {k: manager.children[k] for k in ("monitor", "witness")})
             lifecycle.serve(listeners["lifecycle"])
             from .md08_f5n_r4g_tail import serve
-            serve(lifecycle, listeners["archive"], document, bound)
+            serve(lifecycle, listeners["archive"], document, bound, handoff_bind)
+            if PARENT_SUPERVISION.get().get("session_admin") is None:
+                session_observer = None
+            from .md08_f5n_r4g_machine import _durable
+            published = dict(_durable(value["run"])["final"])
             service_parent_ipc()
             PARENT_SUPERVISION.get()["closed"] = True
             require(wait_supervised(manager.children["runner"], guard()) == 0, "R4G_R12_RUNNER_EXIT")
@@ -1677,6 +1877,7 @@ def parent_run(value, raw, pin, facts, run_dir):
             session_observer = None
             if PARENT_SUPERVISION.get() is not None:
                 PARENT_SUPERVISION.get()["session_admin"] = None
+                PARENT_SUPERVISION.get()["session_admin_pid"] = None
         try:
             from .md08_f5n_r4g_machine import close_session_registry
             close_session_registry()
@@ -1718,20 +1919,27 @@ def parent_run(value, raw, pin, facts, run_dir):
     if primary is not None:
         raise primary
     require(digest is not None and review is not None and document is not None and bound is not None
-            and handoff_bind is not None, "R4G_R12_READBACK")
-    from .md08_f5n_r4g_machine import (bind_session_handoff, publish_session_final,
-                                       readback_session_final, SESSION_FINAL)
-    require(SESSION_FINAL.get() is not None, "R4G_R12_SESSION_UNKNOWN")
-    bind_session_handoff(value, handoff_bind[0], handoff_bind[1])
-    parent_final_sessions(value, review, run_dir, final_wall, final_mono)
-    published = publish_session_final(value)
-    from .md08_f5n_r4g_machine import publish_session_originals, verify_session_originals
+            and handoff_bind is not None and published is not None, "R4G_R12_READBACK")
+    return parent_publish_completion(
+        value, review, document, bound, run_dir, digest, published, final_mono, final_wall)
+
+
+def parent_publish_completion(value, review, document, bound, run_dir, digest, published,
+                              final_mono, final_wall):
+    """Fixed parent completion: full snapshot/inode/post-audit publication.
+
+    Session-only re-read is not sufficient. The same archive publisher used by
+    the isolated worker path re-audits runner and observer originals before
+    and after exclusive completion bytes. Final dual-clock guard and later
+    prior binding remain the reservation's responsibility.
+    """
+    from .md08_f5n_r4g_machine import (load_session_inventory, readback_session_final,
+                                       require_live_session_originals, verify_session_originals)
+    from .md08_f5n_r4g_archive import publish_verified_completion, verify_precompletion
     observer = v.ROOT / ("observer-" + value["run"])
-    publish_session_originals(value, observer)
     identity = v.RUN_LOCK.get()
     require(identity is not None, "R4G_R12_LOCK_IDENTITY")
     v.verify_run_lock(run_dir, identity)
-    from .md08_f5n_r4g_machine import load_session_inventory
     load_session_inventory(value)
     readback_session_final(value, published)
     independent_source_digests(lambda: check._remaining(final_mono, final_wall))
@@ -1741,8 +1949,6 @@ def parent_run(value, raw, pin, facts, run_dir):
             "R4G_R12_RUNNER_COMPLETION")
     complete = encode({"purpose": v.PURPOSE, "run": value["run"],
                        "capture_sha": digest, "production_admission": "HOLD"})
-    from .md08_f5n_r4g_archive import verify_precompletion
-    from .md08_f5n_r4g_machine import require_live_session_originals
     final_left = lambda: check._remaining(final_mono, final_wall)
     require_live_session_originals(value["run"], {
         "session-final.json": ops.read(observer / "session-final.json", limit=65536),
@@ -1755,12 +1961,17 @@ def parent_run(value, raw, pin, facts, run_dir):
     independent_source_digests(final_left)
     require(not os.path.lexists(run_dir / "validation-complete.json"),
             "R4G_R12_RUNNER_COMPLETION")
-    ops.once(run_dir / "validation-complete.json", complete)
+    publish_verified_completion(value["run"], run_dir, complete, review, document, bound,
+                                final_left)
     require(v._read(run_dir / "validation-complete.json", 65536) == complete,
             "R4G_R12_READBACK")
+    v.verify_run_lock(run_dir, identity)
+    final_left()
     readback_session_final(value, published)
     originals = {}
     for name in ("session-final.json", "session-originals.json"):
         originals[name] = ops.read(observer / name, limit=65536)
     verify_session_originals(value["run"], originals)
+    independent_source_digests(final_left)
+    final_left()
     return digest

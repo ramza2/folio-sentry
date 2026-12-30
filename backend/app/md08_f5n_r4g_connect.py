@@ -324,7 +324,7 @@ class BoundedMonitorClient(MonitorClient):
     def execute(self,sql,args=None):
         import secrets
         from .md08_f5n_authority import process_identity
-        queries={**MONITOR_QUERIES,"status":STATUS_SQL}
+        queries={**MONITOR_QUERIES,"status":STATUS_SQL,"generation":GENERATION_SQL}
         matching=[k for k,v in queries.items() if v==sql]
         require(not self.invalid and len(matching)==1,"R4G_MONITOR_QUERY")
         op=matching[0]
@@ -457,7 +457,7 @@ def serve_monitor(channel, review, monitor, end, *, wall_end=None, supervisor=No
         supervisor=supervisor,run=ops.digest(encode(review)))
 
 
-def _serve_monitor_loop(channel,review,monitor,end,*,wall_end,supervisor,run,sql_absence=None,scope_guard=None):
+def _serve_monitor_loop(channel,review,monitor,end,*,wall_end,supervisor,run,sql_absence=None,ledger_absence=None,scope_guard=None):
     """Shared fixed wire loop. Only scope-specific guarded wrappers call it."""
     import math
     from .md08_f5n_ready import peer
@@ -487,11 +487,12 @@ def _serve_monitor_loop(channel,review,monitor,end,*,wall_end,supervisor,run,sql
                     "nonce","expires","mono_end"} and req["cluster"]==review["cluster"]
                     and req["run"]==run and req["generation"]==review["sql_generation"]
                     and ops.hex64(req["nonce"]) and req["nonce"] not in seen and len(seen)<256
-                    and (req["op"] in (*MONITOR_QUERIES,"status","finish") or
-                         (req["op"]=="sql-absence" and sql_absence is not None)),"R4G_MONITOR_SCOPE")
+                    and (req["op"] in (*MONITOR_QUERIES,"status","generation","finish") or
+                         (req["op"]=="sql-absence" and sql_absence is not None) or
+                         (req["op"]=="ledger-absence" and ledger_absence is not None)),"R4G_MONITOR_SCOPE")
             now,mono=time.time(),time.monotonic()
             require(all(type(req[k]) in (int,float) and math.isfinite(req[k]) for k in ("expires","mono_end"))
-                    and now<req["expires"]<=now+(3 if req["op"]=="finish" else .5)
+                    and now<req["expires"]<=now+(3 if req["op"] in ("finish","ledger-absence") else .5)
                     and mono<req["mono_end"]<=mono+(3 if req["op"]=="finish" else .5),
                     "R4G_MONITOR_REQUEST_DEADLINE")
             seen.add(req["nonce"])
@@ -512,13 +513,20 @@ def _serve_monitor_loop(channel,review,monitor,end,*,wall_end,supervisor,run,sql
                 d._send(channel,{"request":ops.digest(encode(req)),"row":[proof],
                                  "monitor":peer_identity,"worker":identity},remaining)
                 continue
+            if op=="ledger-absence":
+                require(arg is None,"R4G_MONITOR_ARGS")
+                proof=ledger_absence(remaining)
+                d._send(channel,{"request":ops.digest(encode(req)),"row":[proof],
+                                 "monitor":peer_identity,"worker":identity},remaining)
+                continue
             if op=="absent":
                 require(type(arg) is int and arg>0 and arg!=pid,"R4G_MONITOR_ARGS")
             elif op=="status":n.xid8(arg)
             else:require(arg is None,"R4G_MONITOR_ARGS")
             _monitor_generation(monitor,review,remaining)
-            row=check._query(monitor,STATUS_SQL if op=="status" else MONITOR_QUERIES[op],
-                             remaining,(arg,) if arg is not None else None)
+            sql=(STATUS_SQL if op=="status" else GENERATION_SQL if op=="generation"
+                 else MONITOR_QUERIES[op])
+            row=check._query(monitor,sql,remaining,(arg,) if arg is not None else None)
             require(check._admin(monitor,review,remaining)==pid,"R4G_MONITOR_DRIFT")
             _monitor_generation(monitor,review,remaining)
             d._send(channel,{"request":ops.digest(encode(req)),"row":list(row),

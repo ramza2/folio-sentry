@@ -84,10 +84,13 @@ def local_admin(manifest, raw_manifest, manifest_pin, namespace_facts, end, wall
             row=raw.execute(check.PEER_SQL,(seen["pid"],)).fetchone()
             require(type(row) is tuple and len(row)==4 and type(row[0]) in (int,float),
                     "R4G_R12_SESSION_UNKNOWN")
-            bind_kernel_backend({"role":"parent_admin","pid":seen["pid"],
+            bind_kernel_backend({"role":acquire_role,"pid":seen["pid"],
                                  "backend_start":float(row[0]),"cluster":seen["cluster"],
                                  "generation":seen["generation"],"owner_process":__import__("os").getpid()},
                                 expected_ns=None if not namespace_facts else namespace_facts[0].get("pid"))
+            if acquire_role == "admin":
+                from .md08_f5n_r4g_sql import report_runner_session
+                report_runner_session("admin", seen["pid"], phase="forward")
             guard()
             yield raw,seen,guard,initial
             guard()
@@ -95,6 +98,9 @@ def local_admin(manifest, raw_manifest, manifest_pin, namespace_facts, end, wall
         if seen is not None:
             from .md08_f5n_r4g_machine import wait_kernel_backend
             wait_kernel_backend(seen["pid"],lambda:check._remaining(end,wall_end))
+            if acquire_role == "admin":
+                from .md08_f5n_r4g_sql import report_runner_close
+                report_runner_close("admin", seen["pid"])
 
 
 def observe_commit(monitor, manifest, intent, *, expected_generation, guard):
@@ -171,6 +177,8 @@ def write_admin(manifest,raw_manifest,manifest_pin,namespace_facts,run_dir,end,w
                                  "backend_start":float(row[0]),"cluster":actual["cluster"],
                                  "generation":actual["generation"],"owner_process":__import__("os").getpid()},
                                 expected_ns=None if not namespace_facts else namespace_facts[0].get("pid"))
+            from .md08_f5n_r4g_sql import report_runner_session
+            report_runner_session("acl", actual["pid"], phase="forward")
             guard()
             yield d.SQLBoundary(raw,left,guard,initial_timeout=initial),actual
             guard()
@@ -178,6 +186,8 @@ def write_admin(manifest,raw_manifest,manifest_pin,namespace_facts,run_dir,end,w
         if actual is not None:
             from .md08_f5n_r4g_machine import wait_kernel_backend
             wait_kernel_backend(actual["pid"],left)
+            from .md08_f5n_r4g_sql import report_runner_close
+            report_runner_close("acl", actual["pid"])
 
 
 class ACLProgram:
