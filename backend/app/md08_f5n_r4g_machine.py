@@ -42,7 +42,13 @@ SESSION_HANDOFF = ContextVar("r4g_r12_session_handoff", default=None)
 SESSION_FINAL = ContextVar("r4g_r12_session_final", default=None)
 SESSION_KERNEL = ContextVar("r4g_r12_session_kernel", default=None)
 SESSION_CLOSURES = ContextVar("r4g_r12_session_closures", default=None)
+SESSION_ACQUIRED = ContextVar("r4g_r12_session_acquired", default=None)
 ACL_SLOT_ROLES = ("acl", "peer")
+DYNAMIC_ACQUIRE_ROLES = ("monitor", "witness", "peer", "checker_observer", "checker_admin",
+                         "checker_work", "checker_catalog", "residual_observer",
+                         "residual_confirm", "session_observer", "final_observer",
+                         "final_confirm")
+ACQUIRE_INTENT_FIELDS = ("run", "role", "owner", "seq", "production_admission")
 
 
 def lab_lock_paths(root):
@@ -92,7 +98,7 @@ def _validate_session_record(role, record, *, cluster=None, generation=None):
 def observe_backend_session(admin, manifest, review, pid, guard, *, role, owner_process):
     """Parent observes a live backend. Child self-report is not proof."""
     require(type(pid) is int and pid > 0 and type(owner_process) is int and owner_process > 0
-            and role in SESSION_ROLES, "R4G_R12_SESSION_UNKNOWN")
+            and role in SESSION_ROLES + DYNAMIC_ACQUIRE_ROLES, "R4G_R12_SESSION_UNKNOWN")
     seen = lab.identity(admin, manifest, guard)
     require(seen["cluster"] == manifest["cluster"]
             and seen["generation"] == review["sql_generation"], "R4G_R12_SESSION_IDENTITY")
@@ -174,6 +180,7 @@ def close_session_registry():
 def clear_session_final():
     SESSION_FINAL.set(None)
     SESSION_CLOSURES.set(None)
+    SESSION_ACQUIRED.set(None)
 
 
 def _inode(path):
@@ -235,10 +242,124 @@ def record_session_closure(receipt):
     return receipt
 
 
+def begin_session_acquisitions(run):
+    require(ops.hex64(run) and SESSION_ACQUIRED.get() is None, "R4G_R12_SESSION_REPLAY")
+    return SESSION_ACQUIRED.set({"run": run, "items": {}})
+
+
+def _acquired_store(run):
+    store = SESSION_ACQUIRED.get()
+    require(store is not None and store["run"] == run, "R4G_R12_SESSION_UNKNOWN")
+    return store
+
+
+def record_parent_acquisition(manifest, record, binding, *, intent, source):
+    """Parent memory+durable pin of one independently confirmed acquisition."""
+    require(type(record) is dict and type(binding) is dict
+            and source in ("parent", "ipc", "observe")
+            and type(intent) is str and intent.startswith("connect-intent-"),
+            "R4G_R12_SESSION_UNKNOWN")
+    store = _acquired_store(manifest["run"])
+    pid = record["pid"]
+    require(pid not in store["items"], "R4G_R12_SESSION_REPLAY")
+    item = {"record": dict(record), "proc_start": binding["proc_start"],
+            "proc_parent": binding["proc_parent"],
+            "postmaster_pid": binding["postmaster_pid"],
+            "postmaster_start": binding["postmaster_start"],
+            "namespace": binding["namespace"], "intent": intent,
+            "source": source, "owner": record["owner_process"], "closed": False}
+    root = session_ledger(manifest["run"])
+    path = root / ("acquisition-" + record["role"] + "-" + str(pid) + ".json")
+    raw = encode({"run": manifest["run"], "role": record["role"], "pid": pid,
+                  "owner": record["owner_process"], "intent": intent, "source": source,
+                  "backend_start": record["backend_start"], "cluster": record["cluster"],
+                  "generation": record["generation"], "proc_start": binding["proc_start"],
+                  "proc_parent": binding["proc_parent"],
+                  "postmaster_pid": binding["postmaster_pid"],
+                  "postmaster_start": binding["postmaster_start"],
+                  "namespace": binding["namespace"], "production_admission": "HOLD"})
+    ops.once(path, raw)
+    require(ops.read(path, limit=65536) == raw, "R4G_R12_SESSION_SEAL_DRIFT")
+    store["items"][pid] = item
+    return item
+
+
+def record_parent_closure(pid):
+    store = SESSION_ACQUIRED.get()
+    if store is None or pid not in store["items"]:
+        return
+    store["items"][pid]["closed"] = True
+
+
+def load_connect_intents(run):
+    root = session_ledger(run)
+    require(root.is_dir(), "R4G_R12_SESSION_UNKNOWN")
+    found = []
+    for path in sorted(root.glob("connect-intent-*.json")):
+        require(path.is_file() and not path.is_symlink(), "R4G_R12_SESSION_UNKNOWN")
+        ops.private(path.lstat())
+        raw = ops.read(path, limit=65536)
+        value = json.loads(raw)
+        require(encode(value) == raw and type(value) is dict
+                and set(value) == set(ACQUIRE_INTENT_FIELDS)
+                and value["run"] == run and value["role"] in DYNAMIC_ACQUIRE_ROLES
+                and type(value["owner"]) is int and value["owner"] > 0
+                and type(value["seq"]) is int and value["seq"] >= 0
+                and value["production_admission"] == "HOLD"
+                and path.name == "connect-intent-" + value["role"] + "-" + str(value["seq"]) + ".json",
+                "R4G_R12_SESSION_UNKNOWN")
+        found.append((path.name, value))
+    return found
+
+
+def expected_session_pids(manifest):
+    """Handoff inventory, ACL/peer slots, and every parent-confirmed acquisition."""
+    _inventory, pids = load_session_inventory(manifest)
+    store = SESSION_ACQUIRED.get()
+    require(store is not None and store["run"] == manifest["run"], "R4G_R12_SESSION_UNKNOWN")
+    acquired = list(store["items"])
+    require(len(acquired) == len(set(acquired)), "R4G_R12_SESSION_ALIAS")
+    expected = list(pids)
+    for pid in acquired:
+        if pid not in expected:
+            expected.append(pid)
+    return expected
+
+
+def require_complete_session_set(manifest):
+    """Intent, acquisition, kernel bind and closure must be one exact set."""
+    expected = expected_session_pids(manifest)
+    store = SESSION_ACQUIRED.get()
+    require(store is not None and store["run"] == manifest["run"], "R4G_R12_SESSION_UNKNOWN")
+    intents = load_connect_intents(manifest["run"])
+    matched = []
+    for name, intent in intents:
+        hits = [pid for pid, item in store["items"].items()
+                if item["intent"] == name and item["record"]["role"] == intent["role"]]
+        require(len(hits) == 1, "R4G_R12_SESSION_UNKNOWN")
+        matched.append(name)
+    require(len(matched) == len(intents), "R4G_R12_SESSION_UNKNOWN")
+    for item in store["items"].values():
+        require(item["intent"] in {name for name, _intent in intents},
+                "R4G_R12_SESSION_UNKNOWN")
+        require(item.get("closed") is True, "R4G_R12_SESSION_UNREAPED")
+    kernel = SESSION_KERNEL.get() or {}
+    closures = list((SESSION_FINAL.get() or {}).get("closures") or SESSION_CLOSURES.get() or [])
+    closed = [item.get("pid") for item in closures]
+    require(len(closed) == len(set(closed)) and set(closed) == set(expected)
+            and len(closed) == len(expected), "R4G_R12_SESSION_UNKNOWN")
+    for pid in expected:
+        binding = kernel.get(pid)
+        require(binding is not None and binding.get("closed") is True
+                and binding.get("owner") == os.getpid(), "R4G_R12_PIDFD")
+    return expected
+
+
 def publish_session_final(manifest):
     """Bind the frozen final set into an independent archive and read it back."""
     final = SESSION_FINAL.get()
     require(final is not None and final["run"] == manifest["run"], "R4G_R12_SESSION_UNKNOWN")
+    expected = require_complete_session_set(manifest)
     root = session_ledger(manifest["run"])
     path = root / "session-final.json"
     require(not os.path.lexists(path), "R4G_R12_SESSION_REPLAY")
@@ -248,17 +369,48 @@ def publish_session_final(manifest):
                       "signature": list(item["signature"]),
                       "inode": list(item["inode"]),
                       "owner_process": item["record"]["owner_process"]})
+    store = SESSION_ACQUIRED.get()
+    acquisitions = []
+    for pid, item in sorted(store["items"].items()):
+        acquisitions.append({"role": item["record"]["role"], "pid": pid,
+                             "owner": item["owner"], "intent": item["intent"],
+                             "source": item["source"], "proc_start": item["proc_start"],
+                             "postmaster_pid": item["postmaster_pid"],
+                             "namespace": item["namespace"]})
+    closures = sorted(final["closures"], key=lambda item: item["pid"])
+    require({item["pid"] for item in closures} == set(expected)
+            and len(closures) == len(expected), "R4G_R12_SESSION_UNKNOWN")
     value = {"run": manifest["run"], "handoff_digest": final["handoff_digest"],
              "handoff_nonce": final["handoff_nonce"],
              "records_digest": final["records_digest"],
              "records_inode": list(final["records_inode"]),
-             "slots": slots, "closures": list(final["closures"]),
+             "slots": slots, "acquisitions": acquisitions, "closures": closures,
+             "expected_pids": expected,
              "cluster": final["cluster"], "generation": final["generation"],
              "production_admission": "HOLD"}
     raw = encode(value)
     ops.once(path, raw)
     require(ops.read(path, limit=65536) == raw, "R4G_R12_SESSION_SEAL_DRIFT")
-    return ops.digest(raw)
+    return {"digest": ops.digest(raw), "inode": list(_inode(path)), "path": str(path)}
+
+
+def readback_session_final(manifest, published):
+    """Completion may proceed only after the published digest and inode still match."""
+    require(type(published) is dict and ops.hex64(published.get("digest"))
+            and type(published.get("inode")) is list and len(published["inode"]) == 3,
+            "R4G_R12_SESSION_UNKNOWN")
+    path = session_ledger(manifest["run"]) / "session-final.json"
+    require(published.get("path") == str(path) and path.is_file() and not path.is_symlink(),
+            "R4G_R12_SESSION_UNKNOWN")
+    raw = ops.read(path, limit=65536)
+    require(ops.digest(raw) == published["digest"] and list(_inode(path)) == published["inode"],
+            "R4G_R12_SESSION_SEAL_DRIFT")
+    value = json.loads(raw)
+    require(encode(value) == raw and value.get("run") == manifest["run"]
+            and value.get("production_admission") == "HOLD",
+            "R4G_R12_SESSION_SEAL_DRIFT")
+    require_complete_session_set(manifest)
+    return value
 
 
 def bind_session_handoff(manifest, digest, nonce):
@@ -612,11 +764,59 @@ def proc_backend_facts(pid, *, expected_ns=None):
     return {"pid": pid, "start": fields[19], "parent": int(parents[0]), "namespace": pid_ns}
 
 
+def observe_postmaster(*, expected_ns=None):
+    """Bind the live postmaster identity from the isolated data directory."""
+    path = Path(lab.DATA) / "postmaster.pid"
+    try:
+        raw = path.read_text()
+    except OSError:
+        require(False, "R4G_R12_POSTMASTER")
+    lines = raw.splitlines()
+    require(bool(lines) and lines[0].isdigit() and int(lines[0]) > 0, "R4G_R12_POSTMASTER")
+    pid = int(lines[0])
+    facts = proc_backend_facts(pid, expected_ns=expected_ns)
+    try:
+        again_raw = path.read_text()
+    except OSError:
+        require(False, "R4G_R12_POSTMASTER")
+    again_lines = again_raw.splitlines()
+    require(bool(again_lines) and again_lines[0] == lines[0], "R4G_R12_POSTMASTER")
+    again = proc_backend_facts(pid, expected_ns=facts["namespace"])
+    require(again == facts, "R4G_R12_POSTMASTER")
+    return {"pid": pid, "start": facts["start"], "parent": facts["parent"],
+            "namespace": facts["namespace"]}
+
+
+def kernel_backend_gone(pid, start, namespace):
+    """True only for a confirmed exit or PID reuse. Unknown /proc is HOLD."""
+    require(type(pid) is int and pid > 0 and type(start) is str and start.isdigit()
+            and type(namespace) is str, "R4G_R12_SESSION_UNKNOWN")
+    require(current_pid_namespace() == namespace, "R4G_R12_PID_NAMESPACE")
+    proc = Path("/proc/" + str(pid))
+    try:
+        raw = (proc / "stat").read_text()
+        pid_ns = os.readlink(str(proc / "ns" / "pid"))
+    except FileNotFoundError:
+        return True
+    except OSError:
+        require(False, "R4G_R12_SESSION_UNKNOWN")
+    require(pid_ns == namespace and ")" in raw, "R4G_R12_SESSION_UNKNOWN")
+    fields = raw.rsplit(")", 1)[-1].split()
+    require(len(fields) > 19 and fields[0] and fields[19].isdigit(),
+            "R4G_R12_SESSION_UNKNOWN")
+    if fields[19] != start:
+        return True
+    return fields[0] in ("Z", "X")
+
+
 def bind_kernel_backend(record, *, expected_ns=None):
     """Open an independent pidfd for a PG-observed backend. Signals are forbidden."""
     require(type(record) is dict and type(record.get("pid")) is int, "R4G_R12_SESSION_UNKNOWN")
     pid = record["pid"]
-    facts = proc_backend_facts(pid, expected_ns=expected_ns)
+    postmaster = observe_postmaster(expected_ns=expected_ns)
+    facts = proc_backend_facts(pid, expected_ns=postmaster["namespace"])
+    require(facts["parent"] == postmaster["pid"] and pid != postmaster["pid"],
+            "R4G_R12_PID_PARENT")
     try:
         fd = os.pidfd_open(pid)
     except (AttributeError, OSError):
@@ -624,6 +824,8 @@ def bind_kernel_backend(record, *, expected_ns=None):
     try:
         again = proc_backend_facts(pid, expected_ns=facts["namespace"])
         require(again == facts, "R4G_R12_PID_DRIFT")
+        require(observe_postmaster(expected_ns=facts["namespace"]) == postmaster,
+                "R4G_R12_POSTMASTER")
         held = os.fstat(fd)
         require(stat.S_ISCHR(held.st_mode) or held.st_ino >= 0, "R4G_R12_PIDFD")
     except Exception:
@@ -638,15 +840,25 @@ def bind_kernel_backend(record, *, expected_ns=None):
         SESSION_KERNEL.set(kernel)
     existing = kernel.get(pid)
     if existing is not None and existing.get("closed") is not True:
-        require(existing.get("proc_start") == facts["start"]
-                and existing.get("namespace") == facts["namespace"]
-                and existing.get("owner") == os.getpid(), "R4G_R12_PID_DRIFT")
+        try:
+            require(existing.get("proc_start") == facts["start"]
+                    and existing.get("namespace") == facts["namespace"]
+                    and existing.get("proc_parent") == postmaster["pid"]
+                    and existing.get("postmaster_pid") == postmaster["pid"]
+                    and existing.get("postmaster_start") == postmaster["start"]
+                    and existing.get("owner") == os.getpid(), "R4G_R12_PID_DRIFT")
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                require(False, "R4G_R12_SESSION_CLOSE")
         return existing
     require(existing is None or existing.get("closed") is True, "R4G_R12_SESSION_REPLAY")
     binding = {"pid": pid, "backend_start": record.get("backend_start"),
                "cluster": record.get("cluster"), "generation": record.get("generation"),
                "role": record.get("role"), "owner_process": record.get("owner_process"),
                "proc_start": facts["start"], "proc_parent": facts["parent"],
+               "postmaster_pid": postmaster["pid"], "postmaster_start": postmaster["start"],
                "namespace": facts["namespace"], "pidfd": fd, "owner": os.getpid(),
                "closed": False}
     kernel[pid] = binding
@@ -683,12 +895,7 @@ def wait_kernel_backend(pid, guard):
             require(events & select.POLLIN and not (events & (select.POLLERR | select.POLLNVAL)),
                     "R4G_R12_PIDFD")
             break
-    gone = True
-    try:
-        live = proc_backend_facts(pid, expected_ns=binding["namespace"])
-        gone = live["start"] != binding["proc_start"]
-    except Exception:
-        gone = True
+    gone = kernel_backend_gone(pid, binding["proc_start"], binding["namespace"])
     require(gone, "R4G_R12_SESSION_UNREAPED")
     try:
         os.close(binding["pidfd"])
@@ -710,6 +917,7 @@ def wait_kernel_backend(pid, guard):
     if SESSION_FINAL.get() is not None:
         if receipt["pid"] not in {item.get("pid") for item in SESSION_FINAL.get()["closures"]}:
             record_session_closure(receipt)
+    record_parent_closure(pid)
     return receipt
 
 

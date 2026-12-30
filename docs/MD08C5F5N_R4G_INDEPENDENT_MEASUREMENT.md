@@ -573,3 +573,34 @@ keeps `LAB_EXECUTION_READY` and `LIVE_ENABLED` false.
 
 Focused tests live in `test_md08f5n_r4gr12_r3.py`. Continuous three-scenario
 `run_validation` success remains a separate D03 HOLD on this Cloud VM.
+
+## R12-R3 review follow-up for `9d01df6` (candidate, gate OFF)
+
+Independent review of intermediate `9d01df6` found child-only session kernel
+registration, unbound connect intents, incomplete final set comparison, pidfd
+rebind leak, unbound postmaster parent, unknown `/proc` treated as absence,
+and swallowed monitor close errors. This candidate keeps every gate OFF.
+
+1. Every dynamic acquisition writes a durable connect intent with run, role,
+   owner PID and sequence. Checker work/catalog ACK on checker IPC; residual
+   observer/confirm ACK on nested runner IPC; monitor/witness/checker observer
+   and admin are confirmed by later parent observation. Parent self-acquired
+   roles bind locally. Missing IPC or unmatched intent is HOLD. Repeated
+   checker work/catalog acquires bind the next unused sequence.
+2. `parent_final_sessions` waits the handoff inventory, ACL/peer slots and
+   every parent-confirmed acquisition. `publish_session_final` requires the
+   complete intent/acquisition/kernel/closure set and identities. The returned
+   digest and inode are read back before and after `validation-complete.json`.
+   Complete JSON schema stays `{purpose, run, capture_sha, production_admission}`.
+3. `bind_kernel_backend` requires the backend PPid to equal the verified
+   `postmaster.pid` identity. Rebind closes a newly opened pidfd before
+   returning the existing binding. Unknown `/proc` after pidfd is HOLD, not
+   absence. `_monitor_worker_boot` close failures become `CleanupHold`.
+
+D03 on this Cloud VM uses only a `/tmp` synthetic DB/OS fixture as uid 1000.
+`run_validation` reaches `R4G_VALIDATION_OFF_OR_RUNTIME`. In-process
+`parent_run` on production paths reaches `R4G_R12_LAUNCH_AUTHORITY_MISSING`.
+The synthetic fixture reaches `R4G_VALIDATION_FILE` because launch originals
+are not root-owned. No complete publication. Live three-scenario success
+remains HOLD without isolated PG17/uid-0 runtime. Root operational paths,
+Docker, real PG17, isolation transition and approval actions were not used.

@@ -9,6 +9,7 @@ from unittest import TestCase
 from unittest.mock import patch
 import os
 import shutil
+import socket
 import tempfile
 import time
 
@@ -103,6 +104,18 @@ def _ledger(root):
     return ledger
 
 
+def _install_postmaster(test):
+    data = Path(tempfile.mkdtemp(prefix="r12r3-pg-"))
+    os.chmod(data, 0o700)
+    (data / "postmaster.pid").write_text(str(os.getpid()) + "\n")
+    os.chmod(data / "postmaster.pid", 0o600)
+    patcher = patch.object(lab, "DATA", str(data))
+    patcher.start()
+    test.addCleanup(patcher.stop)
+    test.addCleanup(lambda: shutil.rmtree(data, ignore_errors=True))
+    return data
+
+
 def _spawn_backend():
     hold_r, hold_w = os.pipe()
     pid = os.fork()
@@ -158,6 +171,7 @@ class R12R3(TestCase):
         self.addCleanup(lambda: machine.clear_session_final())
         self.addCleanup(lambda: machine.release_kernel_backends())
         self.addCleanup(lambda: coord.PARENT_SUPERVISION.set(None))
+        _install_postmaster(self)
 
     def test_final_authority_rejects_deleted_slots_and_inode_replace(self):
         root = _private_dir()
@@ -258,6 +272,7 @@ class R12R3(TestCase):
                 "role": "acl", "pid": acl_pid, "backend_start": BORN, "cluster": CLUSTER,
                 "generation": GENERATION, "owner_process": 201})
             machine.seal_session_records(_manifest())
+            machine.begin_session_acquisitions(RUN)
             for pid, fd in owned.values():
                 _stop_backend(pid, fd)
                 stops.pop(pid, None)
@@ -325,3 +340,255 @@ class R12R3(TestCase):
                                             time.time() + 4, time.monotonic() + 4)
             self.assertFalse((run_dir / "validation-complete.json").exists())
             _stop_backend(backend, hold_w)
+
+    def test_rebind_closes_new_pidfd_and_parent_must_be_postmaster(self):
+        backend, hold_w = _spawn_backend()
+        self.addCleanup(lambda: _stop_backend(backend, hold_w))
+        record = {"role": "acl", "pid": backend, "backend_start": BORN,
+                  "cluster": CLUSTER, "generation": GENERATION, "owner_process": os.getpid()}
+        first = machine.bind_kernel_backend(record)
+        before = set(os.listdir("/proc/self/fd"))
+        again = machine.bind_kernel_backend(record)
+        after = set(os.listdir("/proc/self/fd"))
+        self.assertIs(again, first)
+        self.assertEqual(after, before)
+        self.assertEqual(first["proc_parent"], os.getpid())
+        self.assertEqual(first["postmaster_pid"], os.getpid())
+        report_r, report_w = os.pipe()
+        stop_r, stop_w = os.pipe()
+        child = os.fork()
+        if child == 0:
+            os.close(report_r)
+            os.close(stop_w)
+            nested_r, nested_w = os.pipe()
+            nested_pid = os.fork()
+            if nested_pid == 0:
+                os.close(nested_w)
+                os.close(report_w)
+                os.close(stop_r)
+                try:
+                    os.read(nested_r, 1)
+                finally:
+                    os._exit(0)
+            os.close(nested_r)
+            os.write(report_w, str(nested_pid).encode())
+            os.close(report_w)
+            os.read(stop_r, 1)
+            os.close(stop_r)
+            os.write(nested_w, b"x")
+            os.close(nested_w)
+            os.waitpid(nested_pid, 0)
+            os._exit(0)
+        os.close(report_w)
+        os.close(stop_r)
+        nested_pid = int(os.read(report_r, 32).decode())
+        os.close(report_r)
+        try:
+            with self.assertRaisesRegex(tx.Hold, "PID_PARENT"):
+                machine.bind_kernel_backend({**record, "pid": nested_pid})
+        finally:
+            os.write(stop_w, b"x")
+            os.close(stop_w)
+            os.waitpid(child, 0)
+
+    def test_unknown_proc_after_pidfd_is_hold(self):
+        backend, hold_w = _spawn_backend()
+        record = {"role": "acl", "pid": backend, "backend_start": BORN,
+                  "cluster": CLUSTER, "generation": GENERATION, "owner_process": os.getpid()}
+        machine.bind_kernel_backend(record)
+        os.write(hold_w, b"x")
+        os.close(hold_w)
+        original = Path.read_text
+
+        def blocked(self, *args, **kwargs):
+            if str(self) == "/proc/" + str(backend) + "/stat":
+                raise PermissionError("blocked")
+            return original(self, *args, **kwargs)
+
+        try:
+            with patch.object(Path, "read_text", blocked):
+                with self.assertRaisesRegex(tx.Hold, "SESSION_UNKNOWN"):
+                    machine.wait_kernel_backend(backend, lambda: 2)
+        finally:
+            try:
+                os.waitpid(backend, 0)
+            except ChildProcessError:
+                pass
+
+    def test_unconfirmed_intent_cannot_publish_or_complete(self):
+        root = _private_dir()
+        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        ledger = _ledger(root)
+        run_dir = root / ("run-" + RUN)
+        run_dir.mkdir(mode=0o700)
+        backend, hold_w = _spawn_backend()
+        admin = _Admin(40, live={pid: BORN for pid in range(42, 50)})
+        admin.live[backend] = BORN
+        with patch.object(v, "ROOT", root):
+            _seal_with_slot(admin, root, backend)
+            machine.begin_session_acquisitions(RUN)
+            ops.once(ledger / "connect-intent-checker_work-0.json", encode({
+                "run": RUN, "role": "checker_work", "owner": 303, "seq": 0,
+                "production_admission": "HOLD"}))
+            machine.bind_kernel_backend({
+                "role": "acl", "pid": backend, "backend_start": BORN, "cluster": CLUSTER,
+                "generation": GENERATION, "owner_process": 201})
+            digest = machine.SESSION_SEAL.get()["digest"]
+            nonce = machine.SESSION_SEAL.get()["nonce"]
+            machine.close_session_registry()
+            machine.bind_session_handoff(_manifest(), digest, nonce)
+            with self.assertRaisesRegex(tx.Hold, "SESSION_UNKNOWN|PIDFD"):
+                machine.publish_session_final(_manifest())
+            self.assertFalse((ledger / "session-final.json").exists())
+            self.assertFalse((run_dir / "validation-complete.json").exists())
+            _stop_backend(backend, hold_w)
+
+    def test_monitor_close_error_is_not_swallowed(self):
+        source = Path(coord.__file__).read_text()
+        boot = source.split("def _monitor_worker_boot", 1)[1].split("def _monitor_main", 1)[0]
+        self.assertNotIn("except Exception:\n                pass", boot)
+        self.assertIn("DB_CLOSE_UNKNOWN", boot)
+        self.assertIn("SOCKET_CLOSE_UNKNOWN", boot)
+        self.assertIn("CleanupHold", boot)
+
+    def test_repeated_checker_work_intents_match_unconfirmed_seq(self):
+        root = _private_dir()
+        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        ledger = _ledger(root)
+        with patch.object(v, "ROOT", root):
+            machine.begin_session_acquisitions(RUN)
+            for seq in (0, 1):
+                ops.once(ledger / ("connect-intent-checker_work-" + str(seq) + ".json"), encode({
+                    "run": RUN, "role": "checker_work", "owner": os.getpid(), "seq": seq,
+                    "production_admission": "HOLD"}))
+            self.assertEqual(coord._match_acquire_intent(_manifest(), "checker_work", os.getpid()),
+                             "connect-intent-checker_work-0.json")
+            machine.record_parent_acquisition(
+                _manifest(),
+                {"role": "checker_work", "pid": 77, "backend_start": BORN, "cluster": CLUSTER,
+                 "generation": GENERATION, "owner_process": os.getpid()},
+                {"proc_start": "1", "proc_parent": os.getpid(), "postmaster_pid": os.getpid(),
+                 "postmaster_start": "1", "namespace": machine.current_pid_namespace()},
+                intent="connect-intent-checker_work-0.json", source="ipc")
+            self.assertEqual(coord._match_acquire_intent(_manifest(), "checker_work", os.getpid()),
+                             "connect-intent-checker_work-1.json")
+
+    def test_peer_register_requires_ledger_pid_original(self):
+        root = _private_dir()
+        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        ledger = _ledger(root)
+        with patch.object(v, "ROOT", root):
+            with self.assertRaisesRegex(tx.Hold, "SESSION_UNKNOWN"):
+                coord._require_connect_intent(_manifest(), "peer", "forward", 88)
+            folder = ledger / ("r4g-" + RUN + "-sessions-1")
+            folder.mkdir(mode=0o700)
+            ops.once(folder / "2-pid.json", encode({
+                "run": RUN, "cluster": CLUSTER, "value": {"pid": 88},
+                "production_admission": "HOLD"}))
+            coord._require_connect_intent(_manifest(), "peer", "forward", 88)
+
+    def test_d03_synthetic_runtime_reach_without_root_or_pg(self):
+        self.assertNotEqual(os.geteuid(), 0)
+        self.assertFalse(v.ROOT.exists())
+        self.assertFalse(Path("/run/f5n-r4g-validation").exists())
+        self.assertFalse(Path("/var/lib/folio-sentry").exists())
+        self.assertFalse(Path("/opt/folio-sentry").exists())
+        with self.assertRaisesRegex(tx.Hold, "R4G_VALIDATION_OFF_OR_RUNTIME"):
+            v.run_validation()
+        v.LAB_EXECUTION_READY = True
+        self.addCleanup(lambda: setattr(v, "LAB_EXECUTION_READY", False))
+        wall, mono = time.time() + 8, time.monotonic() + 8
+        holds = []
+        with common_window(wall, mono):
+            for scenario in ("forward_verified", "forward_timeout_inverse_verified",
+                             "commit_uncertain_inverse_verified"):
+                try:
+                    coord.parent_run({"run": RUN, "cluster": CLUSTER, "scenario": scenario,
+                                      "initial_state_sha": "a" * 64},
+                                     b"", RUN, None, v.ROOT / ("run-" + RUN))
+                    holds.append("UNEXPECTED_COMPLETE")
+                except Exception as exc:
+                    holds.append(type(exc).__name__ + ":" + str(exc))
+                self.assertFalse((v.ROOT / ("run-" + RUN) / "validation-complete.json").exists())
+        self.assertTrue(all("UNEXPECTED_COMPLETE" not in item for item in holds))
+        root = _private_dir()
+        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        runfs = root / "runfs"
+        for path in (runfs, runfs / "ipc", runfs / "owner-journals", runfs / "md06-source",
+                     runfs / "md06-projection", runfs / "md06-shared", runfs / "md06-locks",
+                     runfs / "data", root / ("observer-" + RUN),
+                     root / ("observer-ledgers-" + RUN), root / ("run-" + RUN)):
+            path.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(path, 0o700)
+        from app import md08_f5n_r4g_owner as owner
+        from app import md08_f5n_r4g_refresh as refresh
+        from app import md08_f5n_r4g_supervisor as sup
+        from app import md08_f5n_r4g_owner_wire as wire
+        patches = [
+            patch.object(v, "ROOT", root),
+            patch.object(owner, "ROOT", runfs),
+            patch.object(owner, "REVIEW", runfs / "owner-review.json"),
+            patch.object(owner, "JOURNALS", runfs / "owner-journals"),
+            patch.object(wire, "SOCKET", runfs / "owner-journals" / "owner.sock"),
+            patch.object(refresh, "ROOT", runfs),
+            patch.object(refresh, "SOURCE", runfs / "md06-source"),
+            patch.object(refresh, "PROJECTION", runfs / "md06-projection"),
+            patch.object(refresh, "SHARED", runfs / "md06-shared"),
+            patch.object(refresh, "LOCKS", runfs / "md06-locks"),
+            patch.object(sup, "SOCKET_ROOT", runfs / "ipc"),
+            patch.object(lab, "DATA", str(runfs / "data")),
+            patch.object(coord, "CHECKER_SOCKET", runfs / "ipc" / "checker.sock"),
+        ]
+        for item in patches:
+            item.start()
+            self.addCleanup(item.stop)
+        from app.md08_f5n_authority import process_identity
+        parent = process_identity(os.getppid())
+        launch = encode({"purpose": "F5N_R4G_ISOLATED_LAUNCH_HANDOFF_V1", "run": RUN,
+                         "manifest_sha": RUN, "parent": parent,
+                         "initial_state_sha": "a" * 64, "production_admission": "HOLD"})
+        ops.once(root / ("launch-review-" + RUN + ".json"), launch)
+        ops.once(root / ("launch-review-" + RUN + ".sha256"), (ops.digest(launch) + "\n").encode())
+        for name in ("owner-review.json",):
+            ops.once(runfs / name, b"{}")
+            ops.once((runfs / name).with_suffix(".sha256"), (ops.digest(b"{}") + "\n").encode())
+        process = encode({"run": RUN, "owner": parent, "production_admission": "HOLD"})
+        ops.once(runfs / ("owner-process-" + RUN + ".json"), process)
+        ops.once(runfs / ("owner-process-" + RUN + ".sha256"), (ops.digest(process) + "\n").encode())
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.bind(str(runfs / "owner-journals" / "owner.sock"))
+        self.addCleanup(sock.close)
+        os.chmod(runfs / "owner-journals" / "owner.sock", 0o600)
+        ops.once(root / ("peer-review-" + RUN + ".json"), b"{}")
+        for name in ("initial-state-" + RUN + ".json", "timer-facts-" + RUN + ".json",
+                     "catalog-evidence-" + RUN + ".json"):
+            ops.once(root / name, b"{}")
+        for name in ("md06-schedule.json", "md06-last-KR.json", "md06-last-US.json"):
+            ops.once(runfs / "md06-source" / name, b"{}")
+            ops.once(runfs / "md06-projection" / name, b"{}")
+        ops.once(runfs / "md06-projection" / "md06-ro-generation.json", b"{}")
+        ops.once(runfs / "md06-shared" / "md06-host-observation.json", b"{}")
+        ops.once(runfs / "md06-shared" / "md06-ops-link.json", b"{}")
+        ops.once(runfs / "md06-shared" / "md06-collector.lock", b"lock")
+        ops.once(runfs / "md06-locks" / ops.LOCK, b"lock")
+        ops.once(root / ("run-" + RUN) / ops.LOCK, b"lock")
+        identity = (root / ("run-" + RUN) / ops.LOCK).lstat()
+        token = v.RUN_LOCK.set((identity.st_dev, identity.st_ino, identity.st_uid,
+                                0o600, identity.st_nlink))
+        self.addCleanup(lambda: v.RUN_LOCK.reset(token))
+        reached = None
+        try:
+            with common_window(time.time() + 8, time.monotonic() + 8):
+                coord.parent_run({"run": RUN, "cluster": CLUSTER, "scenario": "forward_verified",
+                                  "initial_state_sha": "a" * 64},
+                                 encode({"run": RUN}), RUN, None, root / ("run-" + RUN))
+            reached = "UNEXPECTED_COMPLETE"
+        except Exception as exc:
+            reached = type(exc).__name__ + ":" + str(exc)
+        self.assertIsNotNone(reached)
+        self.assertNotEqual(reached, "UNEXPECTED_COMPLETE")
+        self.assertFalse((root / ("run-" + RUN) / "validation-complete.json").exists())
+        self.assertFalse(Path("/run/f5n-r4g-validation").exists())
+        Path("/tmp/r12-d03-reach.txt").write_text(
+            "entry=R4G_VALIDATION_OFF_OR_RUNTIME\nproduction_parent=" + holds[0]
+            + "\nsynthetic_parent=" + reached + "\n")

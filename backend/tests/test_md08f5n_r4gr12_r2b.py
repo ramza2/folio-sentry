@@ -107,6 +107,18 @@ def _live_map():
     return {pid: BORN + pid / 1000.0 for pid in range(41, 70)}
 
 
+def _install_postmaster(test):
+    data = Path(tempfile.mkdtemp(prefix="r12r2b-pg-"))
+    os.chmod(data, 0o700)
+    (data / "postmaster.pid").write_text(str(os.getpid()) + "\n")
+    os.chmod(data / "postmaster.pid", 0o600)
+    patcher = patch.object(lab, "DATA", str(data))
+    patcher.start()
+    test.addCleanup(patcher.stop)
+    test.addCleanup(lambda: shutil.rmtree(data, ignore_errors=True))
+    return data
+
+
 def _spawn_backend():
     hold_r, hold_w = os.pipe()
     pid = os.fork()
@@ -157,6 +169,7 @@ class R12R2B(TestCase):
         self.addCleanup(lambda: coord.PARENT_SUPERVISION.set(None))
         self.addCleanup(lambda: sql.NESTED_IPC.set(None))
         self.addCleanup(lambda: sql.CHECKER_PARENT.set(None))
+        _install_postmaster(self)
 
     def test_gate_off_and_three_parent_scenarios_still_hold(self):
         with self.assertRaisesRegex(tx.Hold, "R4G_VALIDATION_OFF_OR_RUNTIME"):
@@ -189,7 +202,7 @@ class R12R2B(TestCase):
                 "manager": None, "child": child, "raw": lambda: 2.0,
                 "guard": coord.parent_guard, "pumping": False, "frames": [],
                 "closed": False, "manifest": _manifest(), "review": _review(),
-                "session_admin": None})
+                "session_admin": None, "parent_pid": os.getpid()})
             self.addCleanup(lambda: coord.PARENT_SUPERVISION.reset(supervision))
             d._send(child_end, {"session": "acl", "role": "acl", "backend_pid": 50,
                                 "pid": os.getpid(), "phase": "forward"}, lambda: 2)
@@ -361,7 +374,7 @@ class R12R2B(TestCase):
                 "manager": None, "child": child, "raw": lambda: 3.0,
                 "guard": coord.parent_guard, "pumping": False, "frames": [],
                 "closed": False, "manifest": _manifest(), "review": _review(),
-                "session_admin": admin})
+                "session_admin": admin, "parent_pid": os.getpid()})
             self.addCleanup(lambda: coord.PARENT_SUPERVISION.reset(supervision))
             backend, hold_w = _spawn_backend()
             admin.live[backend] = BORN
