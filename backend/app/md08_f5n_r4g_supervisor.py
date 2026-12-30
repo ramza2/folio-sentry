@@ -370,21 +370,21 @@ def supervise_monitor(manifest,review,channel,worker,result_channel,started,end,
     supply the worker and a private child result socket; no fake pin writer.
     """
     from .md08_f5n_r4g_sql import Child
-    scope=Scope(manifest,review,end,wall_end)
-    lifecycle=scope.lifecycle()
-    identity=process_identity(os.getpid())
-    require(identity==lifecycle["roles"]["monitor"]["process"] and
-            process_identity(os.getppid())==lifecycle["parent"],"R4G_R8_MONITOR_OWNER")
-    control=scope.monitor()
-    require(type(worker) is Child and worker.pid==control["monitor"]["pid"] and
-            worker.status is None and completion._time(started) and
-            scope.witness()[0]["born"]<started<time.time() and
-            peer_identity(channel)==scope.runner(),"R4G_R8_MONITOR_RUNTIME")
-    # The owned worker emits the actual finish request through a separate,
-    # private socketpair (not the runner's socket). It must close its DB and
-    # return zero before independent terminal evidence can be published.
     from .md08_f5n_r4g_reap import owned_children
-    with owned_children({"monitor-worker":worker},wall_end,end):
+    # Own the worker and result socket before any scope, control or peer
+    # validation. A corrupted/missing handoff cannot strand the worker.
+    require(type(worker) is Child,"R4G_R8_MONITOR_RUNTIME")
+    with owned_children({"monitor-worker":worker},wall_end,end), result_channel:
+        scope=Scope(manifest,review,end,wall_end)
+        lifecycle=scope.lifecycle()
+        identity=process_identity(os.getpid())
+        require(identity==lifecycle["roles"]["monitor"]["process"] and
+                process_identity(os.getppid())==lifecycle["parent"],"R4G_R8_MONITOR_OWNER")
+        control=scope.monitor()
+        require(worker.pid==control["monitor"]["pid"] and
+                worker.status is None and completion._time(started) and
+                scope.witness()[0]["born"]<started<time.time() and
+                peer_identity(channel)==scope.runner(),"R4G_R8_MONITOR_RUNTIME")
         return finish_owned_monitor(scope,channel,worker,result_channel,started,identity)
 
 
@@ -461,6 +461,21 @@ class LifecycleOwner:
                     "R4G_R8_LIVE_ROLE")
         self.used=False
         self.completed=False
+
+    @classmethod
+    def run_owned(cls,manifest,review,children,lifecycle_listener,archive_listener,document,bound,end,wall_end):
+        """Take exact waitpid ownership before the first scope/control read.
+
+        This entry cannot provision or arm roles. It is the post-handoff
+        path for a launch parent that already owns the actual children.
+        """
+        from .md08_f5n_r4g_reap import owned_children
+        with owned_children(children,wall_end,end):
+            scope=Scope(manifest,review,end,wall_end)
+            instance=cls(scope,children)
+            instance.serve(lifecycle_listener)
+            from .md08_f5n_r4g_tail import serve
+            return serve(instance,archive_listener,document,bound)
 
     def serve(self,listener):
         scope=self.scope

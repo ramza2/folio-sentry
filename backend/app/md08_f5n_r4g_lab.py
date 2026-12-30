@@ -326,6 +326,13 @@ def build(run_dir,socket,value,clock):
     from . import md08_f5n_r4g_validation as v
     require(v.LAB_EXECUTION_READY and socket==v.SOCKET and
             run_dir==v.ROOT/("run-"+value["run"]),"R4G_VALIDATION_CONCRETE_PATH_NOT_READY")
+    # Even a future enabled isolated entry must have a separately reviewed
+    # independent launch parent. The runner cannot manufacture that authority.
+    import os
+    from .md08_f5n_authority import process_identity
+    from .md08_f5d_site import _root_pin
+    from .md08_f5n_r4g_handoff import launch_authority
+    launch_authority(value,_root_pin(v.ANCHOR),process_identity(os.getppid()))
     require(False,"R4G_LAB_CONFIG_PEER_REFRESH_BINDING_REQUIRED")
 
 

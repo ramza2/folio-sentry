@@ -63,6 +63,20 @@ def control_values(run,manifest_pin,review, parent,runner,supervisor,worker,witn
             "production_admission":"HOLD"}}
 
 
+def launch_authority(manifest,pin,parent):
+    """No authority can be self-issued by the runner or a later child."""
+    validate_process_identity(parent)
+    path=v.ROOT/("launch-review-"+manifest["run"]+".json")
+    original=sup.control_snapshot(path,v)
+    authority=json.loads(original[0])
+    require(encode(authority)==original[0] and ops.digest(original[0])==original[1]
+            and authority=={"purpose":PURPOSE,"run":manifest["run"],"manifest_sha":pin,
+            "parent":parent,"initial_state_sha":manifest["initial_state_sha"],
+            "production_admission":"HOLD"},"R4G_R9_LAUNCH_AUTHORITY")
+    return path,original
+
+
+
 def publish(manifest,review,document,initial,children,worker,monitor_pid,witness_pid,
             admin,end,wall_end,proof,source):
     """The independent launch parent publishes one set, never the runner.
@@ -80,13 +94,7 @@ def publish(manifest,review,document,initial,children,worker,monitor_pid,witness
     run=manifest["run"]; parent=process_identity(os.getpid())
     raw=v._read(v.MANIFEST,65536); pin=_root_pin(v.ANCHOR)
     facts=v._guard_manifest(manifest,raw,pin,None)
-    path=v.ROOT/("launch-review-"+run+".json")
-    original=sup.control_snapshot(path,v)
-    authority=json.loads(original[0])
-    require(encode(authority)==original[0] and ops.digest(original[0])==original[1]
-            and authority=={"purpose":PURPOSE,"run":run,"manifest_sha":pin,
-            "parent":parent,"initial_state_sha":manifest["initial_state_sha"],
-            "production_admission":"HOLD"},"R4G_R9_LAUNCH_AUTHORITY")
+    path,original=launch_authority(manifest,pin,parent)
     require(type(children) is dict and set(children)=={"runner","monitor","witness"}
             and len({child.pid for child in children.values() if type(child) is Child})==3,
             "R4G_R9_LAUNCH_ROLES")
@@ -177,4 +185,41 @@ def publish(manifest,review,document,initial,children,worker,monitor_pid,witness
             and all(sup.control_snapshot(paths[n],v)==published[n] for n in paths)
             and sup._sig(seal.lstat())==signed,"R4G_R9_HANDOFF_SEAL")
     guard()
+    return result
+
+
+def seal_and_serve(manager,manifest,review,document,initial,worker,monitor_pid,witness_pid,
+                   proof,source,lifecycle_listener,archive_listener):
+    """Fixed parent path from independent refresh corroboration to archive.
+
+    The manager must already own runner, monitor supervisor and witness,
+    before any handoff read. Local read-only admin is acquired and closed
+    here, not supplied by the runner. No producer callback or fake receipt.
+    The caller's outer manager must still observe the runner's exit and
+    completion readback; this function cannot mark a run complete.
+    """
+    from .md08_f5n_r4g_reap import ParentExecution
+    from .md08_f5d_site import _root_pin
+    from . import md08_f5n_r4g_trace as trace
+    require(type(manager) is ParentExecution and set(manager.children)=={"runner","monitor","witness"},
+            "R4G_R11_PARENT_ROLE_SET")
+    manager.guard()
+    require(v.LAB_EXECUTION_READY and not d.LIVE_ENABLED and not ops.ENABLED
+            and not v.tx.TRANSITION_ENABLED,"R4G_R9_HANDOFF_OFF")
+    raw=v._read(v.MANIFEST,65536);pin=_root_pin(v.ANCHOR)
+    facts=v._guard_manifest(manifest,raw,pin,None)
+    end,wall=manager.mono_end,manager.wall_end
+    with lab.local_admin(manifest,raw,pin,facts,end-d.REAP_SECONDS,wall-d.REAP_SECONDS) as (admin,_,guard,_):
+        manager.guard()
+        publish(manifest,review,document,initial,manager.children,worker,monitor_pid,witness_pid,
+                admin,end-d.REAP_SECONDS,wall-d.REAP_SECONDS,proof,source)
+        guard()
+    manager.guard()
+    bound=trace.validation_binding(review,document,encode(proof))
+    scope=sup.Scope(manifest,review,end-d.REAP_SECONDS,wall-d.REAP_SECONDS)
+    owner=sup.LifecycleOwner(scope,{k:manager.children[k] for k in ("monitor","witness")})
+    owner.serve(lifecycle_listener)
+    from .md08_f5n_r4g_tail import serve
+    result=serve(owner,archive_listener,document,bound)
+    manager.guard()
     return result

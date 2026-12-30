@@ -20,11 +20,16 @@ from .md08_f5n_r4g_checker import _remaining, CleanupHold
 class Child:
     """A waitpid-owned PID, never a name, arbitrary external PID or group."""
     def __init__(self,pid):
+        tx.require(type(pid) is int and pid > 0, "R4G_R11_CHILD_PID")
         self.pid,self.status=pid,None
+        self.owner=os.getpid()
 
     def poll(self):
+        # Fork-inherited handles are not authority to wait or signal.
+        tx.require(os.getpid()==self.owner, "R4G_R11_CHILD_OWNER")
         if self.status is None:
             done,status=os.waitpid(self.pid,os.WNOHANG)
+            tx.require(done in (0,self.pid), "R4G_R11_WAITPID_IDENTITY")
             if done:self.status=os.waitstatus_to_exitcode(status)
         return self.status
 
@@ -261,10 +266,29 @@ def owned_acl_session(machine,phase,monitor):
                 verify_commit=lambda conn,program,guard:precommit(conn,phase,program,root,
                     machine.review,machine.review_sha,guard,machine.config_seal),record_fault=record_fault)
     channel,process=launch(child)
-    session=ACLSession(channel,process,machine.require_budget,bind_deadline=True)
-    session.acl_forward=phase=="forward"
-    trace.note("session_open",session)
+    # Ownership starts at fork return, not after session construction or
+    # trace registration. A failed constructor has no usable Session.close.
     primary=None
+    try:
+        session=ACLSession(channel,process,machine.require_budget,bind_deadline=True)
+        session.acl_forward=phase=="forward"
+        trace.note("session_open",session)
+    except BaseException as exc:
+        from .md08_f5n_r4g_reap import recover
+        machine.session_unreaped=True
+        errors=["LAB_SQL_BOOTSTRAP_ABSENCE_UNKNOWN"]
+        try:channel.close()
+        except Exception:errors.append("ACTOR_CHANNEL_CLOSE_UNKNOWN")
+        try:
+            # Even a successful waitpid cannot prove an unidentified DB
+            # session absent. Do not permit inverse after bootstrap failure.
+            reserve=d.FINAL_SECONDS+(d.INVERSE_SECONDS if phase=="forward" else 0)
+            failed=recover({"acl-"+phase:process},
+                    min(machine.budget.wall_end-reserve,ends[0]+d.HANDOFF_SECONDS,time.time()+d.REAP_SECONDS),
+                    min(machine.budget.monotonic_end-reserve,ends[1]+d.HANDOFF_SECONDS,time.monotonic()+d.REAP_SECONDS))
+            if failed:errors.append("ACTOR_REAP_UNKNOWN")
+        except Exception:errors.append("ACTOR_REAP_UNKNOWN")
+        raise CleanupHold(exc,errors) from None
     try:
         row=session.call({"op":"ready"}).fetchone()
         tx.require(type(row) is tuple and len(row)==3 and type(row[0]) is int and row[0]>0

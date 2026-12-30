@@ -419,3 +419,53 @@ lab OFF gates, historical PASS/HOLD evidence, or prohibition on
 automatic retry. No actual isolated PG17 execution, operational DB
 changes, images, KIS, token/approval issuance/consumption, activation,
 evidence overwrite/deletion, or merge.
+
+## R11 – earliest ownership, parent handoff and bootstrap failure containment
+
+**HOLD; partial integration, not closure of the fixed Provider.** R10's
+858 focused PASS and 2,612 hosted backend PASS are retained historical
+evidence. No actual PG17, operational transition or real timing measurement
+was performed in R11.
+
+- A validation-only launch parent scope now registers each successful fork
+  immediately, owns its exact channel and waitpid child, refuses duplicate
+  role launch, and recovers every acquired child within one absolute dual
+  clock cap. A child handle cannot accept a nonpositive PID or be used from
+  a fork-inherited non-owner instance. Invalid ownership sets cannot enter
+  the protected operation. Normal return requires actual normal child exit
+  and a nonexpired common cap.
+- Monitor acquisition is protected before reading Scope, lifecycle, control,
+  or peer identity. The post-handoff lifecycle entry protects both owned
+  children before constructing Scope. Constructor, trace-registration and
+  role-pin failures are covered, not only errors after normal setup.
+- The independent static launch authority check is factored and used by the
+  fixed build before its deliberate remaining-provider HOLD. The new parent
+  post-refresh handoff path requires an active parent with exactly the
+  runner, monitor and witness child handles; it owns its independent local
+  read-only DB observation, publishes the existing sealed handoff, closes
+  that observation, and joins lifecycle and strict tail processing. It does
+  not self-issue a launch authority, equate an ACK with an archive receipt,
+  or independently deem the runner complete.
+- ACL transport construction/trace bootstrap failure after fork now closes
+  the channel and attempts exact child recovery within the existing
+  phase/handoff and final/inverse reserves. Even if waitpid succeeds, an
+  unknown DB backend absence is marked unresolved, prohibits inverse, and
+  retains distinct primary/cleanup classifications.
+
+Offline tests use local fork/socketpair/waitpid and injected failures at the
+unavailable DB/control boundary. Neither the standalone parent/hand-off
+path nor a mocked DB operation is evidence of a complete real Provider.
+The existing R10 test assertions are unchanged. R11 focused regression:
+874 tests, 873 PASS, one preexisting sandbox AF_UNIX skip (15 new PASS).
+
+Remaining D01/D02/D03 are **not closed**: fixed run_validation does not yet
+launch all role processes under the new parent, fixed build still refuses
+to construct the concrete Machine/Boundary, phase checker/catalog/session
+originals are not connected end-to-end, and the complete real entrypoint
+with dynamic role startup, work and normal/failed process closure has not
+been demonstrated. In particular, UID1000 owner and separately networked
+peers need externally reviewed creation before the capability-zero
+loopback-only launcher; the launcher must not weaken these constraints.
+No claim of successful transition, inverse, complete archive, or production
+R7 timing is made. The gate remains OFF, all historical PASS/HOLD evidence
+is preserved, and no production approval or lab readiness is promoted.
