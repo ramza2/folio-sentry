@@ -72,7 +72,9 @@ def lab_lock_paths(root):
 def expected_session_catalog(manifest, review, *, final):
     scenario = manifest.get("scenario")
     require(scenario in v.SCENARIOS, "R4G_R12_CATALOG_UNKNOWN")
-    if not final:
+    # The timeout scenario is the independently proved aborted pre-COMMIT
+    # path (NO_ACL_MUTATION), not a committed ACL inverse.
+    if not final or scenario == "forward_timeout_inverse_verified":
         catalog = review.get("baseline_catalog")
     elif scenario == "forward_verified":
         catalog = review.get("installed_catalog")

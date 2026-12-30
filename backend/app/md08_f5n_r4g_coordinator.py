@@ -1106,6 +1106,25 @@ def recv_runner(channel, child, guard):
             ipc = None
 
 
+def retire_runner_channel(channel, child, reply):
+    """Stop pumping only a normally exited runner with its final frame consumed."""
+    state = PARENT_SUPERVISION.get()
+    require(state is not None and state.get("closed") is True
+            and state.get("runner_channel") is channel and state.get("child") is child
+            and child.poll() == 0, "R4G_R12_RUNNER_EXIT")
+    require(type(reply) is dict and set(reply) == {"digest"}
+            and ops.hex64(reply["digest"]), "R4G_R12_RUNNER_DIGEST")
+    # A trailing or partial frame, or an inherited live peer, is not EOF.
+    require(not _app_rx(channel) and not _rx_assembling(channel), "R4G_R12_RUNNER_IPC")
+    try:
+        tail = channel.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+    except (BlockingIOError, TimeoutError, socket.timeout):
+        require(False, "R4G_R12_RUNNER_IPC")
+    require(tail == b"", "R4G_R12_RUNNER_IPC")
+    state["runner_channel"] = None
+    return reply["digest"]
+
+
 def _connect_ro(manifest, end, wall_end):
     import psycopg
     remaining = check._remaining(end, wall_end)
@@ -1846,8 +1865,7 @@ def parent_run(value, raw, pin, facts, run_dir):
             PARENT_SUPERVISION.get()["closed"] = True
             require(wait_supervised(manager.children["runner"], guard()) == 0, "R4G_R12_RUNNER_EXIT")
             reply = recv_runner(runner_ch, launched, guard)
-            require(type(reply) is dict and ops.hex64(reply.get("digest")), "R4G_R12_RUNNER_DIGEST")
-            digest = reply["digest"]
+            digest = retire_runner_channel(runner_ch, launched, reply)
             require(wait_supervised(manager.children["monitor"], guard()) == 0
                     and wait_supervised(manager.children["witness"], guard()) == 0,
                     "R4G_R12_ROLE_EXIT")

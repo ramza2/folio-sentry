@@ -499,7 +499,8 @@ def _read_complete_archive(path, uid):
         os.close(fd)
 
 
-def _strict_records(candidate, records, *, review, document, bound, independent=False, validation_run_lock=False):
+def _strict_records(candidate, records, *, review, document, bound, independent=False,
+                    validation_run_lock=False, validation_role_pids=None):
     """No subset-archive acceptance; all records must be from one stable scan."""
     import json
     from . import md08_f5n_transition as n, md08_f5n_deadline as d, md08_f5n_prearm as p
@@ -647,7 +648,8 @@ def _strict_records(candidate, records, *, review, document, bound, independent=
         require(n.ACL_READY in records and records[n.ACL_COMMIT]==records[n.ACL_READY],
                 "R4G_ARCHIVE_ACL_COMMIT")
     if independent:
-        monitor_pid=verify_session_bundle(values["session-ledger-bundle.json"],candidate,values,review)
+        ledger_pid=verify_session_bundle(values["session-ledger-bundle.json"],candidate,values,review)
+        monitor_pid=_archive_monitor_pid(ledger_pid,validation_run_lock,validation_role_pids)
     if independent and scenario=="commit_uncertain_inverse_verified":
         verify_commit_observation(values["pg-commit-observation.json"], candidate, values[n.ACL_INTENT],
                                   values["forward.root-proof"], review, monitor_pid=monitor_pid)
@@ -854,13 +856,27 @@ def _audit_validation_records(records,pin,*,review,document,bound):
     # The core inventory is bound to the pre-terminal source records. The
     # outer inventory binds both additional terminal originals as well.
     core=_strict_records(candidate,original,review=review,document=document,bound=bound,independent=True,
-                         validation_run_lock=True)
+                         validation_run_lock=True,
+                         validation_role_pids=(observer_pid,monitor_pid,witness_pid))
     core_pin=ops.digest(encode({k:ops.digest(raw) for k,raw in core.items()}))
     result=_audit_phase_records(candidate,core,expected_pin=core_pin,review=review,
                                 document=document,bound=bound,validation=manifest)
     return {**result,"scope":"ISOLATED_VALIDATION_ARCHIVE_CONSISTENCY_ONLY",
             "bundle_sha256":pin,"candidate_sha256":ops.digest(encode(candidate)),
             "production_admission":"HOLD"}
+
+
+def _archive_monitor_pid(ledger_pid, validation, role_pids):
+    """Ledger absence belongs to the checker observer, COMMIT to the monitor."""
+    if not validation:
+        require(role_pids is None,"R4G_VALIDATION_ROLE_INVENTORY")
+        return ledger_pid  # historical non-validation archive contract
+    require(type(role_pids) is tuple and len(role_pids)==3
+            and all(type(pid) is int and pid>0 for pid in role_pids)
+            and len(set(role_pids))==3,"R4G_VALIDATION_ROLE_INVENTORY")
+    observer,monitor,_witness=role_pids
+    require(ledger_pid==observer,"R4G_VALIDATION_LEDGER_OBSERVER")
+    return monitor
 
 
 def _sealed_role_pids(manifest, review):

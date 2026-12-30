@@ -453,6 +453,9 @@ class R12R4(TestCase):
         }
         review = {**_review(), "cluster": CLUSTER}
         roles = trace._sealed_role_pids(_manifest(), review)
+        self.assertEqual(trace._archive_monitor_pid(roles[0], True, roles), roles[1])
+        with self.assertRaisesRegex(tx.Hold, "VALIDATION_LEDGER_OBSERVER"):
+            trace._archive_monitor_pid(roles[1], True, roles)
         trace._verify_session_closure(
             originals, _manifest(), review, *roles, {"entries": []})
         with self.assertRaisesRegex(tx.Hold, "SESSION_OBSERVER"):
@@ -600,6 +603,82 @@ class R12R4(TestCase):
             os.write(hold_w, b"x")
             os.close(hold_w)
             os.waitpid(pid, 0)
+
+
+class CloseoutConnections(TestCase):
+    def test_normal_runner_exit_consumed_before_monitor_wait(self):
+        from app import md08_f5n_r4g_reap as reap
+        with reap.ParentExecution(time.time()+8, time.monotonic()+8) as parent:
+            channel, child = parent.launch("runner", lambda sock: d._send(
+                sock, {"digest": RUN}, lambda: 1))
+            state = {"manager": parent, "child": child, "runner_channel": channel,
+                     "closed": True}
+            token = coord.PARENT_SUPERVISION.set(state)
+            try:
+                self.assertEqual(coord.wait_supervised(child, 2), 0)
+                reply = coord.recv_runner(channel, child, parent.guard)
+                self.assertEqual(coord.retire_runner_channel(channel, child, reply), RUN)
+                self.assertIsNone(state["runner_channel"])
+                self.assertGreater(coord.parent_guard(), 0)
+            finally:
+                coord.PARENT_SUPERVISION.reset(token)
+
+    def test_abnormal_or_unconsumed_runner_never_retired(self):
+        import socket
+        for kind in ("early", "live", "failed", "reply", "trailing", "partial", "peer"):
+            with self.subTest(kind=kind):
+                left, right = socket.socketpair()
+                child = SimpleNamespace(poll=lambda: None if kind=="live" else 1 if kind=="failed" else 0)
+                state = {"child": child, "runner_channel": left, "closed": kind!="early"}
+                token = coord.PARENT_SUPERVISION.set(state)
+                try:
+                    if kind=="trailing":
+                        right.sendall(b"x")
+                    if kind!="peer":
+                        right.close()
+                    if kind=="partial":
+                        coord._app_rx(left).extend(b"x")
+                    with self.assertRaises(tx.Hold):
+                        coord.retire_runner_channel(left, child,
+                            {"digest": "bad"} if kind=="reply" else {"digest": RUN})
+                    self.assertIs(state["runner_channel"], left)
+                finally:
+                    coord.PARENT_SUPERVISION.reset(token)
+                    left.close()
+                    right.close()
+
+    def test_timeout_final_observation_matches_baseline_not_inverse(self):
+        review = {**_review(), "installed_catalog": "b"*64, "rollback_catalog": "c"*64}
+        for scenario, expected in (("forward_verified", "b"*64),
+                                   ("forward_timeout_inverse_verified", CATALOG),
+                                   ("commit_uncertain_inverse_verified", "c"*64)):
+            manifest = {**_manifest(), "scenario": scenario}
+            self.assertEqual(machine.expected_session_catalog(manifest, review, final=False), CATALOG)
+            self.assertEqual(machine.expected_session_catalog(manifest, review, final=True), expected)
+            admin = _Admin(99, absent={42: True})
+            if scenario=="forward_timeout_inverse_verified":
+                self.assertEqual(machine.observe_owned_sessions(admin, manifest, review,
+                                    [42], lambda: 1, final=True)[2], CATALOG)
+            else:
+                with self.assertRaisesRegex(tx.Hold, "CATALOG_DRIFT"):
+                    machine.observe_owned_sessions(admin, manifest, review, [42], lambda: 1, final=True)
+
+    def test_commit_witness_uses_monitor_not_ledger_observer(self):
+        from app import md08_f5n_r4g_trace as trace
+        from test_md08f5n_r4gr2 import CommitWitness
+        fixture = CommitWitness()
+        fixture.setUp()
+        roles = (10, 9, 11)
+        pid = trace._archive_monitor_pid(10, True, roles)
+        trace.verify_commit_observation(fixture.observation, fixture.candidate, fixture.intent,
+                                       fixture.proof, fixture.review, monitor_pid=pid)
+        with self.assertRaisesRegex(tx.Hold, "PG_COMMIT_NOT_WITNESSED"):
+            trace.verify_commit_observation(fixture.observation, fixture.candidate, fixture.intent,
+                                           fixture.proof, fixture.review, monitor_pid=10)
+        for invalid in (None, (10, 10, 11), (10, 9, 0)):
+            with self.assertRaisesRegex(tx.Hold, "VALIDATION_ROLE_INVENTORY"):
+                trace._archive_monitor_pid(10, True, invalid)
+        self.assertEqual(trace._archive_monitor_pid(10, False, None), 10)
 
 
 class InverseSQLConnection(TestCase):
