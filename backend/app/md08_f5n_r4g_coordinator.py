@@ -80,8 +80,11 @@ def require_external_provision(manifest):
     for name in ("md06-schedule.json", "md06-last-KR.json", "md06-last-US.json"):
         require(_exists(refresh.SOURCE / name), "R4G_R12_MD06_SOURCE_MISSING")
     from .md08_f5n_r4g_machine import lab_lock_paths
-    for path in lab_lock_paths(v.ROOT / ("run-" + run)):
+    run_lock, *independent = lab_lock_paths(v.ROOT / ("run-" + run))
+    for path in independent:
         require(_exists(path), "R4G_R12_LOCK_MISSING")
+    require(_exists(run_lock), "R4G_R12_LOCK_MISSING")
+    v.verify_run_lock(v.ROOT / ("run-" + run))
     return True
 
 
@@ -100,6 +103,28 @@ def independent_source_digests(guard):
     return result
 
 
+def socket_sig(path, owner_pid):
+    info = path.lstat()
+    require(stat.S_ISSOCK(info.st_mode) and info.st_uid == os.geteuid()
+            and stat.S_IMODE(info.st_mode) == 0o600 and type(owner_pid) is int
+            and owner_pid > 0, "R4G_R12_SOCKET_IDENTITY")
+    return (info.st_dev, info.st_ino, info.st_uid, stat.S_IMODE(info.st_mode), owner_pid)
+
+
+def release_owned_unix(path, owned, owner_pid):
+    """Unlink only the socket this parent acquired. Unknown or replaced files stay."""
+    require(type(owner_pid) is int and os.getpid() == owner_pid, "R4G_R12_SOCKET_OWNER")
+    if owned is None:
+        return False
+    if not _exists(path):
+        return False
+    info = path.lstat()
+    current = (info.st_dev, info.st_ino, info.st_uid, stat.S_IMODE(info.st_mode), owner_pid)
+    require(stat.S_ISSOCK(info.st_mode) and current == tuple(owned), "R4G_R12_SOCKET_REPLACED")
+    path.unlink()
+    return True
+
+
 def _bind_unix(path):
     require(path.parent == sup.SOCKET_ROOT and path.parent.resolve(strict=True) == path.parent,
             "R4G_R12_SOCKET_ROOT")
@@ -112,6 +137,62 @@ def _bind_unix(path):
     os.chmod(path, 0o600)
     listener.listen(4)
     return listener
+
+
+def _forward_nested_ipc(ipc, pid, guard):
+    from .md08_f5n_independent import _DEADLINE_UPDATE, _PHASE_UPDATE
+    msg = d._recv(ipc, guard)
+    require(type(msg) is dict and msg.get("pid") == pid, "R4G_R12_NESTED_IPC")
+    if set(msg) == {"phase", "pid"}:
+        update = _PHASE_UPDATE.get()
+        require(update is not None, "R4G_PHASE_CHANNEL")
+        data = msg["phase"]
+        require(type(data) is list and len(data) == 3, "R4G_PHASE_CHANNEL")
+        update(data[0], data[1], data[2])
+        return
+    if set(msg) == {"deadline", "pid"}:
+        update = _DEADLINE_UPDATE.get()
+        require(update is not None, "R4G_DEADLINE_CHANNEL")
+        data = msg["deadline"]
+        require(type(data) is list and len(data) == 2, "R4G_DEADLINE_CHANNEL")
+        update(data[0], data[1])
+        return
+    require(False, "R4G_R12_NESTED_IPC")
+
+
+def _ipc_has_frame(sock):
+    """Readable AF_UNIX hangup is not a frame. Only a peeked payload is."""
+    try:
+        peeked = sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+    except BlockingIOError:
+        return False
+    return bool(peeked)
+
+
+def drain_nested_ipc(child, guard):
+    ipc = getattr(child, "ipc", None)
+    if ipc is None:
+        return
+    while True:
+        ready, _, _ = select.select([ipc], [], [], 0)
+        if not ready or not _ipc_has_frame(ipc):
+            return
+        _forward_nested_ipc(ipc, child.pid, guard)
+
+
+def recv_runner(channel, child, guard):
+    ipc = getattr(child, "ipc", None)
+    while True:
+        watch = [channel] + ([ipc] if ipc is not None else [])
+        ready, _, _ = select.select(watch, [], [], max(0.0, guard()))
+        require(bool(ready), "R4G_R12_RUNNER_IPC")
+        if ipc is not None and ipc in ready and _ipc_has_frame(ipc):
+            _forward_nested_ipc(ipc, child.pid, guard)
+            continue
+        if channel in ready:
+            return d._recv(channel, guard)
+        if ipc is not None and ipc in ready:
+            ipc = None
 
 
 def _connect_ro(manifest, end, wall_end):
@@ -183,10 +264,15 @@ def _checker_main(channel, manifest, end, wall_end):
     from .md08_f5n_r4g_sessions import Ledger
     from .md08_f5n_r4g_machine import lab_witness_state
     listener = None
+    owned = None
+    owner_pid = os.getpid()
     db = None
     channels = {}
+    primary = None
+    cleanup = []
     try:
         listener = _bind_unix(CHECKER_SOCKET)
+        owned = socket_sig(CHECKER_SOCKET, owner_pid)
         d._send(channel, {"ready": True, "pid": os.getpid()}, lambda: check._remaining(end, wall_end))
         ready_msg = d._recv(channel, lambda: check._remaining(end, wall_end))
         require(type(ready_msg) is dict and ready_msg.get("handoff") is True
@@ -335,28 +421,46 @@ def _checker_main(channel, manifest, end, wall_end):
                                "receipt": ops.digest(raw)}, left)
                 break
             raise Hold("R4G_R12_CHECKER_OP")
+    except BaseException as exc:
+        primary = exc
     finally:
         for sock in channels.values():
             try:
                 sock.close()
             except Exception:
-                pass
+                cleanup.append("SOCKET_CLOSE_UNKNOWN")
         if db is not None and not db.closed:
-            db.close()
+            try:
+                db.close()
+            except Exception:
+                cleanup.append("DB_CLOSE_UNKNOWN")
         if listener is not None:
-            listener.close()
+            try:
+                listener.close()
+            except Exception:
+                cleanup.append("SOCKET_CLOSE_UNKNOWN")
         try:
-            if _exists(CHECKER_SOCKET) and stat.S_ISSOCK(CHECKER_SOCKET.lstat().st_mode):
-                CHECKER_SOCKET.unlink()
+            release_owned_unix(CHECKER_SOCKET, owned, owner_pid)
         except Exception:
-            pass
+            cleanup.append("SOCKET_RELEASE_UNKNOWN")
+    if cleanup:
+        from .md08_f5n_r4g_checker import CleanupHold
+        raise CleanupHold(primary, cleanup)
+    if primary is not None:
+        raise primary
 
 
 def _witness_main(channel, manifest, end, wall_end):
     db = None
     listener = None
+    owned = None
+    owner_pid = os.getpid()
+    path = sup.socket_path("witness")
+    primary = None
+    cleanup = []
     try:
-        listener = _bind_unix(sup.socket_path("witness"))
+        listener = _bind_unix(path)
+        owned = socket_sig(path, owner_pid)
         db, seen = _connect_ro(manifest, end, wall_end)
         born = check._query(db, check.MONITOR_SQL, lambda: check._remaining(end, wall_end))[0]
         d._send(channel, {"backend_pid": seen["pid"], "born": born, "process": process_identity(os.getpid()),
@@ -367,17 +471,28 @@ def _witness_main(channel, manifest, end, wall_end):
                 "R4G_R12_WITNESS_HANDOFF")
         sup.serve_witness(manifest, msg["review"], listener, db, end, wall_end)
         db = None
+    except BaseException as exc:
+        primary = exc
     finally:
         if db is not None and not db.closed:
-            db.close()
+            try:
+                db.close()
+            except Exception:
+                cleanup.append("DB_CLOSE_UNKNOWN")
         if listener is not None:
-            listener.close()
-        path = sup.socket_path("witness")
+            try:
+                listener.close()
+            except Exception:
+                cleanup.append("SOCKET_CLOSE_UNKNOWN")
         try:
-            if _exists(path) and stat.S_ISSOCK(path.lstat().st_mode):
-                path.unlink()
+            release_owned_unix(path, owned, owner_pid)
         except Exception:
-            pass
+            cleanup.append("SOCKET_RELEASE_UNKNOWN")
+    if cleanup:
+        from .md08_f5n_r4g_checker import CleanupHold
+        raise CleanupHold(primary, cleanup)
+    if primary is not None:
+        raise primary
 
 
 def _monitor_worker_boot(channel, manifest, end, wall_end):
@@ -410,8 +525,14 @@ def _monitor_worker_boot(channel, manifest, end, wall_end):
 
 def _monitor_main(channel, manifest, end, wall_end):
     worker_channel = worker = listener = runner = result_parent = result_child = None
+    owned = None
+    owner_pid = os.getpid()
+    path = sup.socket_path("monitor")
+    primary = None
+    cleanup = []
     try:
-        listener = _bind_unix(sup.socket_path("monitor"))
+        listener = _bind_unix(path)
+        owned = socket_sig(path, owner_pid)
         worker_channel, worker = sql.launch(lambda ch: _monitor_worker_boot(ch, manifest, end, wall_end))
         info = d._recv(worker_channel, lambda: check._remaining(end, wall_end))
         require(type(info) is dict and type(info.get("backend_pid")) is int, "R4G_R12_MONITOR_BACKEND")
@@ -436,19 +557,34 @@ def _monitor_main(channel, manifest, end, wall_end):
         result_parent = None
         require(worker.wait(check._remaining(end, wall_end)) == 0, "R4G_R12_MONITOR_WORKER_EXIT")
         d._send(channel, {"monitor_done": True}, lambda: check._remaining(end, wall_end))
+    except BaseException as exc:
+        primary = exc
     finally:
         for sock in (worker_channel, listener, runner, result_parent, result_child):
             if sock is not None:
                 try:
                     sock.close()
                 except Exception:
-                    pass
-        path = sup.socket_path("monitor")
+                    cleanup.append("SOCKET_CLOSE_UNKNOWN")
+        if worker is not None:
+            try:
+                failed = reap.recover({"worker": worker}, time.time() + d.REAP_SECONDS,
+                                      time.monotonic() + d.REAP_SECONDS)
+                if failed or worker.poll() is None:
+                    cleanup.append("ACTOR_REAP_UNKNOWN")
+                elif worker.poll() != 0:
+                    cleanup.append("MONITOR_WORKER_NONZERO")
+            except Exception:
+                cleanup.append("ACTOR_REAP_UNKNOWN")
         try:
-            if _exists(path) and stat.S_ISSOCK(path.lstat().st_mode):
-                path.unlink()
+            release_owned_unix(path, owned, owner_pid)
         except Exception:
-            pass
+            cleanup.append("SOCKET_RELEASE_UNKNOWN")
+    if cleanup:
+        from .md08_f5n_r4g_checker import CleanupHold
+        raise CleanupHold(primary, cleanup)
+    if primary is not None:
+        raise primary
 
 
 def _runner_main(channel, value, raw, pin, facts, run_dir):
@@ -530,11 +666,18 @@ def parent_run(value, raw, pin, facts, run_dir):
     parent = process_identity(os.getpid())
     handoff.launch_authority(value, pin, parent)
     listeners = {}
+    owned = {}
+    owner_pid = os.getpid()
     checker = checker_channel = None
     manager = reap.ParentExecution(wall_end, mono_end)
+    cleanup_errors = []
+    primary = None
+    digest = None
     try:
         for role in ("lifecycle", "archive"):
-            listeners[role] = _bind_unix(sup.socket_path(role))
+            path = sup.socket_path(role)
+            listeners[role] = _bind_unix(path)
+            owned[role] = socket_sig(path, owner_pid)
         checker_channel, checker = sql.launch(
             lambda ch: _checker_main(ch, value, mono_end, wall_end))
         ready_msg = d._recv(checker_channel, lambda: check._remaining(mono_end, wall_end))
@@ -542,15 +685,17 @@ def parent_run(value, raw, pin, facts, run_dir):
         with manager:
             def runner(ch):
                 _runner_main(ch, value, raw, pin, facts, run_dir)
-            runner_ch, _runner = manager.launch("runner", runner)
+            runner_ch, launched = manager.launch("runner", runner)
             manager.launch("witness", lambda ch: _witness_main(ch, value, mono_end, wall_end))
             manager.launch("monitor", lambda ch: _monitor_main(ch, value, mono_end, wall_end))
-            witness_info = d._recv(manager._channels["witness"], manager.guard)
-            monitor_info = d._recv(manager._channels["monitor"], manager.guard)
-            material = d._recv(runner_ch, manager.guard)
+            def guard():
+                drain_nested_ipc(launched, manager.guard)
+                return manager.guard()
+            witness_info = d._recv(manager._channels["witness"], guard)
+            monitor_info = d._recv(manager._channels["monitor"], guard)
+            material = recv_runner(runner_ch, launched, guard)
             require(type(material) is dict and material.get("op") == "refresh"
                     and type(material.get("source")) is str, "R4G_R12_REFRESH_HANDSHAKE")
-            guard = manager.guard
             live = independent_source_digests(guard)
             source = material["source"].encode()
             parsed = json.loads(source)
@@ -574,22 +719,23 @@ def parent_run(value, raw, pin, facts, run_dir):
             bound = trace.validation_binding(review, document, encode(proof))
             runner_id = process_identity(manager.children["runner"].pid)
             d._send(checker_channel, {"handoff": True, "review": review, "document": document,
-                                      "bound": bound, "runner": runner_id}, manager.guard)
+                                      "bound": bound, "runner": runner_id}, guard)
             for role in ("witness", "monitor"):
-                d._send(manager._channels[role], {"handoff": True, "review": review}, manager.guard)
+                d._send(manager._channels[role], {"handoff": True, "review": review}, guard)
             d._send(runner_ch, {"handoff": True, "review": review, "document": document,
-                                "bound": bound, "checker_pid": checker.pid}, manager.guard)
+                                "bound": bound, "checker_pid": checker.pid}, guard)
             scope = sup.Scope(value, review, mono_end - d.REAP_SECONDS, wall_end - d.REAP_SECONDS)
             lifecycle = sup.LifecycleOwner(scope, {k: manager.children[k] for k in ("monitor", "witness")})
             lifecycle.serve(listeners["lifecycle"])
             from .md08_f5n_r4g_tail import serve
             serve(lifecycle, listeners["archive"], document, bound)
-            require(manager.children["runner"].wait(manager.guard()) == 0, "R4G_R12_RUNNER_EXIT")
-            reply = d._recv(runner_ch, manager.guard)
+            drain_nested_ipc(launched, guard)
+            require(manager.children["runner"].wait(guard()) == 0, "R4G_R12_RUNNER_EXIT")
+            reply = recv_runner(runner_ch, launched, guard)
             require(type(reply) is dict and ops.hex64(reply.get("digest")), "R4G_R12_RUNNER_DIGEST")
             digest = reply["digest"]
-            require(manager.children["monitor"].wait(manager.guard()) == 0
-                    and manager.children["witness"].wait(manager.guard()) == 0,
+            require(manager.children["monitor"].wait(guard()) == 0
+                    and manager.children["witness"].wait(guard()) == 0,
                     "R4G_R12_ROLE_EXIT")
         require(checker.wait(min(wall_end - time.time(), mono_end - time.monotonic())) == 0,
                 "R4G_R12_CHECKER_EXIT")
@@ -599,27 +745,37 @@ def parent_run(value, raw, pin, facts, run_dir):
                 and complete == encode({"purpose": v.PURPOSE, "run": value["run"],
                                         "capture_sha": digest, "production_admission": "HOLD"}),
                 "R4G_R12_READBACK")
-        return digest
-    except BaseException:
+    except BaseException as exc:
+        primary = exc
         if checker is not None:
             try:
-                reap.recover({"checker": checker}, min(wall_end, time.time() + d.REAP_SECONDS),
-                             min(mono_end, time.monotonic() + d.REAP_SECONDS))
+                failed = reap.recover({"checker": checker}, min(wall_end, time.time() + d.REAP_SECONDS),
+                                      min(mono_end, time.monotonic() + d.REAP_SECONDS))
+                if failed or checker.poll() is None:
+                    cleanup_errors.append("ACTOR_REAP_UNKNOWN")
+                elif checker.poll() != 0:
+                    cleanup_errors.append("CHECKER_EXIT_NONZERO")
             except Exception:
-                pass
-        raise
+                cleanup_errors.append("ACTOR_REAP_UNKNOWN")
     finally:
         if checker_channel is not None:
-            checker_channel.close()
+            try:
+                checker_channel.close()
+            except Exception:
+                cleanup_errors.append("SOCKET_CLOSE_UNKNOWN")
         for listener in listeners.values():
             try:
                 listener.close()
             except Exception:
-                pass
+                cleanup_errors.append("SOCKET_CLOSE_UNKNOWN")
         for role in ("lifecycle", "archive"):
-            path = sup.socket_path(role)
             try:
-                if _exists(path) and stat.S_ISSOCK(path.lstat().st_mode):
-                    path.unlink()
+                release_owned_unix(sup.socket_path(role), owned.get(role), owner_pid)
             except Exception:
-                pass
+                cleanup_errors.append("SOCKET_RELEASE_UNKNOWN")
+    if cleanup_errors:
+        from .md08_f5n_r4g_checker import CleanupHold
+        raise CleanupHold(primary, cleanup_errors)
+    if primary is not None:
+        raise primary
+    return digest

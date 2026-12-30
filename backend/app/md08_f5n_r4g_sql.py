@@ -23,6 +23,7 @@ class Child:
         tx.require(type(pid) is int and pid > 0, "R4G_R11_CHILD_PID")
         self.pid,self.status=pid,None
         self.owner=os.getpid()
+        self.ipc=None
 
     def poll(self):
         # Fork-inherited handles are not authority to wait or signal.
@@ -47,32 +48,87 @@ class Child:
             time.sleep(min(.005,max(0.,end-time.monotonic())))
 
 
-def launch(work):
+def _fd_id(sock):
+    info=os.fstat(sock.fileno())
+    return (info.st_dev,info.st_ino)
+
+
+def _clear_inherited_updates():
+    from .md08_f5n_independent import _DEADLINE_UPDATE, _PHASE_UPDATE
+    _PHASE_UPDATE.set(None)
+    _DEADLINE_UPDATE.set(None)
+
+
+def _install_nested_updates(sock, identity):
+    from . import md08_f5n_deadline as deadline
+    from .md08_f5n_independent import _DEADLINE_UPDATE, _PHASE_UPDATE
+    from .md08_f5n_r4g_checker import _remaining
+    tx.require(_fd_id(sock)==identity,"R4G_R12_NESTED_IPC")
+    def left():
+        from .md08_f5n_r4g_completion import WINDOW
+        value=WINDOW.get()
+        if value is None:
+            return 1
+        return _remaining(value[1], value[0])
+    def phase_update(phase, wall, mono):
+        deadline._send(sock, {"phase":[phase, wall, mono], "pid": os.getpid()}, left)
+    def deadline_update(wall, mono):
+        deadline._send(sock, {"deadline":[wall, mono], "pid": os.getpid()}, left)
+    _PHASE_UPDATE.set(phase_update)
+    _DEADLINE_UPDATE.set(deadline_update)
+
+
+def launch(work, *, nested_ipc=False):
     import ctypes
     import threading
     tx.require(threading.active_count()==1,"R4G_LAB_SQL_THREADS")
     parent,child=socket.socketpair()
+    ipc_parent=ipc_child=None
+    ipc_id=None
+    if nested_ipc:
+        from .md08_f5n_independent import _DEADLINE_UPDATE, _PHASE_UPDATE
+        tx.require(_PHASE_UPDATE.get() is not None or _DEADLINE_UPDATE.get() is not None,
+                   "R4G_R12_NESTED_IPC")
+        ipc_parent,ipc_child=socket.socketpair()
+        ipc_id=_fd_id(ipc_child)
     owner=os.getpid()
-    try:pid=os.fork()
+    try:
+        pid=os.fork()
     except BaseException:
-        parent.close();child.close();raise
+        parent.close();child.close()
+        if ipc_parent is not None:
+            ipc_parent.close();ipc_child.close()
+        raise
     if pid==0:
         try:
             parent.close()
+            if ipc_parent is not None:
+                ipc_parent.close()
             libc=ctypes.CDLL(None,use_errno=True)
             tx.require(libc.prctl(1,signal.SIGKILL,0,0,0)==0 and os.getppid()==owner,
                        "R4G_LAB_SQL_PARENT")
+            keep={child.fileno()}
+            if ipc_child is not None:
+                keep.add(ipc_child.fileno())
             for value in os.listdir("/proc/self/fd"):
                 fd=int(value)
-                if fd>2 and fd!=child.fileno():
+                if fd>2 and fd not in keep:
                     try:os.close(fd)
                     except OSError:pass
+            if ipc_child is not None:
+                _install_nested_updates(ipc_child, ipc_id)
+            else:
+                _clear_inherited_updates()
             work(child)
         except BaseException:
             child.close();os._exit(1)
         child.close();os._exit(0)
     child.close()
-    return parent,Child(pid)
+    if ipc_child is not None:
+        ipc_child.close()
+    owned=Child(pid)
+    owned.ipc=ipc_parent
+    return parent,owned
 
 
 class ACLSession(d.Session):

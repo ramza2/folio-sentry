@@ -101,10 +101,12 @@ class ParentExecution:
 
     def launch(self,role,work):
         from .md08_f5n_r4g_sql import launch
+        from .md08_f5n_independent import _DEADLINE_UPDATE, _PHASE_UPDATE
         self.guard()
         require(type(role) is str and bool(role) and role not in self._children,
                 "R4G_R11_PARENT_ROLE_REPLAY")
-        channel,child=launch(work)
+        nested=role=="runner" and (_PHASE_UPDATE.get() is not None or _DEADLINE_UPDATE.get() is not None)
+        channel,child=launch(work, nested_ipc=nested)
         # First operation after fork return: transfer ownership. Even a
         # validation/phase/IPC failure hereafter unwinds all acquired roles.
         self._children[role]=child
@@ -139,6 +141,14 @@ class ParentExecution:
         for channel in self._channels.values():
             try:channel.close()
             except Exception:errors.append("ACTOR_CHANNEL_CLOSE_UNKNOWN")
+        for child in self._children.values():
+            ipc=getattr(child,"ipc",None)
+            if ipc is None:continue
+            try:
+                ipc.close()
+            except Exception:
+                errors.append("ACTOR_CHANNEL_CLOSE_UNKNOWN")
+            child.ipc=None
         if failure is not None and self._children:
             try:
                 failed=recover(self._children,min(self.wall_end,time.time()+d.REAP_SECONDS),

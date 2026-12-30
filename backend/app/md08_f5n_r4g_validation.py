@@ -374,6 +374,44 @@ def _prior_complete(prior):
 
 
 
+def acquire_run_lock(run_dir):
+    """Create the new run-owned lock after exclusive reservation.
+
+    Independent MD06/shared locks stay pre-provisioned and are never created
+    here. Replay or identity drift is HOLD. The lock file is retained.
+    """
+    require(run_dir.resolve(strict=True)==run_dir,"R4G_VALIDATION_PATH")
+    ops.private(run_dir.lstat(),True)
+    path=run_dir/ops.LOCK
+    fd=os.open(path,os.O_RDWR|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
+    try:
+        info=os.fstat(fd)
+        ops.private(info)
+        require(os.path.samestat(info,path.lstat()) and path.resolve(strict=True)==path
+                and stat.S_IMODE(info.st_mode)==0o600 and info.st_nlink==1,
+                "R4G_R12_LOCK_IDENTITY")
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        identity=(info.st_dev,info.st_ino,info.st_uid,stat.S_IMODE(info.st_mode),info.st_nlink)
+        os.fsync(fd)
+        return identity
+    finally:
+        os.close(fd)
+
+
+def verify_run_lock(run_dir, identity=None):
+    path=run_dir/ops.LOCK
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+    try:
+        n._same_file(path,fd)
+        info=os.fstat(fd)
+        seen=(info.st_dev,info.st_ino,info.st_uid,stat.S_IMODE(info.st_mode),info.st_nlink)
+        require(seen[3]==0o600 and seen[4]==1 and (identity is None or seen==identity),
+                "R4G_R12_LOCK_DRIFT")
+        return seen
+    finally:
+        os.close(fd)
+
+
 def _reserved_validation(value,raw,pin,facts,expires,mono_end):
     from .md08_f5n_independent import root_parents
     from .md08_f5n_r4g_checker import _remaining
@@ -396,8 +434,10 @@ def _reserved_validation(value,raw,pin,facts,expires,mono_end):
         run_dir=ROOT/("run-"+value["run"])
         run_dir.mkdir(mode=0o700)
         ops.sync(ROOT)
+        lock_id=acquire_run_lock(run_dir)
         ops.once(run_dir/"validation-reservation.json",encode({"purpose":PURPOSE,
                   "run":value["run"],"source":pin,"production_admission":"HOLD"}))
+        verify_run_lock(run_dir,lock_id)
         try:
             guard()
             ops.once(run_dir/"validation-manifest.json",raw)

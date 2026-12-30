@@ -332,7 +332,9 @@ def build(run_dir,socket,value,clock):
     from .md08_f5d_site import _root_pin
     from .md08_f5n_r4g_handoff import launch_authority
     try:
-        launch_authority(value,_root_pin(v.ANCHOR),process_identity(os.getppid()))
+        parent=process_identity(os.getppid())
+        launch_authority(value,_root_pin(v.ANCHOR),parent)
+        require(parent==process_identity(os.getppid()),"R4G_R12_LAUNCH_PARENT_DRIFT")
     except FileNotFoundError:
         require(False,"R4G_R12_LAUNCH_AUTHORITY_MISSING")
     from .md08_f5n_r4g_coordinator import runner_channel, independent_source_digests
@@ -362,16 +364,41 @@ def build(run_dir,socket,value,clock):
     require(reply.get("bound")==bound,"R4G_R12_BOUND")
     catalog=v._read(v.ROOT/("catalog-evidence-"+value["run"]+".json"),65536)
     require(ops.digest(catalog)==material["document"]["catalog_evidence"],"R4G_R12_CATALOG_PIN")
-    checker=connect_lab_checker(bound,mono,wall)
-    monitor=BoundedMonitorClient.connect_lab(value,material["review"],mono,wall)
-    owner_client=Client(value,material["review"],mono,wall)
-    admin_cm=local_admin(value,raw,pin,facts,mono,wall)
-    admin,seen,_,_=admin_cm.__enter__()
-    require(seen["generation"]==material["review"]["sql_generation"],"R4G_LAB_SQL_GENERATION")
-    machine=LabMachine(value,raw,pin,facts,material["review"],material["document"],bound,checker)
-    boundary=LabBoundary(machine,monitor,owner_client,admin)
-    return LabHandle(machine,boundary,material,material["initial"],catalog,material["receipt"],
-                     owner_client,monitor,admin_cm)
+    checker=monitor=owner_client=admin_cm=None
+    entered=False
+    try:
+        checker=connect_lab_checker(bound,mono,wall)
+        monitor=BoundedMonitorClient.connect_lab(value,material["review"],mono,wall)
+        owner_client=Client(value,material["review"],mono,wall)
+        admin_cm=local_admin(value,raw,pin,facts,mono,wall)
+        admin,seen,_,_=admin_cm.__enter__()
+        entered=True
+        require(seen["generation"]==material["review"]["sql_generation"],"R4G_LAB_SQL_GENERATION")
+        machine=LabMachine(value,raw,pin,facts,material["review"],material["document"],bound,checker)
+        boundary=LabBoundary(machine,monitor,owner_client,admin)
+        handle=LabHandle(machine,boundary,material,material["initial"],catalog,material["receipt"],
+                         owner_client,monitor,admin_cm)
+        handle.bind_admin_identity(seen)
+        entered=False
+        return handle
+    except BaseException as primary:
+        cleanup=[]
+        if entered and admin_cm is not None:
+            try:
+                admin_cm.__exit__(None,None,None)
+            except Exception:
+                cleanup.append("LAB_ADMIN_CLOSE_UNKNOWN")
+        for client in (owner_client, monitor, checker):
+            closer=getattr(client, "close", None)
+            if closer is not None:
+                try:
+                    closer()
+                except Exception:
+                    cleanup.append("LAB_CLOSE_UNKNOWN")
+        if cleanup:
+            from .md08_f5n_r4g_checker import CleanupHold
+            raise CleanupHold(primary, cleanup) from None
+        raise
 
 
 def verify_initial_binding(manifest,initial,review,document):

@@ -34,6 +34,31 @@ def lab_lock_paths(root):
     return (root / ops.LOCK, refresh.LOCKS / ops.LOCK, refresh.SHARED / "md06-collector.lock")
 
 
+def observe_owned_sessions(admin, manifest, review, pids, guard):
+    """Independent admin observation of cluster/generation/catalog and PID absence.
+
+    A missing driver identity, catalog mismatch, or unknown absence row is HOLD.
+    Presence of any owned session returns False; it is never inferred from a flag.
+    """
+    require(type(pids) is list and pids and all(type(pid) is int and pid > 0 for pid in pids),
+            "R4G_R12_SESSION_UNKNOWN")
+    seen = lab.identity(admin, manifest, guard)
+    require(seen["cluster"] == manifest["cluster"]
+            and seen["generation"] == review["sql_generation"], "R4G_R12_SESSION_IDENTITY")
+    catalog = n.catalog_pin(admin)
+    require(catalog in {review.get("baseline_catalog"), review.get("installed_catalog"),
+                        review.get("rollback_catalog")}, "R4G_R12_CATALOG_DRIFT")
+    absent = True
+    for pid in sorted(set(pids)):
+        row = admin.execute(check.ABSENT_SQL, (pid,)).fetchone()
+        require(row in ((True,), (False,)), "R4G_R12_SESSION_UNKNOWN")
+        if row != (True,):
+            absent = False
+    guard()
+    require(lab.identity(admin, manifest, guard) == seen, "R4G_R12_SESSION_DRIFT")
+    return absent, seen, catalog
+
+
 def lab_witness_state(manifest, review, document, bound, runner, checker, phase):
     """Independently recomputable lab phase witness. Never uses production
     attempt format, UID1000 locks, or production timing/refresh anchors.
@@ -407,12 +432,39 @@ class LabHandle:
         self._monitor = monitor
         self._admin_cm = admin_cm
         self._closed = False
+        self._admin_seen = None
+
+    def bind_admin_identity(self, seen):
+        require(type(seen) is dict and set(seen) == {"cluster", "pid", "generation"}
+                and seen["cluster"] == self.machine.manifest["cluster"]
+                and seen["generation"] == self.machine.review["sql_generation"]
+                and type(seen["pid"]) is int and seen["pid"] > 0, "R4G_R12_ADMIN_IDENTITY")
+        self._admin_seen = dict(seen)
+        self.machine.admin_pid = seen["pid"]
 
     def initial_state_sha(self):
-        return self.machine.manifest["initial_state_sha"]
+        raw = v._read(v.ROOT / ("initial-state-" + self.machine.manifest["run"] + ".json"), 65536)
+        digest = ops.digest(raw)
+        require(digest == self.machine.manifest["initial_state_sha"], "R4G_R12_INITIAL_STATE")
+        initial = json.loads(raw)
+        require(encode(initial) == raw and initial.get("run") == self.machine.manifest["run"]
+                and initial.get("production_admission") == "HOLD", "R4G_R12_INITIAL_STATE")
+        return digest
 
     def cluster(self):
-        return self.machine.manifest["cluster"]
+        require(not self._closed and self._admin_seen is not None, "R4G_R12_CLUSTER_UNKNOWN")
+        admin = getattr(self.boundary, "admin", None)
+        require(admin is not None, "R4G_R12_CLUSTER_UNKNOWN")
+        seen = lab.identity(admin, self.machine.manifest, self.machine.scope_guard)
+        require(seen == self._admin_seen and seen["cluster"] == self.machine.manifest["cluster"]
+                and seen["generation"] == self.machine.review["sql_generation"],
+                "R4G_R12_CLUSTER_DRIFT")
+        catalog = n.catalog_pin(admin)
+        require(catalog in {self.machine.review.get("baseline_catalog"),
+                            self.machine.review.get("installed_catalog"),
+                            self.machine.review.get("rollback_catalog")},
+                "R4G_R12_CATALOG_DRIFT")
+        return seen["cluster"]
 
     def capture_commit(self, wall, mono):
         self.machine.acl.capture_commit(wall, mono)
@@ -425,8 +477,44 @@ class LabHandle:
         require(snapshot_digest(snapshot) == self.machine.review["projection"], "R4G_VALIDATION_HISTORY")
         return True
 
+    def _owned_session_pids(self):
+        require(self._admin_seen is not None, "R4G_R12_SESSION_UNKNOWN")
+        pids = [self._admin_seen["pid"]]
+        monitor = getattr(self._monitor, "info", None)
+        backend = getattr(monitor, "backend_pid", None)
+        if type(backend) is int and backend > 0:
+            pids.append(backend)
+        require(all(type(pid) is int and pid > 0 for pid in pids), "R4G_R12_SESSION_UNKNOWN")
+        return pids
+
     def residual_sessions_absent(self):
-        return self.machine.session_unreaped is not True
+        """Independent observer/admin re-reads cluster, generation, catalog and
+        recorded runner/admin backend absence. A flag or manifest echo is never
+        proof. Unknown identity, catalog or absence is HOLD.
+        """
+        require(self.machine.session_unreaped is not True, "R4G_R12_SESSION_UNREAPED")
+        require(self._admin_seen is not None, "R4G_R12_SESSION_UNKNOWN")
+        pids = self._owned_session_pids()
+        admin = None if self._closed else getattr(self.boundary, "admin", None)
+        observer = None
+        try:
+            if admin is None:
+                from .md08_f5n_r4g_completion import window
+                from .md08_f5n_r4g_coordinator import _connect_ro
+                wall, mono = window()
+                observer, seen = _connect_ro(self.machine.manifest, mono, wall)
+                require(seen["cluster"] == self._admin_seen["cluster"]
+                        and seen["generation"] == self._admin_seen["generation"],
+                        "R4G_R12_SESSION_IDENTITY")
+                admin = observer
+            absent, seen, _catalog = observe_owned_sessions(
+                admin, self.machine.manifest, self.machine.review, pids, self.machine.scope_guard)
+            if observer is None:
+                require(seen == self._admin_seen, "R4G_R12_SESSION_DRIFT")
+            return absent is True
+        finally:
+            if observer is not None:
+                observer.close()
 
     def finalize(self, outcome):
         from .md08_f5n_r4g_supervisor import finish_lifecycle
