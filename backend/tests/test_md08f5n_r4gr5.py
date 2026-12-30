@@ -16,7 +16,9 @@ from app import md08_f5n_r4g_observer as observer, md08_f5n_r4g_terminal as term
 from app import md08_f5d_ops as ops
 from app.md08_f5d_evidence import encode
 from app.md08_f5n_authority import validate_process_identity
+from app import md08_f5n_r4g_machine as machine
 import test_md08f5n_r4gr4 as r4
+import test_md08f5n_r4gr12_r4 as r12
 
 HEX="a"*64
 BOOT="12345678-1234-1234-1234-123456789abc"
@@ -292,22 +294,36 @@ class ObserverAndArchive(TestCase):
                 self.assertTrue(client.matches(val))
                 replacement=root/"other";replacement.write_bytes(raw);os.replace(replacement,file)
                 self.assertFalse(client.matches(val))
+    def _live_session_originals(self):
+        helper=r12.R12R4(methodName="test_clean_publish_and_readback")
+        helper.setUp()
+        self.addCleanup(helper.doCleanups)
+        _root,_ledger,observer,_published=helper._clean()
+        machine.publish_session_originals(r12._manifest(),observer)
+        return {
+            "session-final.json":(observer/"session-final.json").read_bytes(),
+            "session-originals.json":(observer/"session-originals.json").read_bytes(),
+        }
     def test_copied_terminal_witness_not_original(self):
+        originals=self._live_session_originals()
         candidate={"scenario":"forward_verified"}
         raw={"validation-capture.json":encode({"candidate":candidate})}
         names={"fault.json","session-ledger-bundle.json","terminal.root-receipt","terminal.witness-review.json",
                "forward.root-proof","forward.root-proof-attempt","forward.root-witness","forward.root-catalog","forward.root-catalog-attempt"}
         independent={name:b"x" for name in names}
+        independent.update(originals)
         with patch.object(archive.trace,"_read_complete_archive",side_effect=[(raw,HEX),(independent,HEX)]),patch.object(v,"_read",return_value=b"real"),patch.object(archive.site,"_root_pin",return_value=ops.digest(b"real")):
             with self.assertRaisesRegex(tx.Hold,"WITNESS_ORIGINAL_PIN"):
                 archive._sources(HEX,{"source_sha":HEX,"independent_sha":HEX})
     def test_copied_ledger_not_original(self):
         from app import md08_f5n_r4g_sessions as sessions
+        originals=self._live_session_originals()
         candidate={"scenario":"forward_verified"}
         raw={"validation-capture.json":encode({"candidate":candidate})}
         names={"fault.json","session-ledger-bundle.json","terminal.root-receipt","terminal.witness-review.json",
                "forward.root-proof","forward.root-proof-attempt","forward.root-witness","forward.root-catalog","forward.root-catalog-attempt"}
         independent={name:b"{}" for name in names}
+        independent.update(originals)
         with patch.object(archive.trace,"_read_complete_archive",side_effect=[(raw,HEX),(independent,HEX)]),patch.object(v,"_read",return_value=b"{}"),patch.object(archive.site,"_root_pin",return_value=ops.digest(b"{}")),patch.object(sessions,"read_validation_bundle",return_value={"actual":"original"}):
             with self.assertRaisesRegex(tx.Hold,"ORIGINAL_LEDGER_DRIFT"):
                 archive._sources(HEX,{"source_sha":HEX,"independent_sha":HEX,"review":{}})

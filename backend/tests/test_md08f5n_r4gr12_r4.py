@@ -388,26 +388,26 @@ class R12R4(TestCase):
         with patch.object(v, "ROOT", root):
             with self.assertRaisesRegex(tx.Hold, "SESSION_UNKNOWN"):
                 machine.require_live_session_originals(RUN, {})
-            _root, ledger, observer, published = self._clean()
-            inventory = machine.publish_session_originals(_manifest(), observer)
-            originals = {
-                "session-final.json": (observer / "session-final.json").read_bytes(),
-                "session-originals.json": (observer / "session-originals.json").read_bytes(),
-            }
-            self.assertEqual(machine.require_live_session_originals(RUN, originals)["run"], RUN)
-            standalone = {"session-final.json": originals["session-final.json"]}
-            with self.assertRaisesRegex(tx.Hold, "SESSION_UNKNOWN|SESSION_SEAL_DRIFT"):
-                machine.require_live_session_originals(RUN, standalone)
-            (ledger / "session-registry.json").unlink()
-            with self.assertRaisesRegex(tx.Hold, "SESSION_UNKNOWN"):
-                machine.require_live_session_originals(RUN, originals)
-            source = Path(archive.__file__).read_text()
-            self.assertIn("require_live_session_originals", source)
-            prior = source.split("def verify_prior_archive", 1)[1]
-            self.assertIn("_sources", prior)
-            self.assertEqual(inventory["session_final_digest"], published["digest"])
-            source = Path(archive.__file__).read_text()
-            self.assertIn("require_live_session_originals", source)
+        _root, ledger, observer, published = self._clean()
+        inventory = machine.publish_session_originals(_manifest(), observer)
+        originals = {
+            "session-final.json": (observer / "session-final.json").read_bytes(),
+            "session-originals.json": (observer / "session-originals.json").read_bytes(),
+        }
+        self.assertEqual(machine.require_live_session_originals(RUN, originals)["run"], RUN)
+        standalone = {"session-final.json": originals["session-final.json"]}
+        with self.assertRaisesRegex(tx.Hold, "SESSION_UNKNOWN|SESSION_SEAL_DRIFT"):
+            machine.require_live_session_originals(RUN, standalone)
+        (ledger / "session-registry.json").unlink()
+        with self.assertRaisesRegex(tx.Hold, "SESSION_UNKNOWN"):
+            machine.require_live_session_originals(RUN, originals)
+        source = Path(archive.__file__).read_text()
+        self.assertIn("require_live_session_originals", source)
+        prior = source.split("def verify_prior_archive", 1)[1]
+        self.assertIn("_sources", prior)
+        self.assertEqual(inventory["session_final_digest"], published["digest"])
+        source = Path(archive.__file__).read_text()
+        self.assertIn("require_live_session_originals", source)
 
     def test_marker_without_session_originals_is_not_legacy(self):
         root = _private_dir()
