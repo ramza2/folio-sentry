@@ -6,8 +6,10 @@ Checker subclass that does not read production anchors or UID1000 locks.
 No approval, production path, reconnect or retry.
 """
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 import json
+import math
 import os
 import socket
 import stat
@@ -28,7 +30,14 @@ from .md08_c4b_oneshot import load_linked_ops_snapshot, snapshot_digest
 HBA = Path(lab.CONFIG) / "pg_hba.conf"
 TLS = Path(lab.CONFIG) / "md08-tls.conf"
 CHECKER_SOCKET = Path("/run/f5n-r4g-validation/ipc/checker.sock")
-SESSION_ROLES = ("admin", "monitor", "checker", "witness", "acl", "parent_admin", "observer")
+SESSION_ROLES = ("admin", "monitor", "checker", "witness", "acl", "peer",
+                 "parent_admin", "observer")
+HANDOFF_SESSION_ROLES = ("admin", "monitor", "checker", "witness", "peer",
+                         "parent_admin", "observer")
+SESSION_RECORD_FIELDS = ("role", "pid", "backend_start", "cluster", "generation",
+                         "owner_process")
+SESSION_SEAL = ContextVar("r4g_r12_session_seal", default=None)
+SESSION_REGISTRY = ContextVar("r4g_r12_session_registry", default=None)
 
 
 def lab_lock_paths(root):
@@ -48,26 +57,185 @@ def expected_session_catalog(manifest, review, *, final):
     return catalog
 
 
-def load_session_inventory(manifest):
-    """Independent durable role/ledger inventory. Unknown or incomplete is HOLD."""
-    root = v.ROOT / ("observer-ledgers-" + manifest["run"])
+def session_ledger(run):
+    require(ops.hex64(run), "R4G_R12_RUN")
+    return v.ROOT / ("observer-ledgers-" + run)
+
+
+def _session_sig(path):
+    from .md08_f5n_prearm import _sig
+    require(path.is_file() and not path.is_symlink(), "R4G_R12_SESSION_UNKNOWN")
+    return _sig(path.lstat())
+
+
+def _validate_session_record(role, record, *, cluster=None, generation=None):
+    require(type(record) is dict and set(record) == set(SESSION_RECORD_FIELDS)
+            and record["role"] == role and type(record["pid"]) is int and record["pid"] > 0
+            and type(record["backend_start"]) in (int, float)
+            and math.isfinite(record["backend_start"]) and record["backend_start"] > 0
+            and type(record["cluster"]) is str and bool(record["cluster"])
+            and ops.hex64(record["generation"])
+            and type(record["owner_process"]) is int and record["owner_process"] > 0,
+            "R4G_R12_SESSION_UNKNOWN")
+    if cluster is not None:
+        require(record["cluster"] == cluster, "R4G_R12_SESSION_IDENTITY")
+    if generation is not None:
+        require(record["generation"] == generation, "R4G_R12_SESSION_IDENTITY")
+    return record
+
+
+def observe_backend_session(admin, manifest, review, pid, guard, *, role, owner_process):
+    """Parent observes a live backend. Child self-report is not proof."""
+    require(type(pid) is int and pid > 0 and type(owner_process) is int and owner_process > 0
+            and role in SESSION_ROLES, "R4G_R12_SESSION_UNKNOWN")
+    seen = lab.identity(admin, manifest, guard)
+    require(seen["cluster"] == manifest["cluster"]
+            and seen["generation"] == review["sql_generation"], "R4G_R12_SESSION_IDENTITY")
+    row = admin.execute(check.PEER_SQL, (pid,)).fetchone()
+    guard()
+    require(type(row) is tuple and len(row) == 4 and type(row[0]) in (int, float)
+            and math.isfinite(row[0]) and row[0] > 0 and row[1] == "folio"
+            and type(row[3]) is bool, "R4G_R12_SESSION_UNKNOWN")
+    require(lab.identity(admin, manifest, guard) == seen, "R4G_R12_SESSION_DRIFT")
+    return {"role": role, "pid": pid, "backend_start": float(row[0]),
+            "cluster": seen["cluster"], "generation": seen["generation"],
+            "owner_process": owner_process}
+
+
+def begin_session_registry(manifest, review):
+    require(SESSION_REGISTRY.get() is None and SESSION_SEAL.get() is None,
+            "R4G_R12_SESSION_REPLAY")
+    token = SESSION_REGISTRY.set({"run": manifest["run"], "cluster": manifest["cluster"],
+                                  "generation": review["sql_generation"], "sessions": {}})
+    return token
+
+
+def register_observed_session(record):
+    registry = SESSION_REGISTRY.get()
+    require(registry is not None and SESSION_SEAL.get() is None, "R4G_R12_SESSION_SEALED")
+    role = record["role"]
+    _validate_session_record(role, record, cluster=registry["cluster"],
+                             generation=registry["generation"])
+    require(role not in registry["sessions"], "R4G_R12_SESSION_REPLAY")
+    pids = [item["pid"] for item in registry["sessions"].values()]
+    require(record["pid"] not in pids, "R4G_R12_SESSION_ALIAS")
+    registry["sessions"][role] = dict(record)
+    return registry["sessions"][role]
+
+
+def seal_session_inventory(manifest):
+    """Exclusive parent seal. Replacement after seal is HOLD."""
+    registry = SESSION_REGISTRY.get()
+    require(registry is not None and registry["run"] == manifest["run"]
+            and SESSION_SEAL.get() is None, "R4G_R12_SESSION_UNKNOWN")
+    require(set(registry["sessions"]) >= set(HANDOFF_SESSION_ROLES),
+            "R4G_R12_SESSION_UNKNOWN")
+    root = session_ledger(manifest["run"])
+    require(root.is_dir(), "R4G_R12_SESSION_UNKNOWN")
+    ops.private(root.lstat(), True)
     path = root / "role-inventory.json"
-    require(root.is_dir() and path.is_file() and not path.is_symlink(), "R4G_R12_SESSION_UNKNOWN")
+    seal_path = root / "role-inventory.seal"
+    require(not os.path.lexists(path) and not os.path.lexists(seal_path),
+            "R4G_R12_SESSION_REPLAY")
+    nonce = os.urandom(16).hex()
+    value = {"run": manifest["run"], "sessions": {role: registry["sessions"][role]
+             for role in sorted(registry["sessions"])},
+             "cluster": registry["cluster"], "generation": registry["generation"],
+             "nonce": nonce, "production_admission": "HOLD"}
+    raw = encode(value)
+    ops.once(path, raw)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    signature = list(_session_sig(path))
+    seal = {"run": manifest["run"], "digest": ops.digest(raw), "signature": signature,
+            "nonce": nonce, "production_admission": "HOLD"}
+    ops.once(seal_path, encode(seal))
+    token = SESSION_SEAL.set({"path": str(path), "digest": seal["digest"],
+                              "signature": tuple(signature), "value": value,
+                              "nonce": nonce, "fd": fd})
+    return value, token
+
+
+def append_acl_session(manifest, record):
+    """ACL backends appear after the handoff seal; each phase is exclusive."""
+    pin = SESSION_SEAL.get()
+    require(pin is not None, "R4G_R12_SESSION_UNKNOWN")
+    _validate_session_record(record["role"], record, cluster=pin["value"]["cluster"],
+                             generation=pin["value"]["generation"])
+    require(record["role"] == "acl", "R4G_R12_SESSION_UNKNOWN")
+    existing = [item["pid"] for item in pin["value"]["sessions"].values()]
+    require(record["pid"] not in existing, "R4G_R12_SESSION_ALIAS")
+    root = session_ledger(manifest["run"])
+    path = root / ("role-inventory-acl-" + str(record["pid"]) + ".json")
+    require(not os.path.lexists(path), "R4G_R12_SESSION_REPLAY")
+    ops.once(path, encode(record))
+    pin["value"]["sessions"]["acl"] = dict(record)
+    return record
+
+
+def load_session_inventory(manifest):
+    """Sealed inventory only. Missing, unsigned, replaced, or stale is HOLD."""
+    root = session_ledger(manifest["run"])
+    path = root / "role-inventory.json"
+    seal_path = root / "role-inventory.seal"
+    require(root.is_dir() and path.is_file() and seal_path.is_file()
+            and not path.is_symlink() and not seal_path.is_symlink(),
+            "R4G_R12_SESSION_UNKNOWN")
     ops.private(root.lstat(), True)
     ops.private(path.lstat())
+    ops.private(seal_path.lstat())
     raw = ops.read(path, limit=65536)
+    seal_raw = ops.read(seal_path, limit=65536)
     value = json.loads(raw)
-    require(encode(value) == raw and type(value) is dict
-            and set(value) == {"run", "roles", "production_admission"}
-            and value["run"] == manifest["run"] and value["production_admission"] == "HOLD"
-            and type(value["roles"]) is dict and set(value["roles"]) == set(SESSION_ROLES),
+    seal = json.loads(seal_raw)
+    require(encode(value) == raw and encode(seal) == seal_raw
+            and type(value) is dict and type(seal) is dict
+            and set(value) == {"run", "sessions", "cluster", "generation",
+                               "nonce", "production_admission"}
+            and set(seal) == {"run", "digest", "signature", "nonce",
+                              "production_admission"}
+            and value["run"] == seal["run"] == manifest["run"]
+            and value["production_admission"] == seal["production_admission"] == "HOLD"
+            and type(value["nonce"]) is str and value["nonce"] == seal["nonce"]
+            and len(value["nonce"]) == 32
+            and ops.digest(raw) == seal["digest"]
+            and type(seal["signature"]) is list
+            and tuple(seal["signature"]) == _session_sig(path)
+            and type(value["sessions"]) is dict
+            and set(HANDOFF_SESSION_ROLES) <= set(value["sessions"])
+            and set(value["sessions"]) <= set(SESSION_ROLES)
+            and value["cluster"] == manifest["cluster"]
+            and ops.hex64(value["generation"]),
             "R4G_R12_SESSION_UNKNOWN")
+    memory = SESSION_SEAL.get()
+    if memory is not None:
+        require(memory["digest"] == seal["digest"]
+                and memory["signature"] == tuple(seal["signature"])
+                and memory["path"] == str(path) and memory["nonce"] == seal["nonce"],
+                "R4G_R12_SESSION_SEAL_DRIFT")
+        held = os.fstat(memory["fd"])
+        live = path.lstat()
+        require((held.st_dev, held.st_ino, held.st_nlink) == (live.st_dev, live.st_ino, 1),
+                "R4G_R12_SESSION_SEAL_DRIFT")
     pids = []
-    for role in SESSION_ROLES:
-        pid = value["roles"][role]
-        require(type(pid) is int and pid > 0, "R4G_R12_SESSION_UNKNOWN")
-        pids.append(pid)
-    require(len(set(pids)) == len(pids), "R4G_R12_SESSION_UNKNOWN")
+    owners = []
+    for role, record in value["sessions"].items():
+        _validate_session_record(role, record, cluster=value["cluster"],
+                                 generation=value["generation"])
+        pids.append(record["pid"])
+        owners.append((role, record["owner_process"]))
+    require(len(set(pids)) == len(pids), "R4G_R12_SESSION_ALIAS")
+    for extra in sorted(root.glob("role-inventory-acl-*.json")):
+        extra_raw = ops.read(extra, limit=65536)
+        record = json.loads(extra_raw)
+        require(encode(record) == extra_raw, "R4G_R12_SESSION_UNKNOWN")
+        _validate_session_record("acl", record, cluster=value["cluster"],
+                                 generation=value["generation"])
+        require(record["pid"] not in pids, "R4G_R12_SESSION_ALIAS")
+        value["sessions"]["acl"] = record
+        pids.append(record["pid"])
+    require(ops.read(path, limit=65536) == raw and _session_sig(path) == tuple(seal["signature"]),
+            "R4G_R12_SESSION_SEAL_DRIFT")
+    value["roles"] = {role: value["sessions"][role]["pid"] for role in value["sessions"]}
     return value, pids
 
 
@@ -520,11 +688,12 @@ class LabHandle:
     def _owned_session_pids(self):
         require(self._admin_seen is not None, "R4G_R12_SESSION_UNKNOWN")
         inventory, pids = load_session_inventory(self.machine.manifest)
-        require(inventory["roles"]["admin"] == self._admin_seen["pid"], "R4G_R12_SESSION_UNKNOWN")
+        require(inventory["sessions"]["admin"]["pid"] == self._admin_seen["pid"],
+                "R4G_R12_SESSION_UNKNOWN")
         monitor = getattr(self._monitor, "info", None)
         backend = getattr(monitor, "backend_pid", None)
         if type(backend) is int and backend > 0:
-            require(inventory["roles"]["monitor"] == backend, "R4G_R12_SESSION_UNKNOWN")
+            require(inventory["sessions"]["monitor"]["pid"] == backend, "R4G_R12_SESSION_UNKNOWN")
         return pids
 
     def residual_sessions_absent(self):

@@ -145,7 +145,8 @@ class Scope:
                 return
 
     def guard(self):
-        self._service_ipc()
+        # Raw remaining only. IPC pump is owned by the parent event loop so
+        # nested recv cannot re-enter drain and consume the same frame twice.
         self.v._guard_manifest(self.manifest,self.raw,self.pin,self.facts)
         for path,original in self.originals.items():
             require(control_snapshot(path,self.v)==original,"R4G_R8_CONTROL_DRIFT")

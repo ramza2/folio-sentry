@@ -100,16 +100,38 @@ def _manifest():
             "scenario": "forward_verified"}
 
 
+def _record(role, pid):
+    return {"role": role, "pid": pid, "backend_start": 1700000000.0, "cluster": CLUSTER,
+            "generation": GENERATION, "owner_process": pid}
+
+
 def _inventory(root, roles):
+    from app.md08_f5n_prearm import _sig
     ledger = root / ("observer-ledgers-" + RUN)
-    ledger.mkdir(mode=0o700)
-    ops.once(ledger / "role-inventory.json", encode({
-        "run": RUN, "roles": roles, "production_admission": "HOLD"}))
+    if not ledger.exists():
+        ledger.mkdir(mode=0o700)
+    sessions = {role: _record(role, pid) for role, pid in roles.items() if role != "acl"}
+    if "acl" in roles:
+        sessions["acl"] = _record("acl", roles["acl"])
+    nonce = "a" * 32
+    raw = encode({"run": RUN, "sessions": sessions, "cluster": CLUSTER,
+                  "generation": GENERATION, "nonce": nonce,
+                  "production_admission": "HOLD"})
+    path = ledger / "role-inventory.json"
+    if path.exists():
+        path.unlink()
+        seal = ledger / "role-inventory.seal"
+        if seal.exists():
+            seal.unlink()
+    ops.once(path, raw)
+    ops.once(ledger / "role-inventory.seal", encode({
+        "run": RUN, "digest": ops.digest(raw), "signature": list(_sig(path.lstat())),
+        "nonce": nonce, "production_admission": "HOLD"}))
 
 
 def _roles(**pids):
     base = {"admin": 42, "monitor": 43, "checker": 44, "witness": 45,
-            "acl": 46, "parent_admin": 47, "observer": 48}
+            "acl": 46, "peer": 49, "parent_admin": 47, "observer": 48}
     base.update(pids)
     return base
 
@@ -256,7 +278,7 @@ class R12R1(TestCase):
         root = _private_dir()
         self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
         _inventory(root, _roles())
-        absent_map = {42: False, 43: False, 44: False, 45: False, 46: False, 47: False, 48: False}
+        absent_map = {42: False, 43: False, 44: False, 45: False, 46: False, 47: False, 48: False, 49: False}
         admin = _Observer(42, absent=absent_map)
         handle = machine.LabHandle.__new__(machine.LabHandle)
         handle.machine = SimpleNamespace(session_unreaped=False, manifest=_manifest(),
@@ -462,7 +484,7 @@ class R12R1(TestCase):
             _inventory(root, _roles())
             value, pids = machine.load_session_inventory(_manifest())
             self.assertEqual(set(value["roles"]), set(machine.SESSION_ROLES))
-            self.assertEqual(len(pids), 7)
+            self.assertEqual(len(pids), 8)
             (root / ("observer-ledgers-" + RUN) / "role-inventory.json").write_bytes(encode({
                 "run": RUN, "roles": {"admin": 42}, "production_admission": "HOLD"}))
             with self.assertRaisesRegex(tx.Hold, "SESSION_UNKNOWN"):

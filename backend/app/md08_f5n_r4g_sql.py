@@ -59,11 +59,30 @@ def _clear_inherited_updates():
     _DEADLINE_UPDATE.set(None)
 
 
+NESTED_IPC = __import__("contextvars").ContextVar("r4g_r12_nested_ipc", default=None)
+
+
+def report_nested_session(role, backend_pid):
+    sock = NESTED_IPC.get()
+    if sock is None:
+        return
+    from .md08_f5n_r4g_checker import _remaining
+    from .md08_f5n_r4g_completion import WINDOW
+    def left():
+        value = WINDOW.get()
+        if value is None:
+            return 1
+        return _remaining(value[1], value[0])
+    d._send(sock, {"session": role, "role": role, "backend_pid": backend_pid,
+                   "pid": os.getpid()}, left)
+
+
 def _install_nested_updates(sock, identity):
     from . import md08_f5n_deadline as deadline
     from .md08_f5n_independent import _DEADLINE_UPDATE, _PHASE_UPDATE
     from .md08_f5n_r4g_checker import _remaining
     tx.require(_fd_id(sock)==identity,"R4G_R12_NESTED_IPC")
+    NESTED_IPC.set(sock)
     def left():
         from .md08_f5n_r4g_completion import WINDOW
         value=WINDOW.get()
@@ -350,6 +369,7 @@ def owned_acl_session(machine,phase,monitor):
         tx.require(type(row) is tuple and len(row)==3 and type(row[0]) is int and row[0]>0
                    and row[1:]==(machine.manifest["cluster"],machine.review["sql_generation"]),"R4G_LAB_SQL_ID")
         session.backend_pid=row[0]
+        report_nested_session("acl", session.backend_pid)
         yield session,{"pid":row[0],"cluster":row[1],"generation":row[2]}
     except BaseException as exc:
         primary=exc;session.failed=True;raise

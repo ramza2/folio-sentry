@@ -379,6 +379,9 @@ def build(run_dir,socket,value,clock):
         handle=LabHandle(machine,boundary,material,material["initial"],catalog,material["receipt"],
                          owner_client,monitor,admin_cm)
         handle.bind_admin_identity(seen)
+        d._send(channel,{"op":"sessions","admin":seen["pid"],"process":os.getpid()},left)
+        sealed=d._recv(channel,left)
+        require(type(sealed) is dict and sealed.get("sealed") is True,"R4G_R12_SESSION_SEAL")
         entered=False
         return handle
     except BaseException as primary:

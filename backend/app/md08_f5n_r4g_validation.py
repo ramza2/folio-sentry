@@ -312,7 +312,6 @@ def _worker_owned(value, raw, pin, facts, run_dir, lifetime):
         _guard_manifest(value,raw,pin,facts)
         complete=encode({"purpose":PURPOSE,"run":value["run"],
                          "capture_sha":digest,"production_admission":"HOLD"})
-        from .md08_f5n_r4g_archive import publish_verified_completion
         bound=trace.validation_binding(machine.review,document,encode(proof))
         from .md08_f5n_r4g_tail import request
         role_scope.guard()
@@ -320,10 +319,16 @@ def _worker_owned(value, raw, pin, facts, run_dir, lifetime):
         def final_guard():
             guard()
             return machine.budget.final_guard()
-        publish_verified_completion(value["run"],run_dir,complete,machine.review,document,bound,
-                             final_guard)
-        require(_read(run_dir/"validation-complete.json",65536)==complete,
-                "R4G_VALIDATION_COMPLETION_DRIFT")
+        from .md08_f5n_r4g_coordinator import RUNNER_CHANNEL
+        if RUNNER_CHANNEL.get() is None:
+            from .md08_f5n_r4g_archive import publish_verified_completion
+            publish_verified_completion(value["run"],run_dir,complete,machine.review,document,bound,
+                                 final_guard)
+            require(_read(run_dir/"validation-complete.json",65536)==complete,
+                    "R4G_VALIDATION_COMPLETION_DRIFT")
+        else:
+            require(not os.path.lexists(run_dir/"validation-complete.json"),
+                    "R4G_VALIDATION_RUNNER_COMPLETION")
         machine.budget.final_guard()
         return digest
 

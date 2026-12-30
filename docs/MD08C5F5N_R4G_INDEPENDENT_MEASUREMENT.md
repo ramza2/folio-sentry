@@ -496,3 +496,26 @@ end-to-end success is therefore not claimed. Missing external trust remains
 an explicit HOLD (`R4G_R12_LAUNCH_AUTHORITY_MISSING` and related codes).
 The candidate does not issue approval, consume tokens, or promote production
 admission. Historical R11 HOLD text above is unchanged.
+
+## R12-R2 parent execution engine (candidate, gate OFF)
+
+The parent now owns session observation, a single IPC pump, and exclusive
+completion publication. `LAB_EXECUTION_READY` and `LIVE_ENABLED` stay false.
+
+1. Each acquired backend is observed through `PEER_SQL` and registered with
+   PID, backend_start, cluster, generation, role and owning process. The
+   parent writes `role-inventory.json` plus an inode/content seal. Missing,
+   forged, replaced, aliased or stale inventory is HOLD. The last observer
+   closes only after a separate observer confirms the previous backend is
+   absent; it does not claim its own live PID absent.
+2. Nested IPC is drained by one parent pump. Raw remaining guards no longer
+   re-enter `service_parent_ipc`. Partial frames are bounded. Duplicate,
+   late and forged frames HOLD. Scope accept, runner wait and monitor/witness
+   supervision keep the same pump.
+3. The runner writes provisional capture and requests the independent tail.
+   Only the parent publishes `validation-complete.json`, after process/session
+   closure, inventory seal, lock, source and precompletion readback. A parent
+   final or cleanup failure leaves the completion file absent.
+
+Live PG17/uid-0 measurement remains a separate HOLD. This change does not
+enable gates, issue approval, or claim isolated runtime success.
