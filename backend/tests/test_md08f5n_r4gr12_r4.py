@@ -157,6 +157,37 @@ class R12R4(TestCase):
         self.addCleanup(patcher.stop)
         self.addCleanup(lambda: shutil.rmtree(data, ignore_errors=True))
 
+    def test_lifecycle_uses_parent_final_phase_deadline(self):
+        from app import md08_f5n_r4g_completion as completion
+        from app import md08_f5n_r4g_supervisor as supervisor
+        wall, mono = time.time(), time.monotonic()
+        budget = d.Deadline(wall + 55, mono + 55, "forward")
+        budget.begin_final(wall=wall, monotonic=mono)
+        manifest, review, outcome = object(), object(), object()
+        handle = SimpleNamespace(machine=SimpleNamespace(
+            budget=budget, manifest=manifest, review=review))
+        with completion.common_window(wall + 59, mono + 59), patch.object(
+                supervisor, "finish_lifecycle") as finish:
+            self.assertIs(machine.LabHandle.finalize(handle, outcome), outcome)
+            finish.assert_called_once_with(manifest, review,
+                                           budget.final_mono_end, budget.final_wall_end)
+
+    def test_lifecycle_requires_live_final_phase(self):
+        from app import md08_f5n_r4g_completion as completion
+        from app import md08_f5n_r4g_supervisor as supervisor
+        wall, mono = time.time(), time.monotonic()
+        budget = d.Deadline(wall + 55, mono + 55, "forward")
+        handle = SimpleNamespace(machine=SimpleNamespace(
+            budget=budget, manifest=object(), review=object()))
+        with completion.common_window(wall + 59, mono + 59), patch.object(
+                supervisor, "finish_lifecycle") as finish:
+            with self.assertRaises(tx.Hold):
+                machine.LabHandle.finalize(handle, object())
+            budget.begin_final(wall=wall - 6, monotonic=mono - 6)
+            with self.assertRaises(tx.Hold):
+                machine.LabHandle.finalize(handle, object())
+            finish.assert_not_called()
+
     def test_pidfd_exit_race_esrch_only(self):
         # Linux may return ESRCH while the already-readable pidfd's
         # /proc entry disappears. Generic I/O/permission failures are not exit.

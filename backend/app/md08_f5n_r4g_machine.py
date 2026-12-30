@@ -2012,7 +2012,14 @@ class LabHandle:
         from .md08_f5n_r4g_supervisor import finish_lifecycle
         from .md08_f5n_r4g_completion import window
         wall, mono = window()
-        finish_lifecycle(self.machine.manifest, self.machine.review, mono, wall)
+        budget = self.machine.budget
+        budget.final_guard()
+        # The parent scope was tightened by final_start to these exact ends.
+        # Its guard retains the existing reap reserve; never send the outer cap.
+        require(0 < budget.final_wall_end <= wall
+                and 0 < budget.final_mono_end <= mono, "DB_R2_FINAL_DEADLINE")
+        finish_lifecycle(self.machine.manifest, self.machine.review,
+                         budget.final_mono_end, budget.final_wall_end)
         return outcome
 
     def close(self):
