@@ -28,17 +28,55 @@ from .md08_c4b_oneshot import load_linked_ops_snapshot, snapshot_digest
 HBA = Path(lab.CONFIG) / "pg_hba.conf"
 TLS = Path(lab.CONFIG) / "md08-tls.conf"
 CHECKER_SOCKET = Path("/run/f5n-r4g-validation/ipc/checker.sock")
+SESSION_ROLES = ("admin", "monitor", "checker", "witness", "acl", "parent_admin", "observer")
 
 
 def lab_lock_paths(root):
     return (root / ops.LOCK, refresh.LOCKS / ops.LOCK, refresh.SHARED / "md06-collector.lock")
 
 
-def observe_owned_sessions(admin, manifest, review, pids, guard):
+def expected_session_catalog(manifest, review, *, final):
+    scenario = manifest.get("scenario")
+    require(scenario in v.SCENARIOS, "R4G_R12_CATALOG_UNKNOWN")
+    if not final:
+        catalog = review.get("baseline_catalog")
+    elif scenario == "forward_verified":
+        catalog = review.get("installed_catalog")
+    else:
+        catalog = review.get("rollback_catalog")
+    require(type(catalog) is str and bool(catalog), "R4G_R12_CATALOG_UNKNOWN")
+    return catalog
+
+
+def load_session_inventory(manifest):
+    """Independent durable role/ledger inventory. Unknown or incomplete is HOLD."""
+    root = v.ROOT / ("observer-ledgers-" + manifest["run"])
+    path = root / "role-inventory.json"
+    require(root.is_dir() and path.is_file() and not path.is_symlink(), "R4G_R12_SESSION_UNKNOWN")
+    ops.private(root.lstat(), True)
+    ops.private(path.lstat())
+    raw = ops.read(path, limit=65536)
+    value = json.loads(raw)
+    require(encode(value) == raw and type(value) is dict
+            and set(value) == {"run", "roles", "production_admission"}
+            and value["run"] == manifest["run"] and value["production_admission"] == "HOLD"
+            and type(value["roles"]) is dict and set(value["roles"]) == set(SESSION_ROLES),
+            "R4G_R12_SESSION_UNKNOWN")
+    pids = []
+    for role in SESSION_ROLES:
+        pid = value["roles"][role]
+        require(type(pid) is int and pid > 0, "R4G_R12_SESSION_UNKNOWN")
+        pids.append(pid)
+    require(len(set(pids)) == len(pids), "R4G_R12_SESSION_UNKNOWN")
+    return value, pids
+
+
+def observe_owned_sessions(admin, manifest, review, pids, guard, *, final=False):
     """Independent admin observation of cluster/generation/catalog and PID absence.
 
     A missing driver identity, catalog mismatch, or unknown absence row is HOLD.
     Presence of any owned session returns False; it is never inferred from a flag.
+    An observer cannot claim its own live backend absent.
     """
     require(type(pids) is list and pids and all(type(pid) is int and pid > 0 for pid in pids),
             "R4G_R12_SESSION_UNKNOWN")
@@ -46,12 +84,15 @@ def observe_owned_sessions(admin, manifest, review, pids, guard):
     require(seen["cluster"] == manifest["cluster"]
             and seen["generation"] == review["sql_generation"], "R4G_R12_SESSION_IDENTITY")
     catalog = n.catalog_pin(admin)
-    require(catalog in {review.get("baseline_catalog"), review.get("installed_catalog"),
-                        review.get("rollback_catalog")}, "R4G_R12_CATALOG_DRIFT")
+    require(catalog == expected_session_catalog(manifest, review, final=final),
+            "R4G_R12_CATALOG_DRIFT")
+    observer_pid = check._driver_pid(admin)
     absent = True
     for pid in sorted(set(pids)):
         row = admin.execute(check.ABSENT_SQL, (pid,)).fetchone()
         require(row in ((True,), (False,)), "R4G_R12_SESSION_UNKNOWN")
+        if pid == observer_pid:
+            require(row == (False,), "R4G_R12_SESSION_SELF")
         if row != (True,):
             absent = False
     guard()
@@ -460,9 +501,8 @@ class LabHandle:
                 and seen["generation"] == self.machine.review["sql_generation"],
                 "R4G_R12_CLUSTER_DRIFT")
         catalog = n.catalog_pin(admin)
-        require(catalog in {self.machine.review.get("baseline_catalog"),
-                            self.machine.review.get("installed_catalog"),
-                            self.machine.review.get("rollback_catalog")},
+        require(catalog == expected_session_catalog(self.machine.manifest, self.machine.review,
+                                                    final=self._closed),
                 "R4G_R12_CATALOG_DRIFT")
         return seen["cluster"]
 
@@ -479,12 +519,12 @@ class LabHandle:
 
     def _owned_session_pids(self):
         require(self._admin_seen is not None, "R4G_R12_SESSION_UNKNOWN")
-        pids = [self._admin_seen["pid"]]
+        inventory, pids = load_session_inventory(self.machine.manifest)
+        require(inventory["roles"]["admin"] == self._admin_seen["pid"], "R4G_R12_SESSION_UNKNOWN")
         monitor = getattr(self._monitor, "info", None)
         backend = getattr(monitor, "backend_pid", None)
         if type(backend) is int and backend > 0:
-            pids.append(backend)
-        require(all(type(pid) is int and pid > 0 for pid in pids), "R4G_R12_SESSION_UNKNOWN")
+            require(inventory["roles"]["monitor"] == backend, "R4G_R12_SESSION_UNKNOWN")
         return pids
 
     def residual_sessions_absent(self):
@@ -497,6 +537,7 @@ class LabHandle:
         pids = self._owned_session_pids()
         admin = None if self._closed else getattr(self.boundary, "admin", None)
         observer = None
+        closed_observer_pid = None
         try:
             if admin is None:
                 from .md08_f5n_r4g_completion import window
@@ -507,14 +548,32 @@ class LabHandle:
                         and seen["generation"] == self._admin_seen["generation"],
                         "R4G_R12_SESSION_IDENTITY")
                 admin = observer
+                closed_observer_pid = seen["pid"]
             absent, seen, _catalog = observe_owned_sessions(
-                admin, self.machine.manifest, self.machine.review, pids, self.machine.scope_guard)
+                admin, self.machine.manifest, self.machine.review, pids, self.machine.scope_guard,
+                final=self._closed)
             if observer is None:
                 require(seen == self._admin_seen, "R4G_R12_SESSION_DRIFT")
-            return absent is True
+            result = absent is True
         finally:
             if observer is not None:
                 observer.close()
+        if closed_observer_pid is not None:
+            confirm = None
+            try:
+                from .md08_f5n_r4g_completion import window
+                from .md08_f5n_r4g_coordinator import _connect_ro
+                wall, mono = window()
+                confirm, seen2 = _connect_ro(self.machine.manifest, mono, wall)
+                require(seen2["pid"] != closed_observer_pid, "R4G_R12_SESSION_SELF")
+                gone, _, _ = observe_owned_sessions(
+                    confirm, self.machine.manifest, self.machine.review, [closed_observer_pid],
+                    self.machine.scope_guard, final=self._closed)
+                require(gone is True, "R4G_R12_SESSION_UNREAPED")
+            finally:
+                if confirm is not None:
+                    confirm.close()
+        return result
 
     def finalize(self, outcome):
         from .md08_f5n_r4g_supervisor import finish_lifecycle

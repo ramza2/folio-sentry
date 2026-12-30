@@ -117,13 +117,35 @@ class Scope:
             "production_admission":"HOLD"} and _sig(path.lstat())==signature,
             "R4G_R9_HANDOFF_REQUIRED")
         launch,_=self.control("launch-review")
+        role_parent=self.lifecycle()["parent"]
+        launcher=launch.get("parent")
         require(launch=={"purpose":handoff.PURPOSE,"run":self.run,"manifest_sha":self.pin,
-                "parent":self.lifecycle()["parent"],"initial_state_sha":self.manifest["initial_state_sha"],
+                "parent":launcher,"initial_state_sha":self.manifest["initial_state_sha"],
                 "production_admission":"HOLD"},"R4G_R9_LAUNCH_AUTHORITY")
+        from .md08_f5n_r4g_handoff import process_ppid
+        require(validate_process_identity(launcher)==launcher
+                and process_identity(launcher["pid"])==launcher
+                and process_identity(role_parent["pid"])==role_parent
+                and process_ppid(role_parent["pid"])==launcher["pid"],
+                "R4G_R12_LAUNCH_CHILD")
         self.seal=(path,raw,signature)
         self.guard()
 
+    def _service_ipc(self):
+        from .md08_f5n_r4g_coordinator import service_parent_ipc
+        service_parent_ipc()
+
+    def _accept_ready(self,listener):
+        import select
+        while True:
+            self._service_ipc()
+            left=self.guard()
+            ready,_,_=select.select([listener],[],[],min(0.05,max(0.0,left)))
+            if ready:
+                return
+
     def guard(self):
+        self._service_ipc()
         self.v._guard_manifest(self.manifest,self.raw,self.pin,self.facts)
         for path,original in self.originals.items():
             require(control_snapshot(path,self.v)==original,"R4G_R8_CONTROL_DRIFT")
@@ -195,7 +217,7 @@ class Scope:
         sig=socket_identity(path)
         require(type(listener) is socket.socket and listener.family==socket.AF_UNIX and
                 listener.getsockname()==str(path),"R4G_R8_LISTENER")
-        listener.settimeout(self.guard())
+        self._accept_ready(listener)
         channel,_=listener.accept()
         try:
             require(socket_identity(path)==sig and peer_identity(channel)==expected,"R4G_R8_PEER")
@@ -482,7 +504,8 @@ class LifecycleOwner:
         require(not self.used,"R4G_R8_LIFECYCLE_REPLAY")
         self.used=True
         with scope.accept(listener,"lifecycle",scope.runner()) as channel:
-            request=d._recv(channel,scope.guard)
+            from .md08_f5n_r4g_coordinator import supervised_recv, supervised_send
+            request=supervised_recv(channel,scope.guard)
             require(type(request) is dict and set(request)=={"run","review","terminal_sha","wall_end","mono_end"} and
                     request["run"]==scope.run and request["review"]==scope.review_sha and
                     ops.hex64(request["terminal_sha"]) and scope.lifecycle()==self.review and
@@ -498,7 +521,7 @@ class LifecycleOwner:
             # lifecycle. Confirm the monitor grandchild is also gone.
             require(not os.path.lexists("/proc/"+str(scope.monitor()["monitor"]["pid"])),
                     "R4G_R10_MONITOR_WORKER_RESIDUE")
-            left();d._send(channel,{"receipt":ops.digest(encode(result))},left);left()
+            left();supervised_send(channel,{"receipt":ops.digest(encode(result))},left);left()
             self.completed=True
             return result
 

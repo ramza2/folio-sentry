@@ -81,11 +81,18 @@ class ParentExecution:
         import os
         validate_scope({},wall_end,mono_end,empty=True)
         self.wall_end,self.mono_end=wall_end,mono_end
+        self.hard_wall,self.hard_mono=wall_end,mono_end
         self.owner=os.getpid()
         self._children={}
         self._channels={}
         self._finished=False
         self._entered=False
+
+    def tighten(self, wall, mono):
+        import math
+        require(all(type(x) in (int,float) and math.isfinite(x) for x in (wall,mono))
+                and 0<wall<=self.hard_wall and 0<mono<=self.hard_mono,"R4G_R12_PARENT_CLOCK")
+        self.wall_end,self.mono_end=wall,mono
 
     def guard(self):
         import os

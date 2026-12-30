@@ -330,10 +330,10 @@ def build(run_dir,socket,value,clock):
     import os
     from .md08_f5n_authority import process_identity
     from .md08_f5d_site import _root_pin
-    from .md08_f5n_r4g_handoff import launch_authority
+    from .md08_f5n_r4g_handoff import bind_role_parent
     try:
         parent=process_identity(os.getppid())
-        launch_authority(value,_root_pin(v.ANCHOR),parent)
+        bind_role_parent(value,_root_pin(v.ANCHOR),parent)
         require(parent==process_identity(os.getppid()),"R4G_R12_LAUNCH_PARENT_DRIFT")
     except FileNotFoundError:
         require(False,"R4G_R12_LAUNCH_AUTHORITY_MISSING")

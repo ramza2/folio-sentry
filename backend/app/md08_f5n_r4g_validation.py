@@ -5,6 +5,7 @@ isolated runtime. Does not install/start a lab, issue any approval, construct
 credentials, or load/produce production timing/refresh anchors. No CLI override.
 """
 from contextlib import contextmanager
+from contextvars import ContextVar
 import fcntl
 import json
 import os
@@ -28,6 +29,7 @@ MANIFEST = ROOT/"review.json"
 PROVIDER = Path(__file__).with_name("md08_f5n_r4g_lab.py").resolve()
 SOCKET = Path("/run/f5n-r4g-validation/pg/.s.PGSQL.55432")
 PURPOSE = "F5N_R4G_ISOLATED_VALIDATION_ONLY_V1"
+RUN_LOCK = ContextVar("r4g_r12_run_lock", default=None)
 # Full isolated ownership/config/SQL orchestration is not yet concrete.
 # Do not invoke an arbitrary provider against even a provisioned lab.
 LAB_EXECUTION_READY = False
@@ -398,15 +400,17 @@ def acquire_run_lock(run_dir):
         os.close(fd)
 
 
-def verify_run_lock(run_dir, identity=None):
+def verify_run_lock(run_dir, identity):
+    """Acquired inode must be supplied. identity=None is not a substitute."""
+    require(type(identity) is tuple and len(identity)==5
+            and all(type(x) is int for x in identity),"R4G_R12_LOCK_IDENTITY")
     path=run_dir/ops.LOCK
     fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
     try:
         n._same_file(path,fd)
         info=os.fstat(fd)
         seen=(info.st_dev,info.st_ino,info.st_uid,stat.S_IMODE(info.st_mode),info.st_nlink)
-        require(seen[3]==0o600 and seen[4]==1 and (identity is None or seen==identity),
-                "R4G_R12_LOCK_DRIFT")
+        require(seen==identity and seen[3]==0o600 and seen[4]==1,"R4G_R12_LOCK_DRIFT")
         return seen
     finally:
         os.close(fd)
@@ -435,37 +439,43 @@ def _reserved_validation(value,raw,pin,facts,expires,mono_end):
         run_dir.mkdir(mode=0o700)
         ops.sync(ROOT)
         lock_id=acquire_run_lock(run_dir)
-        ops.once(run_dir/"validation-reservation.json",encode({"purpose":PURPOSE,
-                  "run":value["run"],"source":pin,"production_admission":"HOLD"}))
-        verify_run_lock(run_dir,lock_id)
+        token=RUN_LOCK.set(lock_id)
         try:
-            guard()
-            ops.once(run_dir/"validation-manifest.json",raw)
-            from .md08_f5n_r4g_completion import common_window
-            with common_window(expires,mono_end):
-                digest=_worker(value,raw,pin,facts,run_dir)
-            guard()
-            require(digest==ops.digest(_read(run_dir/"validation-capture.json",65536)),
-                    "R4G_VALIDATION_CAPTURE_DRIFT")
-            _guard_manifest(value,raw,pin,facts)
-            guard()
-            require(_read(run_dir/"validation-complete.json",65536)==encode({
-                "purpose":PURPOSE,"run":value["run"],"capture_sha":digest,
-                "production_admission":"HOLD"}),"R4G_VALIDATION_COMPLETION_DRIFT")
-            guard()
-            return digest
-        except Exception as exc:
-            # A timeout/failed fsync can prevent recording HOLD. The exclusive
-            # reservation remains unresolved even then; never infer completion.
+            ops.once(run_dir/"validation-reservation.json",encode({"purpose":PURPOSE,
+                      "run":value["run"],"source":pin,"production_admission":"HOLD"}))
+            verify_run_lock(run_dir,lock_id)
             try:
                 guard()
-                ops.once(run_dir/"validation-hold.json",encode({"purpose":PURPOSE,
-                    "run":value["run"],"code":n.error_code(exc),"cleanup":"INDEPENDENT_REVIEW_REQUIRED",
-                    "production_admission":"HOLD","automatic_retry":False}))
-            except Exception:
-                # Preserve original fault; unresolved reservation remains HOLD.
-                pass
-            raise
+                ops.once(run_dir/"validation-manifest.json",raw)
+                from .md08_f5n_r4g_completion import common_window
+                with common_window(expires,mono_end):
+                    digest=_worker(value,raw,pin,facts,run_dir)
+                guard()
+                verify_run_lock(run_dir,lock_id)
+                require(digest==ops.digest(_read(run_dir/"validation-capture.json",65536)),
+                        "R4G_VALIDATION_CAPTURE_DRIFT")
+                _guard_manifest(value,raw,pin,facts)
+                guard()
+                require(_read(run_dir/"validation-complete.json",65536)==encode({
+                    "purpose":PURPOSE,"run":value["run"],"capture_sha":digest,
+                    "production_admission":"HOLD"}),"R4G_VALIDATION_COMPLETION_DRIFT")
+                guard()
+                verify_run_lock(run_dir,lock_id)
+                return digest
+            except Exception as exc:
+                # A timeout/failed fsync can prevent recording HOLD. The exclusive
+                # reservation remains unresolved even then; never infer completion.
+                try:
+                    guard()
+                    ops.once(run_dir/"validation-hold.json",encode({"purpose":PURPOSE,
+                        "run":value["run"],"code":n.error_code(exc),"cleanup":"INDEPENDENT_REVIEW_REQUIRED",
+                        "production_admission":"HOLD","automatic_retry":False}))
+                except Exception:
+                    # Preserve original fault; unresolved reservation remains HOLD.
+                    pass
+                raise
+        finally:
+            RUN_LOCK.reset(token)
 
 
 def run_validation():

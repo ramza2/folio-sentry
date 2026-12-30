@@ -63,8 +63,21 @@ def control_values(run,manifest_pin,review, parent,runner,supervisor,worker,witn
             "production_admission":"HOLD"}}
 
 
+def process_ppid(pid):
+    status=Path("/proc")/str(pid)/"status"
+    values=[line.split(":",1)[1].strip() for line in status.read_text().splitlines()
+            if line.startswith("PPid:")]
+    require(len(values)==1 and values[0].isdigit() and int(values[0])>0,"R4G_R12_LAUNCH_PPID")
+    return int(values[0])
+
+
 def launch_authority(manifest,pin,parent):
-    """No authority can be self-issued by the runner or a later child."""
+    """No authority can be self-issued by the runner or a later child.
+
+    The independent review pins the stable launcher identity. A later
+    `_bounded_work` child PID cannot be known in advance and is bound only
+    by kernel parent observation.
+    """
     validate_process_identity(parent)
     path=v.ROOT/("launch-review-"+manifest["run"]+".json")
     original=sup.control_snapshot(path,v)
@@ -74,6 +87,27 @@ def launch_authority(manifest,pin,parent):
             "parent":parent,"initial_state_sha":manifest["initial_state_sha"],
             "production_admission":"HOLD"},"R4G_R9_LAUNCH_AUTHORITY")
     return path,original
+
+
+def bind_owned_launch_child(manifest,pin):
+    """Bind the pre-pinned launcher to this owned fork child by kernel PPid."""
+    child=process_identity(os.getpid())
+    launcher=process_identity(os.getppid())
+    path,original=launch_authority(manifest,pin,launcher)
+    require(process_ppid(child["pid"])==launcher["pid"]
+            and process_identity(launcher["pid"])==launcher
+            and process_identity(child["pid"])==child,"R4G_R12_LAUNCH_CHILD")
+    return launcher,child,path,original
+
+
+def bind_role_parent(manifest,pin,role_parent):
+    """Runner/children observe the role parent and its kernel launcher."""
+    validate_process_identity(role_parent)
+    require(process_identity(role_parent["pid"])==role_parent,"R4G_R12_LAUNCH_PARENT_DRIFT")
+    launcher=process_identity(process_ppid(role_parent["pid"]))
+    path,original=launch_authority(manifest,pin,launcher)
+    require(process_ppid(role_parent["pid"])==launcher["pid"],"R4G_R12_LAUNCH_CHILD")
+    return launcher,role_parent,path,original
 
 
 
@@ -94,7 +128,8 @@ def publish(manifest,review,document,initial,children,worker,monitor_pid,witness
     run=manifest["run"]; parent=process_identity(os.getpid())
     raw=v._read(v.MANIFEST,65536); pin=_root_pin(v.ANCHOR)
     facts=v._guard_manifest(manifest,raw,pin,None)
-    path,original=launch_authority(manifest,pin,parent)
+    launcher,owned,path,original=bind_owned_launch_child(manifest,pin)
+    require(owned==parent,"R4G_R12_LAUNCH_CHILD")
     require(type(children) is dict and set(children)=={"runner","monitor","witness"}
             and len({child.pid for child in children.values() if type(child) is Child})==3,
             "R4G_R9_LAUNCH_ROLES")
@@ -113,7 +148,9 @@ def publish(manifest,review,document,initial,children,worker,monitor_pid,witness
     # runner's proposed projection digest in lieu of a live snapshot.
     def base_guard():
         v._guard_manifest(manifest,raw,pin,facts)
-        require(sup.control_snapshot(path,v)==original and process_identity(os.getpid())==parent,
+        require(sup.control_snapshot(path,v)==original and process_identity(os.getpid())==parent
+                and process_identity(launcher["pid"])==launcher
+                and process_ppid(parent["pid"])==launcher["pid"],
                 "R4G_R9_LAUNCH_DRIFT")
         return check._remaining(end,wall_end)
     clock=datetime.now(timezone.utc)

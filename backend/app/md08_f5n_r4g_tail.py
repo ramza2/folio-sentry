@@ -99,7 +99,8 @@ def serve(owner,listener,document,bound):
     scope=owner.scope
     require(owner.used is True and owner.completed is True,"R4G_R9_TAIL_BEFORE_LIFECYCLE")
     with scope.accept(listener,"archive",scope.runner()) as channel:
-        request=d._recv(channel,scope.guard)
+        from .md08_f5n_r4g_coordinator import supervised_recv, supervised_send
+        request=supervised_recv(channel,scope.guard)
         require(type(request) is dict and set(request)=={"run","review","capture_sha","wall_end","mono_end"}
                 and request["run"]==scope.run and request["review"]==scope.review_sha
                 and ops.hex64(request["capture_sha"]) and completion._time(request["wall_end"])
@@ -111,7 +112,7 @@ def serve(owner,listener,document,bound):
         def guard():
             return min(scope.guard(),sup.check._remaining(request["mono_end"],request["wall_end"]))
         result=publish(scope,owner.children,document,bound,request,guard)
-        guard();d._send(channel,{"request":ops.digest(encode(request)),"records":result},guard)
+        guard();supervised_send(channel,{"request":ops.digest(encode(request)),"records":result},guard)
         guard()
         return result
 

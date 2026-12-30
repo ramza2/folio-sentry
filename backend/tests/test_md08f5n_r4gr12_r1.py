@@ -96,7 +96,22 @@ def _review():
 
 
 def _manifest():
-    return {"run": RUN, "cluster": CLUSTER, "initial_state_sha": "a" * 64}
+    return {"run": RUN, "cluster": CLUSTER, "initial_state_sha": "a" * 64,
+            "scenario": "forward_verified"}
+
+
+def _inventory(root, roles):
+    ledger = root / ("observer-ledgers-" + RUN)
+    ledger.mkdir(mode=0o700)
+    ops.once(ledger / "role-inventory.json", encode({
+        "run": RUN, "roles": roles, "production_admission": "HOLD"}))
+
+
+def _roles(**pids):
+    base = {"admin": 42, "monitor": 43, "checker": 44, "witness": 45,
+            "acl": 46, "parent_admin": 47, "observer": 48}
+    base.update(pids)
+    return base
 
 
 class R12R1(TestCase):
@@ -111,7 +126,7 @@ class R12R1(TestCase):
         run_dir = root / ("run-" + RUN)
         run_dir.mkdir(mode=0o700)
         with self.assertRaises(FileNotFoundError):
-            v.verify_run_lock(run_dir)
+            v.verify_run_lock(run_dir, (0, 0, 0, 0o600, 1))
         identity = v.acquire_run_lock(run_dir)
         path = run_dir / ops.LOCK
         info = path.lstat()
@@ -139,7 +154,9 @@ class R12R1(TestCase):
         def failed(*_args):
             run_dir = root / ("run-" + RUN)
             self.assertTrue((run_dir / ops.LOCK).is_file())
-            v.verify_run_lock(run_dir)
+            info = (run_dir / ops.LOCK).lstat()
+            identity = (info.st_dev, info.st_ino, info.st_uid, 0o600, info.st_nlink)
+            v.verify_run_lock(run_dir, identity)
             raise tx.Hold("INJECTED_AFTER_LOCK")
 
         with patch.object(v, "ROOT", root), patch.object(independent_mod, "root_parents"), \
@@ -213,7 +230,7 @@ class R12R1(TestCase):
             handle.cluster()
 
     def test_d02_observer_sees_present_and_absent_sessions(self):
-        present = _Observer(42, absent={42: False, 77: True})
+        present = _Observer(99, absent={42: False, 77: True})
         absent, seen, catalog = machine.observe_owned_sessions(
             present, _manifest(), _review(), [42, 77], lambda: 1)
         self.assertFalse(absent)
@@ -231,9 +248,16 @@ class R12R1(TestCase):
         drifted = _Observer(99, absent={42: True}, cluster="1")
         with self.assertRaisesRegex(tx.Hold, "CLUSTER_IDENTITY|SESSION_IDENTITY"):
             machine.observe_owned_sessions(drifted, _manifest(), _review(), [42], lambda: 1)
+        self_claim = _Observer(42, absent={42: True})
+        with self.assertRaisesRegex(tx.Hold, "SESSION_SELF"):
+            machine.observe_owned_sessions(self_claim, _manifest(), _review(), [42], lambda: 1)
 
     def test_d02_live_handle_uses_admin_observation(self):
-        admin = _Observer(42, absent={42: False})
+        root = _private_dir()
+        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        _inventory(root, _roles())
+        absent_map = {42: False, 43: False, 44: False, 45: False, 46: False, 47: False, 48: False}
+        admin = _Observer(42, absent=absent_map)
         handle = machine.LabHandle.__new__(machine.LabHandle)
         handle.machine = SimpleNamespace(session_unreaped=False, manifest=_manifest(),
                                          review=_review(), scope_guard=lambda: 1, admin_pid=42)
@@ -241,10 +265,18 @@ class R12R1(TestCase):
         handle._closed = False
         handle._admin_seen = {"cluster": CLUSTER, "pid": 42, "generation": GENERATION}
         handle._monitor = None
-        self.assertFalse(handle.residual_sessions_absent())
-        admin.absent[42] = True
-        self.assertTrue(handle.residual_sessions_absent())
-        self.assertEqual(handle.cluster(), CLUSTER)
+        with patch.object(v, "ROOT", root):
+            self.assertFalse(handle.residual_sessions_absent())
+            admin.absent[42] = True
+            with self.assertRaisesRegex(tx.Hold, "SESSION_SELF"):
+                handle.residual_sessions_absent()
+            self.assertEqual(handle.cluster(), CLUSTER)
+        gone = _Observer(99, absent={pid: True for pid in absent_map})
+        absent, seen, catalog = machine.observe_owned_sessions(
+            gone, _manifest(), _review(), list(absent_map), lambda: 1)
+        self.assertTrue(absent)
+        self.assertEqual(seen["pid"], 99)
+        self.assertEqual(catalog, CATALOG)
 
     def test_d03_nested_fork_keeps_authenticated_phase_ipc(self):
         wall, mono = time.time(), time.monotonic()
@@ -300,8 +332,19 @@ class R12R1(TestCase):
         root = _private_dir()
         self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
         path = root / "lifecycle.sock"
-        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        listener.bind(str(path))
+        try:
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        except OSError as exc:
+            if getattr(exc, "errno", None) in (1, 13):
+                self.skipTest("AF_UNIX socket creation denied")
+            raise
+        try:
+            listener.bind(str(path))
+        except OSError as exc:
+            listener.close()
+            if getattr(exc, "errno", None) in (1, 13):
+                self.skipTest("AF_UNIX socket creation denied")
+            raise
         os.chmod(path, 0o600)
         self.addCleanup(listener.close)
         before = path.lstat()
@@ -328,23 +371,25 @@ class R12R1(TestCase):
         self.assertFalse(path.exists())
 
     def test_d03_parent_startup_hold_does_not_unlink_foreign_socket(self):
-        root = Path("/run/f5n-r4g-validation/ipc")
-        created = False
-        foreign = None
+        root = _private_dir()
+        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
         path = root / "lifecycle.sock"
         try:
-            if not root.exists():
-                # Cloud VM has no validation IPC root; skip live bind, keep helper proof.
-                self.test_d03_unowned_or_replaced_socket_is_preserved()
-                return
-            if path.exists():
-                before = path.lstat()
-            else:
-                foreign = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                foreign.bind(str(path))
-                os.chmod(path, 0o600)
-                created = True
-                before = path.lstat()
+            foreign = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        except OSError as exc:
+            if getattr(exc, "errno", None) in (1, 13):
+                self.skipTest("AF_UNIX socket creation denied")
+            raise
+        try:
+            foreign.bind(str(path))
+        except OSError as exc:
+            foreign.close()
+            if getattr(exc, "errno", None) in (1, 13):
+                self.skipTest("AF_UNIX socket creation denied")
+            raise
+        os.chmod(path, 0o600)
+        before = path.lstat()
+        try:
             wall, mono = time.time() + 6, time.monotonic() + 6
             with common_window(wall, mono):
                 with self.assertRaisesRegex(tx.Hold, "GATE_OFF|LAUNCH_AUTHORITY_MISSING"):
@@ -352,10 +397,9 @@ class R12R1(TestCase):
             self.assertTrue(path.exists())
             self.assertEqual(path.lstat().st_ino, before.st_ino)
         finally:
-            if created and foreign is not None:
-                foreign.close()
-                if path.exists() and path.lstat().st_ino == before.st_ino:
-                    path.unlink()
+            foreign.close()
+            if path.exists() and path.lstat().st_ino == before.st_ino:
+                path.unlink()
 
     def test_gates_and_budget_remain_off(self):
         self.assertFalse(v.LAB_EXECUTION_READY)
@@ -367,3 +411,159 @@ class R12R1(TestCase):
         self.assertIn("60<value[\"expires\"]-now<=600", source)
         self.assertIn("value[\"timer_margin_seconds\"]>=600", source)
         self.assertIn("value[\"timer_due\"]-now>=600", source)
+
+    def test_lock_identity_none_is_not_accepted(self):
+        root = _private_dir()
+        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        run_dir = root / ("run-" + RUN)
+        run_dir.mkdir(mode=0o700)
+        identity = v.acquire_run_lock(run_dir)
+        with self.assertRaisesRegex(tx.Hold, "LOCK_IDENTITY"):
+            v.verify_run_lock(run_dir, None)
+        self.assertEqual(v.verify_run_lock(run_dir, identity), identity)
+
+    def test_launch_child_is_kernel_bound_to_pinned_launcher(self):
+        from app.md08_f5n_r4g_handoff import bind_owned_launch_child
+        launcher = process_identity(os.getpid())
+        channel, child = socket.socketpair()
+        pid = os.fork()
+        if pid == 0:
+            channel.close()
+            try:
+                seen = process_identity(os.getppid())
+                if seen != launcher:
+                    os._exit(2)
+                try:
+                    bind_owned_launch_child({"run": RUN, "initial_state_sha": "a" * 64}, RUN)
+                except FileNotFoundError:
+                    d._send(child, {"ppid": seen["pid"], "hold": "missing"}, lambda: 2)
+                    os._exit(0)
+                except tx.Hold:
+                    d._send(child, {"ppid": seen["pid"], "hold": "hold"}, lambda: 2)
+                    os._exit(0)
+                os._exit(3)
+            except BaseException:
+                os._exit(1)
+        child.close()
+        reply = d._recv(channel, lambda: 2)
+        _, status = os.waitpid(pid, 0)
+        channel.close()
+        self.assertTrue(os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0)
+        self.assertEqual(reply["ppid"], launcher["pid"])
+        self.assertIn(reply["hold"], ("missing", "hold"))
+        self.assertNotEqual(pid, launcher["pid"])
+
+    def test_session_inventory_requires_all_roles(self):
+        root = _private_dir()
+        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        with patch.object(v, "ROOT", root):
+            with self.assertRaisesRegex(tx.Hold, "SESSION_UNKNOWN"):
+                machine.load_session_inventory(_manifest())
+            _inventory(root, _roles())
+            value, pids = machine.load_session_inventory(_manifest())
+            self.assertEqual(set(value["roles"]), set(machine.SESSION_ROLES))
+            self.assertEqual(len(pids), 7)
+            (root / ("observer-ledgers-" + RUN) / "role-inventory.json").write_bytes(encode({
+                "run": RUN, "roles": {"admin": 42}, "production_admission": "HOLD"}))
+            with self.assertRaisesRegex(tx.Hold, "SESSION_UNKNOWN"):
+                machine.load_session_inventory(_manifest())
+        unknown = _Observer(99, absent={42: True})
+        with self.assertRaisesRegex(tx.Hold, "CATALOG_UNKNOWN"):
+            machine.observe_owned_sessions(
+                unknown, {"run": RUN, "cluster": CLUSTER}, _review(), [42], lambda: 1)
+
+    def test_owned_socket_absence_and_partial_bind_hold(self):
+        root = _private_dir()
+        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        path = root / "partial.sock"
+        try:
+            listener, owned = coord._bind_unix_at(path, production_root=False)
+        except OSError as exc:
+            if getattr(exc, "errno", None) in (1, 13):
+                self.skipTest("AF_UNIX socket creation denied")
+            raise
+        self.addCleanup(listener.close)
+        self.assertTrue(path.exists())
+        listener.close()
+        path.unlink()
+        with self.assertRaisesRegex(tx.Hold, "SOCKET_ABSENT"):
+            coord.release_owned_unix(path, owned, os.getpid())
+        with patch.object(coord.os, "chmod", side_effect=OSError("chmod")):
+            failed = root / "chmod.sock"
+            with self.assertRaises(OSError):
+                coord._bind_unix_at(failed, production_root=False)
+            self.assertFalse(failed.exists())
+
+    def test_nested_ipc_refresh_forward_inverse_final_and_rejects(self):
+        wall, mono = time.time(), time.monotonic()
+        hard = (wall + 58, mono + 58)
+
+        def runner(channel):
+            independent.worker_phase_deadline("refresh", time.time() + 4.5, time.monotonic() + 4.5)
+            independent.worker_phase_deadline("forward", time.time() + 20, time.monotonic() + 20)
+            independent.worker_phase_deadline("inverse", time.time() + 20, time.monotonic() + 20)
+            independent.tighten_worker_deadline(time.time() + 4, time.monotonic() + 4)
+            d._send(channel, {"ok": True, "pid": os.getpid()}, lambda: 2)
+
+        def reserved():
+            owner = reap.ParentExecution(hard[0], hard[1])
+            with common_window(hard[0], hard[1]):
+                with owner:
+                    channel, child = owner.launch("runner", runner)
+
+                    def guard():
+                        coord.drain_nested_ipc(child, owner.guard)
+                        return owner.guard()
+                    token = coord.PARENT_SUPERVISION.set(
+                        {"manager": owner, "child": child, "guard": guard, "scope": None})
+                    try:
+                        reply = coord.supervised_recv(channel, guard)
+                    finally:
+                        coord.PARENT_SUPERVISION.reset(token)
+                    if child.wait(2) != 0:
+                        raise tx.Hold("R4G_R12_RUNNER_EXIT")
+            return reply
+
+        result = independent._bounded_work(
+            reserved, hard[0] - 0.3, hard[1] - 0.3, return_value=True,
+            hard_end=hard, deadline_updates=True, phase_updates=True)
+        self.assertEqual(result["ok"], True)
+        self.assertNotEqual(result["pid"], os.getpid())
+
+        cutoff = independent.PhaseCutoff(hard)
+        with self.assertRaisesRegex(tx.Hold, "PHASE"):
+            cutoff.advance("forward", [time.time() + 4, time.monotonic() + 4])
+        cutoff.advance("refresh", [time.time() + 4, time.monotonic() + 4])
+        with self.assertRaisesRegex(tx.Hold, "PHASE"):
+            cutoff.advance("refresh", [time.time() + 4, time.monotonic() + 4])
+
+        def forged(channel):
+            ipc = None
+            d._send(channel, {"phase": ["refresh", time.time() + 4, time.monotonic() + 4],
+                              "pid": os.getpid() + 1}, lambda: 2)
+
+        parent, child_sock = socket.socketpair()
+        pid = os.fork()
+        if pid == 0:
+            parent.close()
+            try:
+                forged(child_sock)
+            finally:
+                os._exit(0)
+        child_sock.close()
+        with self.assertRaisesRegex(tx.Hold, "NESTED_IPC"):
+            coord._forward_nested_ipc(parent, pid, lambda: 2)
+        os.waitpid(pid, 0)
+        parent.close()
+
+        silent, peer = socket.socketpair()
+        try:
+            with self.assertRaises((tx.Hold, socket.timeout, TimeoutError, OSError)):
+                coord.supervised_recv(silent, lambda: 0.05)
+        finally:
+            silent.close()
+            peer.close()
+        self.assertEqual((d.FORWARD_SECONDS, d.INVERSE_SECONDS, d.FINAL_SECONDS), (25., 25., 5.))
+        source = Path(coord.__file__).read_text()
+        self.assertIn("min(wall_end, time.time() + d.REAP_SECONDS)", source)
+        self.assertIn("min(end, time.monotonic() + d.REAP_SECONDS)", source)
