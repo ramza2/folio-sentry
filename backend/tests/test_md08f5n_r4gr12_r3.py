@@ -589,6 +589,4 @@ class R12R3(TestCase):
         self.assertNotEqual(reached, "UNEXPECTED_COMPLETE")
         self.assertFalse((root / ("run-" + RUN) / "validation-complete.json").exists())
         self.assertFalse(Path("/run/f5n-r4g-validation").exists())
-        Path("/tmp/r12-d03-reach.txt").write_text(
-            "entry=R4G_VALIDATION_OFF_OR_RUNTIME\nproduction_parent=" + holds[0]
-            + "\nsynthetic_parent=" + reached + "\n")
+        self.assertFalse(Path("/tmp/r12-d03-reach.txt").exists())

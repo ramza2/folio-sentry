@@ -43,12 +43,21 @@ SESSION_FINAL = ContextVar("r4g_r12_session_final", default=None)
 SESSION_KERNEL = ContextVar("r4g_r12_session_kernel", default=None)
 SESSION_CLOSURES = ContextVar("r4g_r12_session_closures", default=None)
 SESSION_ACQUIRED = ContextVar("r4g_r12_session_acquired", default=None)
+SESSION_DURABLE = ContextVar("r4g_r12_session_durable", default=None)
 ACL_SLOT_ROLES = ("acl", "peer")
 DYNAMIC_ACQUIRE_ROLES = ("monitor", "witness", "peer", "checker_observer", "checker_admin",
                          "checker_work", "checker_catalog", "residual_observer",
                          "residual_confirm", "session_observer", "final_observer",
-                         "final_confirm")
+                         "final_confirm", "parent_admin", "admin", "acl",
+                         "backend", "md06", "backup", "relay", "comparison")
+REGISTRY_MARKER = "session-registry.json"
 ACQUIRE_INTENT_FIELDS = ("run", "role", "owner", "seq", "production_admission")
+ACQUISITION_FIELDS = ("run", "role", "pid", "owner", "intent", "source", "backend_start",
+                      "cluster", "generation", "proc_start", "proc_parent", "postmaster_pid",
+                      "postmaster_start", "namespace", "production_admission")
+CLOSURE_FIELDS = ("pid", "role", "backend_start", "cluster", "generation", "owner_process",
+                  "proc_start", "proc_parent", "postmaster_pid", "postmaster_start",
+                  "namespace", "exited", "production_admission")
 
 
 def lab_lock_paths(root):
@@ -178,9 +187,17 @@ def close_session_registry():
 
 
 def clear_session_final():
+    durable = SESSION_DURABLE.get()
+    if durable is not None:
+        for pin in list(durable.get("pins", {}).values()):
+            try:
+                _close_fd(pin.get("fd"))
+            except Exception:
+                pass
     SESSION_FINAL.set(None)
     SESSION_CLOSURES.set(None)
     SESSION_ACQUIRED.set(None)
+    SESSION_DURABLE.set(None)
 
 
 def _inode(path):
@@ -242,9 +259,107 @@ def record_session_closure(receipt):
     return receipt
 
 
+def registry_active(run):
+    require(ops.hex64(run), "R4G_R12_RUN")
+    return os.path.lexists(session_ledger(run) / REGISTRY_MARKER)
+
+
 def begin_session_acquisitions(run):
-    require(ops.hex64(run) and SESSION_ACQUIRED.get() is None, "R4G_R12_SESSION_REPLAY")
+    require(ops.hex64(run) and SESSION_ACQUIRED.get() is None and SESSION_DURABLE.get() is None,
+            "R4G_R12_SESSION_REPLAY")
+    root = session_ledger(run)
+    require(root.is_dir(), "R4G_R12_SESSION_UNKNOWN")
+    marker = root / REGISTRY_MARKER
+    require(not os.path.lexists(marker), "R4G_R12_SESSION_REPLAY")
+    ops.once(marker, encode({"run": run, "production_admission": "HOLD"}))
+    SESSION_DURABLE.set({"run": run, "pins": {}, "reserved": {}})
     return SESSION_ACQUIRED.set({"run": run, "items": {}})
+
+
+def _durable(run):
+    durable = SESSION_DURABLE.get()
+    require(durable is not None and durable["run"] == run, "R4G_R12_SESSION_UNKNOWN")
+    return durable
+
+
+def _pin_durable(path):
+    """Keep an open descriptor and the canonical identity of one ledger original."""
+    require(path.is_file() and not path.is_symlink(), "R4G_R12_SESSION_UNKNOWN")
+    ops.private(path.lstat())
+    fd, signature, digest = _open_pin(path)
+    info = os.fstat(fd)
+    require(info.st_nlink == 1 and info.st_uid == os.geteuid(), "R4G_R12_SESSION_SEAL_DRIFT")
+    return {"path": str(path), "fd": fd, "signature": tuple(signature), "digest": digest,
+            "inode": _inode(path), "owner": info.st_uid, "nlink": info.st_nlink,
+            "mode": info.st_mode}
+
+
+def _revalidate_durable(pin):
+    path = Path(pin["path"])
+    require(path.is_file() and not path.is_symlink(), "R4G_R12_SESSION_SEAL_DRIFT")
+    held = os.fstat(pin["fd"])
+    live = path.lstat()
+    raw = ops.read(path, limit=65536)
+    require((held.st_dev, held.st_ino, held.st_nlink) == (live.st_dev, live.st_ino, 1)
+            and held.st_uid == pin["owner"] == live.st_uid
+            and held.st_nlink == pin["nlink"] == 1
+            and held.st_mode == pin["mode"] == live.st_mode
+            and tuple(_session_sig(path)) == pin["signature"]
+            and _inode(path) == pin["inode"]
+            and ops.digest(raw) == pin["digest"],
+            "R4G_R12_SESSION_SEAL_DRIFT")
+    return raw
+
+
+def reserve_connect_intent(manifest, role, owner):
+    """Parent writes and pins the acquisition intent before any connect."""
+    require(role in DYNAMIC_ACQUIRE_ROLES and type(owner) is int and owner > 0,
+            "R4G_R12_SESSION_UNKNOWN")
+    store = _acquired_store(manifest["run"])
+    durable = _durable(manifest["run"])
+    root = session_ledger(manifest["run"])
+    require(root.is_dir(), "R4G_R12_SESSION_UNKNOWN")
+    seq = 0
+    while os.path.lexists(root / ("connect-intent-" + role + "-" + str(seq) + ".json")):
+        seq += 1
+        require(seq < 64, "R4G_R12_SESSION_UNKNOWN")
+    path = root / ("connect-intent-" + role + "-" + str(seq) + ".json")
+    raw = encode({"run": manifest["run"], "role": role, "owner": owner, "seq": seq,
+                  "production_admission": "HOLD"})
+    ops.once(path, raw)
+    durable["pins"][path.name] = _pin_durable(path)
+    durable["reserved"][path.name] = {"role": role, "owner": owner, "seq": seq, "used": False}
+    require(store["run"] == manifest["run"], "R4G_R12_SESSION_UNKNOWN")
+    return path
+
+
+def claim_connect_intent(manifest, role, owner):
+    """Child may connect only after the parent reserved this exact intent."""
+    require(role in DYNAMIC_ACQUIRE_ROLES and type(owner) is int and owner > 0,
+            "R4G_R12_SESSION_UNKNOWN")
+    root = session_ledger(manifest["run"])
+    require(root.is_dir(), "R4G_R12_SESSION_UNKNOWN")
+    hits = []
+    for path in sorted(root.glob("connect-intent-" + role + "-*.json")):
+        require(path.is_file() and not path.is_symlink(), "R4G_R12_SESSION_UNKNOWN")
+        raw = ops.read(path, limit=65536)
+        value = json.loads(raw)
+        require(encode(value) == raw and set(value) == set(ACQUIRE_INTENT_FIELDS)
+                and value["run"] == manifest["run"] and value["role"] == role
+                and value["production_admission"] == "HOLD",
+                "R4G_R12_SESSION_UNKNOWN")
+        if value["owner"] != owner:
+            continue
+        taken = False
+        for acquired in root.glob("acquisition-*.json"):
+            item = json.loads(ops.read(acquired, limit=65536))
+            if item.get("intent") == path.name:
+                taken = True
+                break
+        if not taken:
+            hits.append(path)
+    require(len(hits) == 1, "R4G_R12_SESSION_UNKNOWN")
+    return hits[0]
 
 
 def _acquired_store(run):
@@ -269,6 +384,25 @@ def record_parent_acquisition(manifest, record, binding, *, intent, source):
             "namespace": binding["namespace"], "intent": intent,
             "source": source, "owner": record["owner_process"], "closed": False}
     root = session_ledger(manifest["run"])
+    intent_path = root / intent
+    require(intent_path.is_file() and not intent_path.is_symlink(), "R4G_R12_SESSION_UNKNOWN")
+    intent_raw = ops.read(intent_path, limit=65536)
+    intent_value = json.loads(intent_raw)
+    require(encode(intent_value) == intent_raw and set(intent_value) == set(ACQUIRE_INTENT_FIELDS)
+            and intent_value["run"] == manifest["run"] and intent_value["role"] == record["role"]
+            and intent_value["owner"] == record["owner_process"]
+            and intent_value["production_admission"] == "HOLD",
+            "R4G_R12_SESSION_UNKNOWN")
+    durable = SESSION_DURABLE.get()
+    if durable is None:
+        SESSION_DURABLE.set({"run": manifest["run"], "pins": {}, "reserved": {}})
+        durable = SESSION_DURABLE.get()
+    require(durable["run"] == manifest["run"], "R4G_R12_SESSION_UNKNOWN")
+    if intent not in durable["pins"]:
+        durable["pins"][intent] = _pin_durable(intent_path)
+    else:
+        require(_revalidate_durable(durable["pins"][intent]) == intent_raw,
+                "R4G_R12_SESSION_SEAL_DRIFT")
     path = root / ("acquisition-" + record["role"] + "-" + str(pid) + ".json")
     raw = encode({"run": manifest["run"], "role": record["role"], "pid": pid,
                   "owner": record["owner_process"], "intent": intent, "source": source,
@@ -280,6 +414,9 @@ def record_parent_acquisition(manifest, record, binding, *, intent, source):
                   "namespace": binding["namespace"], "production_admission": "HOLD"})
     ops.once(path, raw)
     require(ops.read(path, limit=65536) == raw, "R4G_R12_SESSION_SEAL_DRIFT")
+    durable["pins"][path.name] = _pin_durable(path)
+    if intent in durable["reserved"]:
+        durable["reserved"][intent]["used"] = True
     store["items"][pid] = item
     return item
 
@@ -326,32 +463,114 @@ def expected_session_pids(manifest):
     return expected
 
 
+def _ledger_original_names(run):
+    root = session_ledger(run)
+    require(root.is_dir() and not root.is_symlink(), "R4G_R12_SESSION_UNKNOWN")
+    intents, acquisitions = [], []
+    for path in sorted(root.iterdir()):
+        if path.name.startswith("connect-intent-") and path.name.endswith(".json"):
+            intents.append(path.name)
+        elif path.name.startswith("acquisition-") and path.name.endswith(".json"):
+            acquisitions.append(path.name)
+    return intents, acquisitions
+
+
 def require_complete_session_set(manifest):
     """Intent, acquisition, kernel bind and closure must be one exact set."""
     expected = expected_session_pids(manifest)
     store = SESSION_ACQUIRED.get()
     require(store is not None and store["run"] == manifest["run"], "R4G_R12_SESSION_UNKNOWN")
+    durable = SESSION_DURABLE.get()
+    require(durable is not None and durable["run"] == manifest["run"], "R4G_R12_SESSION_UNKNOWN")
     intents = load_connect_intents(manifest["run"])
+    intent_names, acquisition_names = _ledger_original_names(manifest["run"])
+    require(intent_names == [name for name, _intent in intents], "R4G_R12_SESSION_UNKNOWN")
     matched = []
     for name, intent in intents:
         hits = [pid for pid, item in store["items"].items()
-                if item["intent"] == name and item["record"]["role"] == intent["role"]]
+                if item["intent"] == name and item["record"]["role"] == intent["role"]
+                and item["owner"] == intent["owner"]]
         require(len(hits) == 1, "R4G_R12_SESSION_UNKNOWN")
+        pin = durable["pins"].get(name)
+        require(pin is not None, "R4G_R12_SESSION_UNKNOWN")
+        raw = _revalidate_durable(pin)
+        value = json.loads(raw)
+        require(value == intent and value["owner"] == store["items"][hits[0]]["owner"],
+                "R4G_R12_SESSION_SEAL_DRIFT")
         matched.append(name)
-    require(len(matched) == len(intents), "R4G_R12_SESSION_UNKNOWN")
-    for item in store["items"].values():
+    require(len(matched) == len(intents) == len(store["items"]), "R4G_R12_SESSION_UNKNOWN")
+    expected_acquisitions = sorted(
+        "acquisition-" + item["record"]["role"] + "-" + str(pid) + ".json"
+        for pid, item in store["items"].items())
+    require(acquisition_names == expected_acquisitions, "R4G_R12_SESSION_UNKNOWN")
+    root = session_ledger(manifest["run"])
+    for pid, item in store["items"].items():
         require(item["intent"] in {name for name, _intent in intents},
                 "R4G_R12_SESSION_UNKNOWN")
         require(item.get("closed") is True, "R4G_R12_SESSION_UNREAPED")
+        name = "acquisition-" + item["record"]["role"] + "-" + str(pid) + ".json"
+        pin = durable["pins"].get(name)
+        require(pin is not None, "R4G_R12_SESSION_UNKNOWN")
+        raw = _revalidate_durable(pin)
+        value = json.loads(raw)
+        require(encode(value) == raw and set(value) == set(ACQUISITION_FIELDS)
+                and value["pid"] == pid and value["role"] == item["record"]["role"]
+                and value["owner"] == item["owner"] == item["record"]["owner_process"]
+                and value["intent"] == item["intent"]
+                and value["backend_start"] == item["record"]["backend_start"]
+                and value["cluster"] == item["record"]["cluster"]
+                and value["generation"] == item["record"]["generation"]
+                and value["proc_start"] == item["proc_start"]
+                and value["proc_parent"] == item["proc_parent"]
+                and value["postmaster_pid"] == item["postmaster_pid"]
+                and value["postmaster_start"] == item["postmaster_start"]
+                and value["namespace"] == item["namespace"]
+                and value["production_admission"] == "HOLD",
+                "R4G_R12_SESSION_SEAL_DRIFT")
+        require((root / name).is_file(), "R4G_R12_SESSION_UNKNOWN")
     kernel = SESSION_KERNEL.get() or {}
+    require(set(kernel) == set(expected) and len(kernel) == len(expected),
+            "R4G_R12_SESSION_UNKNOWN")
     closures = list((SESSION_FINAL.get() or {}).get("closures") or SESSION_CLOSURES.get() or [])
     closed = [item.get("pid") for item in closures]
     require(len(closed) == len(set(closed)) and set(closed) == set(expected)
             and len(closed) == len(expected), "R4G_R12_SESSION_UNKNOWN")
-    for pid in expected:
+    inventory, _pids = load_session_inventory(manifest)
+    for receipt in closures:
+        pid = receipt.get("pid")
         binding = kernel.get(pid)
         require(binding is not None and binding.get("closed") is True
                 and binding.get("owner") == os.getpid(), "R4G_R12_PIDFD")
+        require(type(receipt) is dict and set(receipt) == set(CLOSURE_FIELDS)
+                and receipt["exited"] is True and receipt["production_admission"] == "HOLD"
+                and receipt["role"] == binding.get("role")
+                and receipt["backend_start"] == binding.get("backend_start")
+                and receipt["cluster"] == binding.get("cluster")
+                and receipt["generation"] == binding.get("generation")
+                and receipt["owner_process"] == binding.get("owner_process")
+                and receipt["proc_start"] == binding.get("proc_start")
+                and receipt["proc_parent"] == binding.get("proc_parent")
+                and receipt["postmaster_pid"] == binding.get("postmaster_pid")
+                and receipt["postmaster_start"] == binding.get("postmaster_start")
+                and receipt["namespace"] == binding.get("namespace"),
+                "R4G_R12_SESSION_SEAL_DRIFT")
+        acquired = store["items"].get(pid)
+        if acquired is not None:
+            require(receipt["role"] == acquired["record"]["role"]
+                    and receipt["backend_start"] == acquired["record"]["backend_start"]
+                    and receipt["generation"] == acquired["record"]["generation"]
+                    and receipt["owner_process"] == acquired["owner"]
+                    and receipt["proc_start"] == acquired["proc_start"]
+                    and receipt["namespace"] == acquired["namespace"],
+                    "R4G_R12_SESSION_SEAL_DRIFT")
+        else:
+            slot = inventory["sessions"].get(receipt["role"])
+            if slot is None or slot.get("pid") != pid:
+                slot = inventory["slots"].get(receipt["role"] + ":" + str(pid))
+            require(slot is not None and slot["generation"] == receipt["generation"]
+                    and slot["owner_process"] == receipt["owner_process"]
+                    and slot["pid"] == pid,
+                    "R4G_R12_SESSION_SEAL_DRIFT")
     return expected
 
 
@@ -391,7 +610,78 @@ def publish_session_final(manifest):
     raw = encode(value)
     ops.once(path, raw)
     require(ops.read(path, limit=65536) == raw, "R4G_R12_SESSION_SEAL_DRIFT")
-    return {"digest": ops.digest(raw), "inode": list(_inode(path)), "path": str(path)}
+    durable = _durable(manifest["run"])
+    durable["pins"][path.name] = _pin_durable(path)
+    durable["final"] = {"digest": ops.digest(raw), "inode": list(_inode(path)), "path": str(path)}
+    return dict(durable["final"])
+
+
+def session_original_inventory(manifest):
+    """Canonical inventory of every durable intent, acquisition and closure original."""
+    require_complete_session_set(manifest)
+    root = session_ledger(manifest["run"])
+    durable = _durable(manifest["run"])
+    files = {}
+    for name in sorted(durable["pins"]):
+        raw = _revalidate_durable(durable["pins"][name])
+        files[name] = {"digest": ops.digest(raw), "inode": list(_inode(root / name)),
+                       "owner": durable["pins"][name]["owner"],
+                       "nlink": durable["pins"][name]["nlink"]}
+    final = root / "session-final.json"
+    require(final.is_file() and "session-final.json" in files, "R4G_R12_SESSION_UNKNOWN")
+    return {"run": manifest["run"], "files": files,
+            "session_final_digest": files["session-final.json"]["digest"],
+            "session_final_inode": files["session-final.json"]["inode"],
+            "production_admission": "HOLD"}
+
+
+def publish_session_originals(manifest, observer):
+    """Copy session-final and the original inventory into the independent observer set."""
+    inventory = session_original_inventory(manifest)
+    root = session_ledger(manifest["run"])
+    final_raw = ops.read(root / "session-final.json", limit=65536)
+    require(observer.is_dir() and not observer.is_symlink(), "R4G_R12_SESSION_UNKNOWN")
+    ops.once(observer / "session-final.json", final_raw)
+    ops.once(observer / "session-originals.json", encode(inventory))
+    require(ops.read(observer / "session-final.json", limit=65536) == final_raw
+            and ops.read(observer / "session-originals.json", limit=65536) == encode(inventory),
+            "R4G_R12_SESSION_SEAL_DRIFT")
+    return inventory
+
+
+def verify_session_originals(run, independent):
+    """Archive and completion accept session originals only with the ledger copies."""
+    root = session_ledger(run)
+    final = root / "session-final.json"
+    present = type(independent) is dict and (
+        "session-final.json" in independent or "session-originals.json" in independent)
+    if not present and not os.path.lexists(final):
+        return None
+    require(present and os.path.lexists(final), "R4G_R12_SESSION_UNKNOWN")
+    raw = ops.read(final, limit=65536)
+    require(independent.get("session-final.json") == raw, "R4G_R12_SESSION_SEAL_DRIFT")
+    inventory_raw = independent.get("session-originals.json")
+    require(type(inventory_raw) is bytes, "R4G_R12_SESSION_UNKNOWN")
+    inventory = json.loads(inventory_raw)
+    require(encode(inventory) == inventory_raw and inventory.get("run") == run
+            and inventory.get("production_admission") == "HOLD"
+            and inventory.get("session_final_digest") == ops.digest(raw)
+            and inventory.get("session_final_inode") == list(_inode(final)),
+            "R4G_R12_SESSION_SEAL_DRIFT")
+    files = inventory.get("files")
+    require(type(files) is dict and "session-final.json" in files, "R4G_R12_SESSION_UNKNOWN")
+    intent_names, acquisition_names = _ledger_original_names(run)
+    require(set(files) == set(intent_names) | set(acquisition_names) | {"session-final.json"},
+            "R4G_R12_SESSION_UNKNOWN")
+    for name, item in files.items():
+        path = root / name
+        current = ops.read(path, limit=65536)
+        require(type(item) is dict and item.get("digest") == ops.digest(current)
+                and item.get("inode") == list(_inode(path))
+                and item.get("nlink") == 1 and path.lstat().st_nlink == 1
+                and path.lstat().st_uid == item.get("owner"),
+                "R4G_R12_SESSION_SEAL_DRIFT")
+    return inventory
 
 
 def readback_session_final(manifest, published):
@@ -409,6 +699,10 @@ def readback_session_final(manifest, published):
     require(encode(value) == raw and value.get("run") == manifest["run"]
             and value.get("production_admission") == "HOLD",
             "R4G_R12_SESSION_SEAL_DRIFT")
+    durable = _durable(manifest["run"])
+    pin = durable["pins"].get("session-final.json")
+    require(pin is not None and durable.get("final") == published, "R4G_R12_SESSION_SEAL_DRIFT")
+    require(_revalidate_durable(pin) == raw, "R4G_R12_SESSION_SEAL_DRIFT")
     require_complete_session_set(manifest)
     return value
 
@@ -875,7 +1169,11 @@ def wait_kernel_backend(pid, guard):
         return {"pid": pid, "role": binding.get("role"),
                 "backend_start": binding.get("backend_start"),
                 "cluster": binding.get("cluster"), "generation": binding.get("generation"),
-                "proc_start": binding["proc_start"], "namespace": binding["namespace"],
+                "owner_process": binding.get("owner_process"),
+                "proc_start": binding["proc_start"], "proc_parent": binding["proc_parent"],
+                "postmaster_pid": binding["postmaster_pid"],
+                "postmaster_start": binding["postmaster_start"],
+                "namespace": binding["namespace"],
                 "exited": True, "production_admission": "HOLD"}
     require(binding.get("owner") == os.getpid() and binding.get("closed") is False
             and type(binding.get("pidfd")) is int, "R4G_R12_PIDFD")
@@ -906,7 +1204,11 @@ def wait_kernel_backend(pid, guard):
     receipt = {"pid": pid, "role": binding.get("role"),
                "backend_start": binding.get("backend_start"),
                "cluster": binding.get("cluster"), "generation": binding.get("generation"),
-               "proc_start": binding["proc_start"], "namespace": binding["namespace"],
+               "owner_process": binding.get("owner_process"),
+               "proc_start": binding["proc_start"], "proc_parent": binding["proc_parent"],
+               "postmaster_pid": binding["postmaster_pid"],
+               "postmaster_start": binding["postmaster_start"],
+               "namespace": binding["namespace"],
                "exited": True, "production_admission": "HOLD"}
     pending = SESSION_CLOSURES.get()
     if pending is None:

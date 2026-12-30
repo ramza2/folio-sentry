@@ -83,6 +83,10 @@ def _combine(run,reviewed,raw,independent):
         require(independent.get("terminal.lifecycle-review.json")==lifecycle_raw and
                 site._root_pin(lifecycle_path.with_suffix(".sha256"))==ops.digest(lifecycle_raw),
                 "R4G_R7_LIFECYCLE_REVIEW_PIN")
+    from .md08_f5n_r4g_machine import verify_session_originals
+    session = verify_session_originals(run, independent)
+    if session is not None:
+        names.update(("session-final.json", "session-originals.json"))
     require(set(independent)==names and "inventory.json" not in raw,
             "R4G_ARCHIVE_INDEPENDENT_SET")
     witness_path=v.ROOT/("witness-review-"+run+".json")
