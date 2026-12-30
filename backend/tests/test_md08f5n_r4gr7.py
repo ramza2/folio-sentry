@@ -265,12 +265,15 @@ class Precompletion(TestCase):
 class MonitorWire(TestCase):
     """Real process/socket and immutable original files; local PG queries
     substituted at the driver boundary. No real DB connections."""
-    def run_wire(self, *, absent=True, wrong_pin=False):
+    def run_wire(self, *, absent=True, wrong_pin=False, handoff=False):
         from app import md08_f5n_r4g_lab as lab, md08_f5n_r4g_connect as connect
         from app import md08_f5n_r4g_checker as check, md08_f5n_ready as ready
         from app import md08_f5d_site as site
         from types import SimpleNamespace
         import secrets
+        from app.md08_f5d_evidence import fingerprint
+        generation_row=("123","1700000000.1")
+        review={**REVIEW,"sql_generation":fingerprint(generation_row)}
         manifest={"run":RUN,"cluster":"123"}
         with tempfile.TemporaryDirectory() as tmp,patch.object(v,"ROOT",Path(tmp)), \
              patch.object(v,"MANIFEST",Path(tmp)/"review.json"),patch.object(v,"LAB_EXECUTION_READY",True), \
@@ -278,8 +281,7 @@ class MonitorWire(TestCase):
              patch.object(site,"_root_pin",side_effect=lambda path:ops.digest(encode(manifest)) if path==v.ANCHOR
                           else path.read_text().strip()),patch.object(ready,"peer",side_effect=lambda channel,uid:os.getppid()), \
              patch.object(check,"_admin",return_value=4321),patch.object(check,"_driver_pid",return_value=4321), \
-             patch.object(lab,"identity",return_value={"generation":REVIEW["sql_generation"],"pid":4321}), \
-             patch.object(connect,"_monitor_generation"):
+             patch.object(lab,"identity",return_value={"generation":review["sql_generation"],"pid":4321}):
             root=v.ROOT/("run-"+RUN);root.mkdir(mode=0o700)
             observer=v.ROOT/("observer-"+RUN);observer.mkdir(mode=0o700)
             ops.once(v.MANIFEST,encode(manifest))
@@ -289,6 +291,8 @@ class MonitorWire(TestCase):
             ops.once(root/b,encode({"run":RUN,"phase":"forward","pid":1234,"production_admission":"HOLD"}))
             def query(db,statement,guard,args=None):
                 guard()
+                if statement==connect.GENERATION_SQL:return generation_row
+                if statement==check.ADMIN_SQL:return ("123",4321,True,"folio","folio",True,17)
                 if statement==check.MONITOR_SQL:return (born,)
                 if statement==check.ABSENT_SQL:
                     if args!=(1234,):raise AssertionError("wrong PID")
@@ -297,22 +301,28 @@ class MonitorWire(TestCase):
             w,m=time.time()+3,time.monotonic()+3
             def work(channel):
                 if channel.recv(1)!=b"x":raise RuntimeError("start")
-                c.serve_lab_monitor(channel,manifest,REVIEW,Mock(),m,w,supervisor=None)
+                c.serve_lab_monitor(channel,manifest,review,Mock(),m,w,supervisor=None)
             with patch.object(check,"_query",side_effect=query):
                 chan,child=sql.launch(work)
             client=connect.BoundedMonitorClient(chan,m,"123");client.run=RUN
-            client.generation=REVIEW["sql_generation"];client.invalid=False
+            client.generation=review["sql_generation"];client.invalid=False
             client.peer_identity=client.worker_identity=process_identity(child.pid)
             client.info=SimpleNamespace(backend_pid=4321)
-            machine=SimpleNamespace(root=root,manifest=manifest,review=REVIEW)
+            machine=SimpleNamespace(root=root,manifest=manifest,review=review)
             control=v.ROOT/("monitor-review-"+RUN+".json")
             control_bytes=encode({"run":RUN,"manifest_sha":ops.digest(encode(manifest)),
-                "review_sha":ops.digest(encode(REVIEW)),"monitor":client.peer_identity,"backend_pid":4321,
+                "review_sha":ops.digest(encode(review)),"monitor":client.peer_identity,"backend_pid":4321,
                 "production_admission":"HOLD"})
             ops.once(control,control_bytes);ops.once(control.with_suffix(".sha256"),
                 (("f"*64 if wrong_pin else ops.digest(control_bytes))+"\n").encode())
             try:
                 chan.send(b"x")
+                if handoff:
+                    with self.assertRaisesRegex(tx.Hold,"R4G_MONITOR_QUERY"):
+                        client.execute("SELECT 1")
+                    with self.assertRaisesRegex(tx.Hold,"R4G_MONITOR_ARGS"):
+                        client.execute(connect.GENERATION_SQL,(1234,))
+                    self.assertTrue(client.prove_absent(1234,begun,w,m))
                 if not absent or wrong_pin:
                     with self.assertRaises(Exception):c.prove_owned_absence(client,machine,"forward",w,m)
                     self.assertTrue(client.invalid);self.assertFalse((observer/e).exists())
@@ -321,7 +331,7 @@ class MonitorWire(TestCase):
                     self.assertTrue(c.prove_owned_absence(client,machine,"forward",w,m))
                     self.assertEqual(json.loads((observer/e).read_bytes())["pid"],1234)
                     request={"op":"finish","arg":4321,"run":RUN,"cluster":"123",
-                        "generation":REVIEW["sql_generation"],"nonce":secrets.token_hex(32),
+                        "generation":review["sql_generation"],"nonce":secrets.token_hex(32),
                         "expires":min(w,time.time()+1),"mono_end":min(m,time.monotonic()+1)}
                     d._send(chan,request,lambda:.5)
                     self.assertEqual(child.wait(2),0)
@@ -331,6 +341,7 @@ class MonitorWire(TestCase):
     def test_independent_actual_wire_original(self):self.run_wire()
     def test_backend_still_present_blocks_original(self):self.run_wire(absent=False)
     def test_bad_root_pin_blocks_original(self):self.run_wire(wrong_pin=True)
+    def test_handoff_generation_fixed_query(self):self.run_wire(handoff=True)
 
 class RealEntrypoint(TestCase):
     def test_actual_supervised_entry_build_failure_preserves_reservation(self):

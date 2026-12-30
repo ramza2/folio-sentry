@@ -20,7 +20,10 @@ from . import md08_f5d_ops as ops
 CONTEXT_ROOT = Path("/run/folio-sentry-f5n-r4g-contexts")
 WITNESS_SOCKET = Path("/run/folio-sentry-f5n-r4g-witness/observer.sock")
 MONITOR_SOCKET = Path("/run/folio-sentry-f5n-r4g-monitor/observer.sock")
-MONITOR_QUERIES = {"identity":check.ADMIN_SQL,"born":check.MONITOR_SQL,"absent":check.ABSENT_SQL}
+GENERATION_SQL = """SELECT system_identifier::text,
+extract(epoch FROM pg_postmaster_start_time())::text FROM pg_control_system()"""
+MONITOR_QUERIES = {"identity":check.ADMIN_SQL,"born":check.MONITOR_SQL,"absent":check.ABSENT_SQL,
+                   "generation":GENERATION_SQL}
 
 
 def _private_passfile():
@@ -227,8 +230,6 @@ class MonitorClient:
     def close(self):self.sock.close()
 
 
-GENERATION_SQL = """SELECT system_identifier::text,
-extract(epoch FROM pg_postmaster_start_time())::text FROM pg_control_system()"""
 STATUS_SQL = "SELECT pg_xact_status(%s::xid8)"
 
 

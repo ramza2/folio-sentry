@@ -1343,7 +1343,8 @@ def kernel_backend_gone(pid, start, namespace):
     try:
         raw = (proc / "stat").read_text()
         pid_ns = os.readlink(str(proc / "ns" / "pid"))
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
+        # /proc can return ESRCH as the confirmed pidfd exit races a read.
         return True
     except OSError:
         require(False, "R4G_R12_SESSION_UNKNOWN")

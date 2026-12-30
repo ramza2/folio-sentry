@@ -157,6 +157,50 @@ class R12R4(TestCase):
         self.addCleanup(patcher.stop)
         self.addCleanup(lambda: shutil.rmtree(data, ignore_errors=True))
 
+    def test_pidfd_exit_race_esrch_only(self):
+        # Linux may return ESRCH while the already-readable pidfd's
+        # /proc entry disappears. Generic I/O/permission failures are not exit.
+        import errno
+        namespace = machine.current_pid_namespace()
+        for where in ("stat", "namespace"):
+            with self.subTest(where=where):
+                backend, hold_w = _spawn()
+                record = {"role": "acl", "pid": backend, "backend_start": BORN,
+                          "cluster": CLUSTER, "generation": GENERATION,
+                          "owner_process": os.getpid()}
+                try:
+                    binding = machine.bind_kernel_backend(record)
+                    os.write(hold_w, b"x")
+                    os.close(hold_w)
+                    hold_w = None
+                    original_read, original_link = Path.read_text, os.readlink
+                    def read(path, *args, **kwargs):
+                        if where == "stat" and str(path) == f"/proc/{backend}/stat":
+                            raise ProcessLookupError(errno.ESRCH, "exited")
+                        if where == "namespace" and str(path) == f"/proc/{backend}/stat":
+                            # A valid stat from the instant before the exit.
+                            fields = ["S"] + ["0"] * 18 + [binding["proc_start"]]
+                            return f"{backend} (backend) " + " ".join(fields)
+                        return original_read(path, *args, **kwargs)
+                    def link(path, *args, **kwargs):
+                        if where == "namespace" and str(path) == f"/proc/{backend}/ns/pid":
+                            raise ProcessLookupError(errno.ESRCH, "exited")
+                        return original_link(path, *args, **kwargs)
+                    with patch.object(Path,"read_text",read), patch.object(os,"readlink",link):
+                        receipt = machine.wait_kernel_backend(backend,lambda:2)
+                    self.assertTrue(receipt["exited"])
+                    self.assertTrue(binding["closed"])
+                finally:
+                    _stop(backend, hold_w) if hold_w is not None else os.waitpid(backend,0)
+        with patch.object(Path,"read_text",side_effect=PermissionError(errno.EACCES,"blocked")):
+            with self.assertRaisesRegex(tx.Hold,"R4G_R12_SESSION_UNKNOWN"):
+                machine.kernel_backend_gone(123, "1", namespace)
+        with patch.object(Path,"read_text",side_effect=OSError(errno.EIO,"unknown")):
+            with self.assertRaisesRegex(tx.Hold,"R4G_R12_SESSION_UNKNOWN"):
+                machine.kernel_backend_gone(123, "1", namespace)
+        with self.assertRaisesRegex(tx.Hold,"R4G_R12_PID_NAMESPACE"):
+            machine.kernel_backend_gone(123,"1","pid:[0]")
+
     def _clean(self):
         root = _private_dir()
         self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
