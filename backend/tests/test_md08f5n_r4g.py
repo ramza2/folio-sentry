@@ -110,7 +110,17 @@ class History(TestCase):
 
     def test_prior_replaced_even_with_repin(self):
         file=self.root/"projection-prior"/"md06-schedule.json"
-        raw=file.read_bytes();file.unlink();file.write_bytes(raw);file.chmod(0o600)
+        raw=file.read_bytes()
+        before=list(h.signature(file.lstat()))
+        # Allocate the replacement while the original inode is still linked.
+        # Immediate unlink+recreate can reuse the same inode and timestamps,
+        # which is not a visible prior replacement for the journal identity check.
+        replacement=file.with_name(file.name+".replacement")
+        replacement.write_bytes(raw);replacement.chmod(0o600)
+        file.unlink()
+        os.replace(replacement,file)
+        self.assertEqual(file.read_bytes(),raw)
+        self.assertNotEqual(list(h.signature(file.lstat())),before)
         with self.assertRaisesRegex(tx.Hold,"JOURNAL_ORIGINAL"):self.check(self.digest())
 
 
