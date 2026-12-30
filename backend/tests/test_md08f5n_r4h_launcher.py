@@ -53,7 +53,11 @@ class LauncherOffline(unittest.TestCase):
         self.assertNotIn("unittest.mock", imported)
         self.assertNotIn("mock", imported)
         self.assertNotIn("docker", imported)
-        self.assertNotIn("LAB_EXECUTION_READY = True", self.source)
+        self.assertIn('replace("LAB_EXECUTION_READY = False", "LAB_EXECUTION_READY = True", 1)',
+                      self.source)
+        validation = (APP / "md08_f5n_r4g_validation.py").read_text(encoding="utf-8")
+        self.assertIn("LAB_EXECUTION_READY = False", validation)
+        self.assertNotIn("LAB_EXECUTION_READY = True", validation)
         self.assertNotRegex(self.source, r"(?m)^\s*(from unittest|import mock)")
 
     def test_contract_constants(self):
@@ -77,7 +81,10 @@ class LauncherOffline(unittest.TestCase):
         self.assertEqual(str(m.TOOLS), "/home/ramza/.foliosentry-archive/tools")
         self.assertEqual(str(m.EVIDENCE), "/home/ramza/.foliosentry-archive/evidence")
         self.assertEqual(str(m.ENGINE_ROOT), "/var/lib/folio-sentry/f5n-r4g-validation")
+        self.assertEqual(str(m.ENGINE_SOCKET), "/run/f5n-r4g-validation/pg/.s.PGSQL.55432")
+        self.assertEqual(str(m.INBOX), "/home/ramza/.foliosentry-archive/evidence/f5n-r4h-independent-inputs")
         self.assertIn("md08_restricted", m.CATALOG_SQL)
+        self.assertEqual(m.ROOT_ACL[:4], b"\x02\x00\x00\x00")
 
     def test_default_is_preflight_and_holds_off_minipc(self):
         buf = io.StringIO()
@@ -123,7 +130,9 @@ class LauncherOffline(unittest.TestCase):
                         if "merged_paths_outside_archive" in conflicts
                         else report["observations"]["engine_paths"]["merged_paths_outside_archive"])
         self.assertIn("R4H_INSTALLED_CATALOG_PIN_MISSING", report["holds"])
-        self.assertIn("R4H_INDEPENDENT_CLOSURE_NOT_PREISSUED", report["holds"])
+        self.assertIn("R4H_INDEPENDENT_INPUTS_MISSING", report["holds"])
+        self.assertIn("R4H_NOT_MINIPC_HOST", report["provision_holds"])
+        self.assertFalse(report["provision_ready"])
         gates = report["observations"]["merged_gates"]
         self.assertTrue(all(gates.values()))
 

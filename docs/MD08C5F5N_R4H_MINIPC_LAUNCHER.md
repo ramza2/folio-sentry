@@ -9,7 +9,9 @@
 - 단일 PuTTY launcher: `backend/scripts/md08f5n_r4h_minipc_launcher.py`
 - 기본 동작은 읽기 전용 preflight
 - `--confirm F5N_R4H_MINIPC_ISOLATED_PREPARE_AND_EXECUTE` 일 때만 준비+실행을 시도
+- MiniPC root에서 provision blocker가 없으면 격리 namespace에서 tmpfs overlay, loopback runner, private peer netns, UID 70 PG17 전용 소켓을 실제로 준비한다
 - 기존 고정 엔진 `run_validation` / `parent_run` / MD06 refresh / ACL·TLS·HBA / Monitor·Witness / independent archive 를 그대로 사용
+- 독립 입력함 `evidence/f5n-r4h-independent-inputs` 가 없으면 엔진을 호출하지 않고 HOLD
 - merged 4 gate (`LAB_EXECUTION_READY`, `LIVE_ENABLED`, `ENABLED`, `TRANSITION_ENABLED`) 는 OFF 유지
 - 신규 host 쓰기는 `/home/ramza/.foliosentry-archive/tools` 및 `/home/ramza/.foliosentry-archive/evidence` 만 허용
 
@@ -23,14 +25,18 @@
 
 읽기 전용:
 
+운영 Git `/home/ramza/folio-sentry` 는 `--repo` 로 쓰지 않는다. 검토된 소스 복사본을 archive 아래에 둔다.
+
 ```bash
-python3 -I -B /path/to/backend/scripts/md08f5n_r4h_minipc_launcher.py --preflight-only
+python3 -I -B /home/ramza/.foliosentry-archive/tools/md08f5n_r4h_minipc_launcher.py \
+  --preflight-only --repo /home/ramza/.foliosentry-archive/tools/reviewed-src
 ```
 
 검토 후 준비+실행 시도 (root, host `ramzaminiserver`):
 
 ```bash
 sudo python3 -I -B /home/ramza/.foliosentry-archive/tools/md08f5n_r4h_minipc_launcher.py \
+  --repo /home/ramza/.foliosentry-archive/tools/reviewed-src \
   --confirm F5N_R4H_MINIPC_ISOLATED_PREPARE_AND_EXECUTE
 ```
 
@@ -50,7 +56,9 @@ launcher는 아래를 관측하지 못하면 실행을 시작하지 않는다. �
 | `R4H_CATALOG_BASELINE_ROWS` | `md08_f5n_r4g_checker.py` baseline `len(rows)==189`. fresh initdb는 HOLD |
 | `R4H_INSTALLED_CATALOG_PIN_MISSING` | installed catalog pin 독립 원본 없음 |
 | `R4H_CANDIDATE_VENV_PIN_UNVERIFIED` | 기존 후보 venv tree pin 재확인 전 HOLD |
-| `R4H_INDEPENDENT_CLOSURE_NOT_PREISSUED` | `reviewed-closure-*` / `reviewed-archive-input-*` 는 launcher가 발행하지 않음 (`md08_f5n_r4g_archive.py`, `md08_f5n_r4g_validation.py` `_prior_complete`) |
+| `R4H_INDEPENDENT_INPUTS_MISSING` | `evidence/f5n-r4h-independent-inputs` 독립 원본 없음. launcher가 review/launch/owner/peer/HBA/TLS/catalog schema를 만들지 않음 |
+| `R4H_INDEPENDENT_PROVISION_INCOMPLETE` | 격리 관측 후에도 189행 catalog·pin·review가 부족하면 엔진 호출 전 HOLD |
+| `R4H_INDEPENDENT_CLOSURE_NOT_PREISSUED` | 다음 시나리오 전에 `reviewed-closure-*` 가 독립 발행되어야 함 (`md08_f5n_r4g_archive.py`, `md08_f5n_r4g_validation.py` `_prior_complete`) |
 | `R4H_TIMER_MARGIN` | 실제 `systemctl --user` 관측 후 600초 미만이면 HOLD |
 | `R4H_R2_JOURNAL_*` | R2 journal pin 재읽기 실패 시 HOLD |
 | `R4H_MD06_*` | live MD06 6원본 독립 재읽기 실패 시 HOLD |
