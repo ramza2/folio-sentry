@@ -794,9 +794,15 @@ def _audit_validation_records(records,pin,*,review,document,bound):
     terminal.validate_intent(intent,run,phase,common,now=receipt["observed"]-.000001,
         mono=receipt["observed_mono"]-.000001,expires=intent["wall_end"],mono_end=intent["mono_end"])
     ledgers=json.loads(records["session-ledger-bundle.json"])
-    # Same independent monitor across all session ledgers and terminal receipt.
-    monitor_pid=verify_session_bundle(ledgers,candidate,{k:json.loads(raw) for k,raw in records.items()},review)
+    # Ledger absence is the sealed checker observer. Terminal close and phase
+    # SQL absence are the separate monitor. Neither receipt PID is authority.
+    observer_pid,monitor_pid,witness_pid=_sealed_role_pids(manifest,review)
+    ledger_pid=verify_session_bundle(ledgers,candidate,{k:json.loads(raw) for k,raw in records.items()},review)
+    require(ledger_pid==observer_pid and ledger_pid!=monitor_pid,"R4G_VALIDATION_LEDGER_OBSERVER")
     terminal.verify_receipt(receipt,intent,monitor_pid,now=candidate["wall"]["final"],mono=candidate["mono"]["final"])
+    require(receipt["monitor"]["closed_backend"]==monitor_pid
+            and receipt["monitor"]["witness"]["witness_pid"]==witness_pid,
+            "R4G_VALIDATION_TERMINAL_ROLE")
     witness_raw=records["terminal.witness-review.json"]
     witness_review=json.loads(witness_raw)
     require(encode(witness_review)==witness_raw,"R4G_TERMINAL_WITNESS_REVIEW")
@@ -823,6 +829,13 @@ def _audit_validation_records(records,pin,*,review,document,bound):
                 "R4G_R7_LIFECYCLE_MISSING")
         lifecycle=completion.verify_lifecycle(records[completion.LIFECYCLE],receipt,intent,candidate,review)
         completion.verify_lifecycle_review(records["terminal.lifecycle-review.json"],lifecycle,manifest,review)
+        require(lifecycle["roles"]["monitor"]["backend"]["pid"]==monitor_pid
+                and lifecycle["roles"]["witness"]["backend"]["pid"]==witness_pid,
+                "R4G_VALIDATION_LIFECYCLE_ROLE")
+    session_outer={"session-final.json","session-originals.json"}
+    if session_outer & set(records):
+        require(session_outer <= set(records),"R4G_VALIDATION_SESSION_OUTER")
+        _verify_session_closure(records,manifest,review,observer_pid,monitor_pid,witness_pid,ledgers)
     r9=set()
     if "fault-originals.json" in records:
         from .md08_f5n_r4g_fault import validate_archived
@@ -831,7 +844,8 @@ def _audit_validation_records(records,pin,*,review,document,bound):
         require(encode(material)==raw and validate_archived(material,candidate,
                 json.loads(records["sql-forward.root-absence.json"]),records),"R4G_R9_ARCHIVED_FAULT")
         r9.add("fault-originals.json")
-    original={k:raw for k,raw in records.items() if k not in required|terminal_names|extended|r9}
+    original={k:raw for k,raw in records.items()
+              if k not in required|terminal_names|extended|r9|session_outer}
     # The core inventory is bound to the pre-terminal source records. The
     # outer inventory binds both additional terminal originals as well.
     core=_strict_records(candidate,original,review=review,document=document,bound=bound,independent=True)
@@ -841,6 +855,77 @@ def _audit_validation_records(records,pin,*,review,document,bound):
     return {**result,"scope":"ISOLATED_VALIDATION_ARCHIVE_CONSISTENCY_ONLY",
             "bundle_sha256":pin,"candidate_sha256":ops.digest(encode(candidate)),
             "production_admission":"HOLD"}
+
+
+def _sealed_role_pids(manifest, review):
+    """Role PIDs come from the verified handoff inventory, not a receipt claim."""
+    from .md08_f5n_r4g_machine import load_session_inventory
+    inventory, _pids = load_session_inventory(manifest)
+    sessions = inventory["sessions"]
+    observer = sessions["observer"]
+    monitor = sessions["monitor"]
+    witness = sessions["witness"]
+    require(inventory["cluster"] == review["cluster"] == manifest["cluster"]
+            and inventory["generation"] == review["sql_generation"]
+            and observer["generation"] == monitor["generation"] == witness["generation"] == inventory["generation"]
+            and observer["cluster"] == monitor["cluster"] == witness["cluster"] == inventory["cluster"]
+            and len({observer["pid"], monitor["pid"], witness["pid"]}) == 3,
+            "R4G_VALIDATION_ROLE_INVENTORY")
+    return observer["pid"], monitor["pid"], witness["pid"]
+
+
+def _verify_session_closure(records, manifest, review, observer_pid, monitor_pid, witness_pid, ledgers):
+    """Outer session originals must close the exact acquired role set."""
+    import json
+    from .md08_f5n_r4g_machine import CLOSURE_FIELDS, session_ledger
+    final = json.loads(records["session-final.json"])
+    require(encode(final) == records["session-final.json"] and final.get("run") == manifest["run"]
+            and final.get("cluster") == review["cluster"]
+            and final.get("generation") == review["sql_generation"]
+            and type(final.get("acquisitions")) is list and type(final.get("closures")) is list,
+            "R4G_VALIDATION_SESSION_FINAL")
+    acquired = {}
+    for item in final["acquisitions"]:
+        require(type(item) is dict and type(item.get("pid")) is int and item["pid"] > 0
+                and item["pid"] not in acquired and type(item.get("role")) is str
+                and type(item.get("owner")) is int and item["owner"] > 0,
+                "R4G_VALIDATION_SESSION_ACQUIRED")
+        acquired[item["pid"]] = item
+    closed = {}
+    for receipt in final["closures"]:
+        require(type(receipt) is dict and set(receipt) == set(CLOSURE_FIELDS)
+                and receipt["exited"] is True and receipt["production_admission"] == "HOLD"
+                and receipt["pid"] in acquired and receipt["pid"] not in closed
+                and receipt["role"] == acquired[receipt["pid"]]["role"]
+                and receipt["owner_process"] == acquired[receipt["pid"]]["owner"]
+                and receipt["cluster"] == review["cluster"]
+                and receipt["generation"] == review["sql_generation"],
+                "R4G_VALIDATION_SESSION_CLOSURE")
+        closed[receipt["pid"]] = receipt
+    require(set(closed) == set(acquired) and len(closed) == len(acquired),
+            "R4G_VALIDATION_SESSION_CLOSURE")
+    roles = {}
+    for pid, item in acquired.items():
+        roles.setdefault(item["role"], []).append(pid)
+    require(roles.get("observer") == [observer_pid], "R4G_VALIDATION_SESSION_OBSERVER")
+    require(roles.get("monitor") == [monitor_pid] and roles.get("witness") == [witness_pid],
+            "R4G_VALIDATION_SESSION_MONITOR")
+    require(type(final.get("expected_pids")) is list
+            and set(final["expected_pids"]) == set(acquired)
+            and len(final["expected_pids"]) == len(acquired),
+            "R4G_VALIDATION_SESSION_CLOSURE")
+    from .md08_f5n_r4g_machine import load_session_inventory, verify_session_originals
+    inventory, inventory_pids = load_session_inventory(manifest)
+    require(set(inventory_pids) <= set(closed), "R4G_VALIDATION_SESSION_CLOSURE")
+    for role in ("observer", "monitor", "witness"):
+        require(inventory["sessions"][role]["pid"] in closed
+                and closed[inventory["sessions"][role]["pid"]]["role"] == role,
+                "R4G_VALIDATION_SESSION_CLOSURE")
+    require(verify_session_originals(manifest["run"], records) is not None,
+            "R4G_VALIDATION_SESSION_OUTER")
+    ledger_pids = {pid for entry in ledgers["entries"] for pid in entry["absence"]["pids"]}
+    require(ledger_pids <= set(closed) and observer_pid not in ledger_pids
+            and monitor_pid not in ledger_pids, "R4G_VALIDATION_SESSION_LEDGER")
 
 
 def verify_session_bundle(bundle,candidate,values,review):

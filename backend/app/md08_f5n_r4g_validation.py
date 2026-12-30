@@ -408,6 +408,10 @@ def acquire_run_lock(run_dir):
                 and stat.S_IMODE(info.st_mode)==0o600 and info.st_nlink==1,
                 "R4G_R12_LOCK_IDENTITY")
         fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        # The retained lock is part of the independent run archive. A zero-byte
+        # file fails the archive reader, so the lock original must be non-empty.
+        marker=encode({"purpose":"F5N_R4G_RUN_LOCK_V1","production_admission":"HOLD"})
+        require(os.write(fd,marker)==len(marker),"R4G_R12_LOCK_IDENTITY")
         identity=(info.st_dev,info.st_ino,info.st_uid,stat.S_IMODE(info.st_mode),info.st_nlink)
         os.fsync(fd)
         return identity

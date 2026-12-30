@@ -86,8 +86,29 @@ def serve(run,listener,wall_end,mono_end):
     channel,_=listener.accept()
     with channel:
         tx.require(process_identity(peer(channel,0))==expected["runner"],"R4G_R9_OWNER_PEER")
-        config=owner.ConfigOwner(run,expected["epoch"],expected["generation"],wall_end,mono_end)
+        # Client connects during lab.build, before Deadline.reserve. The owner
+        # 55s mutation window must start at the first command so the 23s phase
+        # end still leaves the 32s inverse/final reserve.
+        config=_DeferredOwner(run,expected["epoch"],expected["generation"],wall_end,mono_end)
         return serve_owned(config,channel,guard,expected["runner"])
+
+
+class _DeferredOwner:
+    """Create ConfigOwner on the first authenticated command, not at accept."""
+    def __init__(self,run,epoch,generation,wall_end,mono_end):
+        self._run,self._epoch,self._generation=run,epoch,generation
+        self._wall_end,self._mono_end=wall_end,mono_end
+        self._config=None
+
+    def _ready(self):
+        if self._config is None:
+            wall=min(self._wall_end,time.time()+55.)
+            mono=min(self._mono_end,time.monotonic()+55.)
+            self._config=owner.ConfigOwner(self._run,self._epoch,self._generation,wall,mono)
+        return self._config
+
+    def __getattr__(self,name):
+        return getattr(self._ready(),name)
 
 
 def serve_owned(config,channel,guard,runner):

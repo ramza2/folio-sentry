@@ -85,10 +85,18 @@ def _combine(run,reviewed,raw,independent):
         require(independent.get("terminal.lifecycle-review.json")==lifecycle_raw and
                 site._root_pin(lifecycle_path.with_suffix(".sha256"))==ops.digest(lifecycle_raw),
                 "R4G_R7_LIFECYCLE_REVIEW_PIN")
-    from .md08_f5n_r4g_machine import verify_session_originals
-    session = verify_session_originals(run, independent)
-    if session is not None:
+    from .md08_f5n_r4g_machine import (verify_session_originals, session_ledger,
+                                       load_session_inventory, registry_active,
+                                       SESSION_MANIFEST)
+    final_path = session_ledger(run) / "session-final.json"
+    if ("session-final.json" in independent or "session-originals.json" in independent
+            or os.path.lexists(final_path)):
+        session = verify_session_originals(run, independent)
+        require(session is not None, "R4G_R12_SESSION_UNKNOWN")
         names.update(("session-final.json", "session-originals.json"))
+    elif registry_active(run) or os.path.lexists(session_ledger(run) / SESSION_MANIFEST):
+        manifest = json.loads(raw["validation-manifest.json"])
+        load_session_inventory(manifest)
     require(set(independent)==names and "inventory.json" not in raw,
             "R4G_ARCHIVE_INDEPENDENT_SET")
     witness_path=v.ROOT/("witness-review-"+run+".json")
@@ -115,7 +123,7 @@ def _combine(run,reviewed,raw,independent):
               "validation-capture.json","validation-refresh-proof.json","validation-refresh-source.json",
               "validation-catalog-evidence.json","validation-md06-refresh.json","validation-initial-state.json"}
     from .md08_f5n_r4g_terminal import INTENT
-    core={k:data for k,data in combined.items() if k not in validation_names|{INTENT,"terminal.root-receipt","terminal.witness-review.json",completion.LIFECYCLE,"terminal.lifecycle-review.json","fault-originals.json"}
+    core={k:data for k,data in combined.items() if k not in validation_names|{INTENT,"terminal.root-receipt","terminal.witness-review.json",completion.LIFECYCLE,"terminal.lifecycle-review.json","fault-originals.json","session-final.json","session-originals.json"}
           and not k.startswith("sql-")}
     combined["inventory.json"]=encode({"purpose":trace.ARCHIVE_PURPOSE,"run":run,
            "source_records":{k:ops.digest(data) for k,data in core.items()},
@@ -138,8 +146,15 @@ def verify_precompletion(run,root,complete,review,document,bound,guard):
     require(not set(raw)&set(independent) and "validation-complete.json" not in raw
             and "validation-hold.json" not in raw and "validation-inventory.json" not in raw
             and any(name.startswith("sql-") for name in raw),"R4G_R7_PRECOMPLETE_SET")
-    from .md08_f5n_r4g_machine import require_live_session_originals
-    require_live_session_originals(run, independent)
+    from .md08_f5n_r4g_machine import (require_live_session_originals, session_ledger,
+                                       load_session_inventory, registry_active, SESSION_MANIFEST)
+    final_missing = (not os.path.lexists(session_ledger(run) / "session-final.json")
+                     and "session-final.json" not in independent)
+    if (final_missing and "validation-manifest.json" in raw
+            and (registry_active(run) or os.path.lexists(session_ledger(run) / SESSION_MANIFEST))):
+        load_session_inventory(json.loads(raw["validation-manifest.json"]))
+    else:
+        require_live_session_originals(run, independent)
     reviewed={"review":review,"document":document,"bound":bound}
     records=_combine(run,reviewed,{**raw,"validation-complete.json":complete},independent)
     guard()
