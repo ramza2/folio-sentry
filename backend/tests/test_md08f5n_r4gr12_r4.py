@@ -109,6 +109,21 @@ def _spawn():
     return pid, hold_w
 
 
+_ACQUIRE_ROLE = {
+    "admin": "admin", "monitor": "monitor", "checker": "checker_admin",
+    "witness": "witness", "peer": "peer", "parent_admin": "parent_admin",
+    "observer": "checker_observer", "acl": "acl",
+}
+
+
+def _reserve_and_record(record, binding, *, source="parent"):
+    acquired = {**record, "role": _ACQUIRE_ROLE[record["role"]]}
+    intent = machine.reserve_connect_intent(
+        _manifest(), acquired["role"], acquired["owner_process"])
+    machine.record_parent_acquisition(
+        _manifest(), acquired, binding, intent=intent.name, source=source)
+
+
 def _stop(pid, hold_w):
     try:
         os.write(hold_w, b"x")
@@ -185,23 +200,23 @@ class R12R4(TestCase):
         self.addCleanup(root_patch.stop)
         self.addCleanup(connect_patch.stop)
         machine.begin_session_registry(_manifest(), _review())
+        machine.begin_session_acquisitions(RUN)
         for role in roles:
             pid, _fd = owned[role]
             record = machine.observe_backend_session(
                 admin, _manifest(), _review(), pid, lambda: 1, role=role,
                 owner_process=os.getpid())
             machine.register_observed_session(record)
-            machine.bind_kernel_backend(record)
+            acquired = {**record, "role": _ACQUIRE_ROLE[role]}
+            binding = machine.bind_kernel_backend(acquired)
+            _reserve_and_record(record, binding)
         machine.seal_session_inventory(_manifest())
         acl_pid, _acl_fd = owned["acl"]
-        machine.append_acl_session(_manifest(), {
-            "role": "acl", "pid": acl_pid, "backend_start": BORN, "cluster": CLUSTER,
-            "generation": GENERATION, "owner_process": 201})
-        machine.bind_kernel_backend({
-            "role": "acl", "pid": acl_pid, "backend_start": BORN, "cluster": CLUSTER,
-            "generation": GENERATION, "owner_process": 201})
+        acl = {"role": "acl", "pid": acl_pid, "backend_start": BORN, "cluster": CLUSTER,
+               "generation": GENERATION, "owner_process": 201}
+        machine.append_acl_session(_manifest(), acl)
+        _reserve_and_record(acl, machine.bind_kernel_backend(acl), source="ipc")
         machine.seal_session_records(_manifest())
-        machine.begin_session_acquisitions(RUN)
         for pid, fd in list(owned.values()):
             _stop(pid, fd)
             stops.pop(pid, None)
@@ -219,6 +234,76 @@ class R12R4(TestCase):
         self.assertTrue((ledger / "session-final.json").is_file())
         self.assertEqual(published["path"], str(ledger / "session-final.json"))
         self.assertFalse((_root / ("run-" + RUN) / "validation-complete.json").exists())
+        final = json.loads((ledger / "session-final.json").read_text())
+        acquired = machine.audit_ledger_acquisition_set(RUN)
+        self.assertEqual(set(final["expected_pids"]), set(acquired))
+        self.assertEqual(len(final["acquisitions"]), len(final["expected_pids"]))
+        self.assertGreaterEqual(len(acquired), 10)
+
+    def test_incomplete_inventory_acquisition_set_cannot_publish(self):
+        root = _private_dir()
+        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        ledger = root / ("observer-ledgers-" + RUN)
+        ledger.mkdir(mode=0o700)
+        roles = ("admin", "monitor", "checker", "witness", "peer", "parent_admin", "observer")
+        owned = {role: _spawn() for role in roles + ("acl",)}
+        first, first_w = _spawn()
+        last, last_w = _spawn()
+        stops = {pid: fd for pid, fd in owned.values()}
+        stops[first] = first_w
+        stops[last] = last_w
+        self.addCleanup(lambda: [_stop(pid, fd) for pid, fd in list(stops.items())])
+        admin = _Admin(40, live={pid: BORN for pid, _fd in owned.values()})
+        connects = []
+        owned_pids = [pid for pid, _fd in owned.values()]
+
+        def connect(manifest, end, wall_end):
+            pid = first if not connects else last
+            hold = stops[pid]
+            absent = {item: True for item in owned_pids}
+            absent[first] = True
+            absent[pid] = False
+            conn = _Admin(pid, absent=absent)
+            conn.live[pid] = BORN
+
+            def stopper():
+                _stop(pid, hold)
+                stops.pop(pid, None)
+
+            conn._stop = stopper
+            connects.append(pid)
+            return conn, {"cluster": CLUSTER, "pid": pid, "generation": GENERATION}
+
+        with patch.object(v, "ROOT", root), patch.object(coord, "_connect_ro", side_effect=connect):
+            machine.begin_session_registry(_manifest(), _review())
+            for role in roles:
+                pid, _fd = owned[role]
+                record = machine.observe_backend_session(
+                    admin, _manifest(), _review(), pid, lambda: 1, role=role,
+                    owner_process=os.getpid())
+                machine.register_observed_session(record)
+                machine.bind_kernel_backend(record)
+            machine.seal_session_inventory(_manifest())
+            acl_pid, _acl_fd = owned["acl"]
+            machine.append_acl_session(_manifest(), {
+                "role": "acl", "pid": acl_pid, "backend_start": BORN, "cluster": CLUSTER,
+                "generation": GENERATION, "owner_process": 201})
+            machine.bind_kernel_backend({
+                "role": "acl", "pid": acl_pid, "backend_start": BORN, "cluster": CLUSTER,
+                "generation": GENERATION, "owner_process": 201})
+            machine.seal_session_records(_manifest())
+            machine.begin_session_acquisitions(RUN)
+            for pid, fd in list(owned.values()):
+                _stop(pid, fd)
+                stops.pop(pid, None)
+            machine.close_session_registry()
+            run_dir = root / ("run-" + RUN)
+            run_dir.mkdir(mode=0o700)
+            with self.assertRaisesRegex(tx.Hold, "SESSION_UNKNOWN"):
+                coord.parent_final_sessions(_manifest(), _review(), run_dir,
+                                            time.time() + 6, time.monotonic() + 6)
+            self.assertFalse((ledger / "session-final.json").exists())
+            self.assertFalse((run_dir / "validation-complete.json").exists())
 
     def _hold(self, mutate):
         _root, ledger, _observer, published = self._clean()

@@ -262,23 +262,31 @@ class R12R3(TestCase):
 
         with patch.object(v, "ROOT", root), patch.object(coord, "_connect_ro", side_effect=connect):
             machine.begin_session_registry(_manifest(), _review())
+            machine.begin_session_acquisitions(RUN)
             for role in roles:
                 pid, _fd = owned[role]
                 record = machine.observe_backend_session(
                     admin, _manifest(), _review(), pid, lambda: 1, role=role,
                     owner_process=os.getpid())
                 machine.register_observed_session(record)
-                machine.bind_kernel_backend(record)
+                acquire_role = {"checker": "checker_admin",
+                                "observer": "checker_observer"}.get(role, role)
+                binding = machine.bind_kernel_backend({**record, "role": acquire_role})
+                intent = machine.reserve_connect_intent(
+                    _manifest(), acquire_role, record["owner_process"])
+                machine.record_parent_acquisition(
+                    _manifest(), {**record, "role": acquire_role}, binding,
+                    intent=intent.name, source="parent")
             machine.seal_session_inventory(_manifest())
             acl_pid, _acl_fd = owned["acl"]
-            machine.append_acl_session(_manifest(), {
-                "role": "acl", "pid": acl_pid, "backend_start": BORN, "cluster": CLUSTER,
-                "generation": GENERATION, "owner_process": 201})
-            machine.bind_kernel_backend({
-                "role": "acl", "pid": acl_pid, "backend_start": BORN, "cluster": CLUSTER,
-                "generation": GENERATION, "owner_process": 201})
+            acl = {"role": "acl", "pid": acl_pid, "backend_start": BORN, "cluster": CLUSTER,
+                   "generation": GENERATION, "owner_process": 201}
+            machine.append_acl_session(_manifest(), acl)
+            acl_binding = machine.bind_kernel_backend(acl)
+            acl_intent = machine.reserve_connect_intent(_manifest(), "acl", 201)
+            machine.record_parent_acquisition(
+                _manifest(), acl, acl_binding, intent=acl_intent.name, source="ipc")
             machine.seal_session_records(_manifest())
-            machine.begin_session_acquisitions(RUN)
             for pid, fd in owned.values():
                 _stop_backend(pid, fd)
                 stops.pop(pid, None)

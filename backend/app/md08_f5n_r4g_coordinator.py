@@ -1396,6 +1396,34 @@ def _publish_owner_peer(manifest, runner, admin, guard):
     return record
 
 
+def _publish_validation_control(path, raw):
+    """Root validation-control write under the fixed validation root.
+
+    Peer reviews live on the validation root, which is distinct from the
+    owner runtime root. The owner-only control writer cannot publish them.
+    """
+    from .md08_f5d_site import _root_pin
+    require(path.parent == v.ROOT and path.resolve() == path and os.geteuid() == 0,
+            "R4G_R10_CONTROL_DIRECTORY")
+    require(type(raw) is bytes and 0 < len(raw) <= 65536, "R4G_R10_CONTROL_BYTES")
+    require(not os.path.lexists(path) and not os.path.lexists(path.with_suffix(".sha256")),
+            "R4G_R10_CONTROL_REPLAY")
+    for name, data in ((path, raw), (path.with_suffix(".sha256"), (ops.digest(raw) + "\n").encode())):
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            first = os.fstat(fd)
+            require(first.st_uid == 0 and first.st_nlink == 1 and stat.S_ISREG(first.st_mode),
+                    "R4G_R10_CONTROL_ID")
+            require(os.write(fd, data) == len(data), "R4G_R10_CONTROL_SHORT")
+            os.fchmod(fd, 0o644)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        ops.sync(path.parent)
+    require(v._read(path, 65536) == raw and _root_pin(path.with_suffix(".sha256")) == ops.digest(raw),
+            "R4G_R10_CONTROL_READBACK")
+
+
 def _publish_peer_reviews(manifest, review, checker):
     run = manifest["run"]
     template_path = v.ROOT / ("peer-template-" + run + ".json")
@@ -1414,14 +1442,14 @@ def _publish_peer_reviews(manifest, review, checker):
         value = {**template, "checker": checker, "run": run,
                  "manifest": ops.digest(encode(manifest)), "production_admission": "HOLD"}
         peers.validate_topology({k: x for k, x in value.items() if k != "phase"}, manifest, review)
-        _control_once(v.ROOT / ("peer-review-" + run + ".json"), encode(value))
+        _publish_validation_control(v.ROOT / ("peer-review-" + run + ".json"), encode(value))
         return
     for phase in phases:
         item = template[phase]
         value = {**item, "phase": phase, "checker": checker, "run": run,
                  "manifest": ops.digest(encode(manifest)), "production_admission": "HOLD"}
         peers.validate_topology({k: x for k, x in value.items() if k != "phase"}, manifest, review)
-        _control_once(v.ROOT / ("peer-review-" + run + "-" + phase + ".json"), encode(value))
+        _publish_validation_control(v.ROOT / ("peer-review-" + run + "-" + phase + ".json"), encode(value))
 
 
 def parent_run(value, raw, pin, facts, run_dir):

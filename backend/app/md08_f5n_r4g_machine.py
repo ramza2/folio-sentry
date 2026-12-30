@@ -587,6 +587,99 @@ def _ledger_original_names(run):
     return intents, acquisitions, reserves
 
 
+def ledger_inventory_pids(run):
+    """Handoff and ACL/peer slot PIDs recorded in the durable inventory."""
+    root = session_ledger(run)
+    path = root / "role-inventory.json"
+    if not os.path.lexists(path):
+        return []
+    require(path.is_file() and not path.is_symlink(), "R4G_R12_SESSION_UNKNOWN")
+    raw = ops.read(path, limit=65536)
+    value = json.loads(raw)
+    require(encode(value) == raw and type(value) is dict and type(value.get("sessions")) is dict
+            and set(value["sessions"]) == set(HANDOFF_SESSION_ROLES)
+            and value.get("run") == run and value.get("production_admission") == "HOLD",
+            "R4G_R12_SESSION_UNKNOWN")
+    pids = []
+    for role, record in value["sessions"].items():
+        require(type(record) is dict and record.get("role") == role
+                and type(record.get("pid")) is int and record["pid"] > 0,
+                "R4G_R12_SESSION_UNKNOWN")
+        pids.append(record["pid"])
+    for role in ACL_SLOT_ROLES:
+        for extra in sorted(root.glob("role-inventory-" + role + "-*.json")):
+            if extra.name.endswith(".pin.json"):
+                continue
+            require(extra.is_file() and not extra.is_symlink(), "R4G_R12_SESSION_UNKNOWN")
+            slot_raw = ops.read(extra, limit=65536)
+            slot = json.loads(slot_raw)
+            require(encode(slot) == slot_raw and type(slot) is dict and slot.get("role") == role
+                    and type(slot.get("pid")) is int and slot["pid"] > 0
+                    and extra.name == "role-inventory-" + role + "-" + str(slot["pid"]) + ".json",
+                    "R4G_R12_SESSION_UNKNOWN")
+            pids.append(slot["pid"])
+    require(len(pids) == len(set(pids)), "R4G_R12_SESSION_ALIAS")
+    return pids
+
+
+def audit_ledger_acquisition_set(run):
+    """Archive and completion re-audit the exact reserve/intent/acquisition set."""
+    require(ops.hex64(run) and registry_active(run), "R4G_R12_SESSION_UNKNOWN")
+    root = session_ledger(run)
+    require((root / SESSION_MANIFEST).is_file(), "R4G_R12_SESSION_UNKNOWN")
+    intents = load_connect_intents(run)
+    intent_names, acquisition_names, reserve_names = _ledger_original_names(run)
+    require(intent_names == [name for name, _intent in intents], "R4G_R12_SESSION_UNKNOWN")
+    expected_reserves = sorted(
+        "connect-reserve-" + intent["role"] + "-" + str(intent["seq"]) + ".json"
+        for _name, intent in intents)
+    require(reserve_names == expected_reserves, "R4G_R12_SESSION_UNKNOWN")
+    acquired = {}
+    used_intents = set()
+    for name in acquisition_names:
+        path = root / name
+        require(path.is_file() and not path.is_symlink(), "R4G_R12_SESSION_UNKNOWN")
+        raw = ops.read(path, limit=65536)
+        value = json.loads(raw)
+        require(encode(value) == raw and set(value) == set(ACQUISITION_FIELDS)
+                and value["run"] == run and value["production_admission"] == "HOLD"
+                and type(value["pid"]) is int and value["pid"] > 0
+                and name == "acquisition-" + value["role"] + "-" + str(value["pid"]) + ".json"
+                and value["pid"] not in acquired and value["intent"] not in used_intents,
+                "R4G_R12_SESSION_UNKNOWN")
+        intent_path = root / value["intent"]
+        require(intent_path.is_file() and not intent_path.is_symlink(), "R4G_R12_SESSION_UNKNOWN")
+        intent = json.loads(ops.read(intent_path, limit=65536))
+        require(intent.get("role") == value["role"] and intent.get("owner") == value["owner"]
+                and intent.get("run") == run, "R4G_R12_SESSION_UNKNOWN")
+        _require_parent_reserve(run, value["intent"], intent)
+        acquired[value["pid"]] = value
+        used_intents.add(value["intent"])
+    require(used_intents == set(intent_names) and len(acquired) == len(intent_names),
+            "R4G_R12_SESSION_UNKNOWN")
+    inventory = ledger_inventory_pids(run)
+    require(set(inventory) <= set(acquired), "R4G_R12_SESSION_UNKNOWN")
+    final = root / "session-final.json"
+    if os.path.lexists(final):
+        require(final.is_file() and not final.is_symlink(), "R4G_R12_SESSION_UNKNOWN")
+        final_raw = ops.read(final, limit=65536)
+        final_value = json.loads(final_raw)
+        require(encode(final_value) == final_raw and type(final_value) is dict
+                and final_value.get("run") == run
+                and final_value.get("contract") == SESSION_CONTRACT
+                and type(final_value.get("expected_pids")) is list
+                and type(final_value.get("acquisitions")) is list,
+                "R4G_R12_SESSION_SEAL_DRIFT")
+        expected = final_value["expected_pids"]
+        final_pids = [item.get("pid") for item in final_value["acquisitions"]
+                      if type(item) is dict]
+        require(len(expected) == len(set(expected)) and set(expected) == set(acquired)
+                and len(final_pids) == len(set(final_pids)) and set(final_pids) == set(acquired)
+                and set(inventory) <= set(expected),
+                "R4G_R12_SESSION_UNKNOWN")
+    return acquired
+
+
 def require_complete_session_set(manifest):
     """Intent, acquisition, kernel bind and closure must be one exact set."""
     expected = expected_session_pids(manifest)
@@ -594,6 +687,11 @@ def require_complete_session_set(manifest):
     require(store is not None and store["run"] == manifest["run"], "R4G_R12_SESSION_UNKNOWN")
     durable = SESSION_DURABLE.get()
     require(durable is not None and durable["run"] == manifest["run"], "R4G_R12_SESSION_UNKNOWN")
+    inventory, inventory_pids = load_session_inventory(manifest)
+    require(set(inventory_pids) <= set(store["items"])
+            and set(store["items"]) == set(expected),
+            "R4G_R12_SESSION_UNKNOWN")
+    audit_ledger_acquisition_set(manifest["run"])
     intents = load_connect_intents(manifest["run"])
     intent_names, acquisition_names, reserve_names = _ledger_original_names(manifest["run"])
     require(intent_names == [name for name, _intent in intents], "R4G_R12_SESSION_UNKNOWN")
@@ -809,6 +907,7 @@ def verify_session_originals(run, independent):
         return None
     require(present and os.path.lexists(final), "R4G_R12_SESSION_UNKNOWN")
     require_session_contract(run, live=True)
+    audit_ledger_acquisition_set(run)
     raw = ops.read(final, limit=65536)
     require(independent.get("session-final.json") == raw, "R4G_R12_SESSION_SEAL_DRIFT")
     inventory_raw = independent.get("session-originals.json")

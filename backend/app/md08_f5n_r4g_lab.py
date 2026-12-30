@@ -379,10 +379,12 @@ def build(run_dir,socket,value,clock):
     from .md08_f5n_r4g_trace import validation_binding
     channel=runner_channel()
     lifetime=current()
-    material=lifetime.fence(prepared(value,clock,lifetime.verify))
     wall,mono=window()
-    digests=independent_source_digests(lifetime.verify)
     left=lambda:check._remaining(mono,wall)
+    # Fence checks re-enter lifetime.verify. The refresh guard must stay a
+    # deadline check so the registered verify cannot recurse into itself.
+    material=lifetime.fence(prepared(value,clock,left))
+    digests=independent_source_digests(lifetime.verify)
     d._send(channel,{"op":"refresh","review":material["review"],"document":material["document"],
                     "proof":material["proof"],"source":material["source"].decode(),
                     "initial":material["initial"],"digests":digests},left)
