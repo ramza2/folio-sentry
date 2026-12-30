@@ -368,6 +368,23 @@ class R12R4(TestCase):
             machine.verify_session_originals(RUN, originals)
         self.assertIsNone(machine.verify_session_originals("b" * 64, {}))
 
+    def test_trace_closes_exact_acquired_observer_monitor_witness_roles(self):
+        from app import md08_f5n_r4g_trace as trace
+        _root, _ledger, observer, _published = self._clean()
+        machine.publish_session_originals(_manifest(), observer)
+        originals = {
+            name: (observer / name).read_bytes()
+            for name in ("session-final.json", "session-originals.json")
+        }
+        review = {**_review(), "cluster": CLUSTER}
+        roles = trace._sealed_role_pids(_manifest(), review)
+        trace._verify_session_closure(
+            originals, _manifest(), review, *roles, {"entries": []})
+        with self.assertRaisesRegex(tx.Hold, "SESSION_OBSERVER"):
+            trace._verify_session_closure(
+                originals, _manifest(), review, roles[1], roles[0],
+                roles[2], {"entries": []})
+
     def test_legacy_archive_set_without_session_final_stays_compatible(self):
         from app import md08_f5n_r4g_archive as archive
         self.assertIsNone(machine.verify_session_originals(RUN, {

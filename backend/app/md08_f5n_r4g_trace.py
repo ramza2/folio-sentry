@@ -907,7 +907,9 @@ def _verify_session_closure(records, manifest, review, observer_pid, monitor_pid
     roles = {}
     for pid, item in acquired.items():
         roles.setdefault(item["role"], []).append(pid)
-    require(roles.get("observer") == [observer_pid], "R4G_VALIDATION_SESSION_OBSERVER")
+    # The handoff slot is "observer"; the exact parent-acquired role is
+    # "checker_observer". Keep the original acquisition label in the receipt.
+    require(roles.get("checker_observer") == [observer_pid], "R4G_VALIDATION_SESSION_OBSERVER")
     require(roles.get("monitor") == [monitor_pid] and roles.get("witness") == [witness_pid],
             "R4G_VALIDATION_SESSION_MONITOR")
     require(type(final.get("expected_pids")) is list
@@ -917,9 +919,12 @@ def _verify_session_closure(records, manifest, review, observer_pid, monitor_pid
     from .md08_f5n_r4g_machine import load_session_inventory, verify_session_originals
     inventory, inventory_pids = load_session_inventory(manifest)
     require(set(inventory_pids) <= set(closed), "R4G_VALIDATION_SESSION_CLOSURE")
-    for role in ("observer", "monitor", "witness"):
-        require(inventory["sessions"][role]["pid"] in closed
-                and closed[inventory["sessions"][role]["pid"]]["role"] == role,
+    for role, acquired_role in (("observer", "checker_observer"),
+                                ("monitor", "monitor"), ("witness", "witness")):
+        slot = inventory["sessions"][role]
+        require(slot["pid"] in closed
+                and closed[slot["pid"]]["role"] == acquired_role
+                and closed[slot["pid"]]["owner_process"] == slot["owner_process"],
                 "R4G_VALIDATION_SESSION_CLOSURE")
     require(verify_session_originals(manifest["run"], records) is not None,
             "R4G_VALIDATION_SESSION_OUTER")
