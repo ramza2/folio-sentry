@@ -25,6 +25,31 @@ REVIEW=ROOT/"owner-review.json"
 JOURNALS=ROOT/"owner-journals"
 
 
+def runtime_root():
+    """Exact least-privilege traverse-only ACL on the new lab root.
+    Owner and PG may traverse, but neither group nor other receives access.
+    No chmod, ACL installation or production path is performed here.
+    """
+    import errno
+    import struct
+    undefined=0xffffffff
+    entries=((1,7,undefined),(2,1,70),(2,1,1000),(4,0,undefined),(16,1,undefined),(32,0,undefined))
+    expected=struct.pack("<I",2)+b"".join(struct.pack("<HHI",*x) for x in entries)
+    for parent in ROOT.parents:
+        info=parent.lstat()
+        tx.require(stat.S_ISDIR(info.st_mode) and info.st_uid==0 and not info.st_mode&0o022,
+                   "R4G_R10_RUNTIME_PARENT")
+    first=ROOT.lstat()
+    tx.require(ROOT.resolve(strict=True)==ROOT and first.st_uid==0 and
+               first.st_mode==stat.S_IFDIR|0o710,"R4G_R10_RUNTIME_ROOT")
+    tx.require(os.getxattr(ROOT,"system.posix_acl_access")==expected,"R4G_R10_RUNTIME_ROOT_ACL")
+    try:os.getxattr(ROOT,"system.posix_acl_default")
+    except OSError as exc:tx.require(exc.errno==errno.ENODATA,"R4G_R10_RUNTIME_ROOT_DEFAULT")
+    else:raise tx.Hold("R4G_R10_RUNTIME_ROOT_DEFAULT")
+    tx.require(file_identity(first)==file_identity(ROOT.lstat()),"R4G_R10_RUNTIME_ROOT_DRIFT")
+    return file_identity(first)[:6]
+
+
 def _root_read(path):
     # UID1000 cannot use O_NOATIME on root-owned files. These are new
     # owner-control records, not historical evidence; ordinary RO is safe.
@@ -55,9 +80,8 @@ def _review(run):
             and not ops.ENABLED and os.geteuid()==1000 and sys.flags.isolated==1
             and sys.dont_write_bytecode and Path(sys.prefix)==v.RUNTIME/"venv"
             and Path(__file__).resolve().is_relative_to(v.RUNTIME),"R4G_OWNER_OFF")
-    tx.require(ops.hex64(run) and ROOT.resolve(strict=True)==ROOT
-            and ROOT.lstat().st_uid==0 and not ROOT.lstat().st_mode&0o022,
-            "R4G_OWNER_ROOT")
+    tx.require(ops.hex64(run),"R4G_OWNER_ROOT")
+    runtime_root()
     raw=_root_read(REVIEW)
     from .md08_f5d_site import _root_pin
     pin=_root_pin(REVIEW.with_suffix(".sha256"))
@@ -104,6 +128,31 @@ class ConfigOwner(tx.ConfigFiles):
         _remaining(end,wall)
         tx.require(_review(self.run)==(self.review,self.pin),"R4G_OWNER_REVIEW_DRIFT")
         return _remaining(end,wall)
+
+    def phase_originals(self,phase):
+        """Return only exact original fixed ownership record bytes over IPC."""
+        self.guard()
+        tx.require(phase==self.ownership.phase and phase in ("forward","inverse"),
+                   "R4G_R10_OWNER_RECORD_PHASE")
+        self.ownership.verify_snapshot(self.snapshot())
+        expected={own.slot(phase,k,a) for k in ("hba","tls","reload") for a in ("intent","receipt")}
+        if self.ownership.pending_reload is not None:expected.remove(own.slot(phase,"reload","receipt"))
+        tx.require(expected<=set(self.ownership.records),"R4G_R10_OWNER_RECORD_SET")
+        result={name:json.loads(self.ownership.records[name][0]) for name in sorted(expected)}
+        tx.require(all(encode(value)==self.ownership.records[name][0] for name,value in result.items()),
+                   "R4G_R10_OWNER_RECORD_BYTES")
+        self.ownership.verify_records()
+        self.guard()
+        return result
+
+    def finish(self):
+        """Read-only final verification, never extends a mutation phase."""
+        tx.require(self.ownership.pending_reload is None,"R4G_R9_OWNER_CLOSE")
+        self.phase_end=None
+        self.guard()
+        self.ownership.verify_snapshot(self.snapshot())
+        self.guard()
+        return {"closed":True}
 
     def _policy(self):
         self.guard()

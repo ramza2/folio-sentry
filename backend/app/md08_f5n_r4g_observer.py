@@ -5,6 +5,7 @@ or SQL mutation. The separately staged observer owns the original record.
 The runner cannot copy a self-observed XID into the independent source tree.
 """
 import json
+import math
 import os
 import socket
 import stat
@@ -83,6 +84,11 @@ class CommitObserver:
         reviewed,pin=_review(self.manifest)
         require(not self.used and process_identity(os.getpid())==reviewed["runner"],
                 "R4G_COMMIT_OBSERVER_RUNNER")
+        from . import md08_f5n_r4g_fault as fault
+        if fault.enabled(self.manifest):
+            return self._capture_monitor_original(root,reviewed,pin,intent,generation,guard)
+        # Legacy primitive path; full validation always uses the preexisting
+        # monitor original, never opens this second observer connection.
         # Burn the attempt before connecting. Failure cannot be retried.
         self.used=True
         from .md08_f5n_r4g_supervisor import socket_path,socket_identity
@@ -118,10 +124,55 @@ class CommitObserver:
             self.original=(raw,ops.digest(raw),_sig((root/NAME).lstat()))
             return value
 
+    def _capture_monitor_original(self,root,reviewed,pin,intent,generation,guard):
+        from .md08_f5n_r4g_validation import _read
+        from .md08_f5n_ownership import read_record
+        from . import md08_f5n_transition as n
+        self.used=True
+        guard()
+        original=original_intent(self.manifest,intent)
+        r=read_record(root,REVIEW_NAME);o=read_record(root,NAME)
+        a=read_record(root,"sql-forward.root-absence.json")
+        value=json.loads(o[0]);absence=json.loads(a[0])
+        require(type(value) is dict and set(value)=={"scope","cluster","generation","monitor_pid",
+                "xid","intent_sha","status","wall","mono","production_admission"} and
+                type(absence) is dict and absence["scope"]=="ISOLATED_R7_MONITOR_SQL_ABSENCE" and
+                absence["run"]==self.manifest["run"] and absence["phase"]=="forward" and
+                absence["cluster"]==self.manifest["cluster"] and absence["generation"]==generation and
+                absence["production_admission"]=="HOLD" and
+                all(type(value[k]) in (float,int) and math.isfinite(value[k]) for k in ("wall","mono")) and
+                all(type(absence[k]) in (float,int) and math.isfinite(absence[k]) for k in ("observed","observed_mono")) and
+                absence["observed"]<=value["wall"]<=time.time() and
+                absence["observed_mono"]<=value["mono"]<=time.monotonic() and
+                r[0]==encode(reviewed) and encode(value)==o[0] and
+                encode(absence)==a[0] and value["scope"]=="INDEPENDENT_PG_XACT_STATUS" and
+                value["monitor_pid"]==reviewed["backend_pid"]==absence["monitor_pid"] and
+                value["cluster"]==self.manifest["cluster"] and value["generation"]==generation and
+                value["xid"]==n.xid8(intent["xid"]) and value["intent_sha"]==ops.digest(original[0]) and
+                value["status"]=="committed" and value["production_admission"]=="HOLD" and
+                process_identity(reviewed["observer"]["pid"])==reviewed["observer"],
+                "R4G_R10_COMMIT_MONITOR_ORIGINAL")
+        require(_review(self.manifest)==(reviewed,pin) and original_intent(self.manifest,intent)==original and
+                read_record(root,REVIEW_NAME)==r and read_record(root,NAME)==o and
+                read_record(root,"sql-forward.root-absence.json")==a,"R4G_R10_COMMIT_MONITOR_DRIFT")
+        from .md08_f5n_prearm import _sig
+        self.original=(o[0],ops.digest(o[0]),_sig((root/NAME).lstat()))
+        require(_read(root/NAME,65536)==o[0],"R4G_R10_COMMIT_MONITOR_DRIFT")
+        self.monitor_originals=(reviewed,pin,intent,original,r,a)
+        guard();return value
+
     def matches(self,value):
         from .md08_f5n_r4g_validation import _read
         root=_scope(self.manifest)
         from .md08_f5n_prearm import _sig
+        if hasattr(self,"monitor_originals"):
+            from .md08_f5n_ownership import read_record
+            reviewed,pin,intent,original,r,a=self.monitor_originals
+            if not (_review(self.manifest)==(reviewed,pin) and
+                    original_intent(self.manifest,intent)==original and
+                    read_record(root,REVIEW_NAME)==r and
+                    read_record(root,"sql-forward.root-absence.json")==a):
+                return False
         first=_sig((root/NAME).lstat())
         raw=_read(root/NAME,65536)
         return (getattr(self,"original",None)==(raw,ops.digest(raw),first)
@@ -190,3 +241,45 @@ def serve_commit(channel,manifest,db,end,wall_end):
         try:db.close()
         except BaseException:
             raise check.CleanupHold(primary,["COMMIT_OBSERVER_CLOSE_UNKNOWN"]) from None
+
+
+def publish_monitor_commit(manifest,review,db,absence,event,guard):
+    """Use the very same preexisting read-only Monitor that observed the
+    original ACL backend absence, not a new connection with a different PID.
+    """
+    from . import md08_f5n_r4g_supervisor as sup, md08_f5n_r4g_validation as v
+    from . import md08_f5n_transition as n, md08_f5n_r4g_lab as lab
+    from .md08_f5n_ownership import read_record
+    root=_scope(manifest)
+    require(manifest["scenario"]=="commit_uncertain_inverse_verified" and
+            event["status"]=="committed" and event["monitor_pid"]==absence["monitor_pid"],
+            "R4G_R10_COMMIT_MONITOR_SCOPE")
+    reviewed,pin=_review(manifest)
+    # Bind root controls and durable originals before and after the actual query.
+    guard()
+    control=sup.control_snapshot(v.ROOT/("monitor-review-"+manifest["run"]+".json"),v)
+    monitor=json.loads(control[0])
+    require(ops.digest(control[0])==control[1] and monitor["monitor"]==reviewed["observer"]==
+            process_identity(os.getpid()) and monitor["backend_pid"]==reviewed["backend_pid"]==
+            check._driver_pid(db)==absence["monitor_pid"],"R4G_R10_COMMIT_MONITOR_ID")
+    iraw,info=read_record(v.ROOT/("run-"+manifest["run"]),n.ACL_INTENT)
+    intent=json.loads(iraw)
+    require(encode(intent)==iraw and event["originals"]["intent"]==ops.digest(iraw) and
+            event["xid"]==intent["xid"] and event["absence_sha"]==ops.digest(encode(absence)),
+            "R4G_R10_COMMIT_MONITOR_INTENT")
+    original=read_record(root,"sql-forward.root-absence.json")
+    require(original[0]==encode(absence),"R4G_R10_COMMIT_MONITOR_ABSENCE")
+    value=lab.observe_commit(db,manifest,intent,expected_generation=review["sql_generation"],guard=guard)
+    require(value["monitor_pid"]==reviewed["backend_pid"] and
+            _review(manifest)==(reviewed,pin) and
+            sup.control_snapshot(v.ROOT/("monitor-review-"+manifest["run"]+".json"),v)==control and
+            original_intent(manifest,intent)==(iraw,info) and
+            read_record(root,"sql-forward.root-absence.json")==original,
+            "R4G_R10_COMMIT_MONITOR_DRIFT")
+    guard()
+    ops.once(root/REVIEW_NAME,encode(reviewed))
+    ops.once(root/NAME,encode(value))
+    require(v._read(root/REVIEW_NAME,65536)==encode(reviewed) and
+            v._read(root/NAME,65536)==encode(value),"R4G_R10_COMMIT_MONITOR_READBACK")
+    guard()
+    return value

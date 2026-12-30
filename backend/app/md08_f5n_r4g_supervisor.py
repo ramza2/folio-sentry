@@ -108,7 +108,10 @@ class Scope:
         signature=_sig(path.lstat())
         raw=self.v._read(path,65536)
         info=json.loads(raw)
-        controls={name:self.control(name)[1] for name in handoff.NAMES}
+        names=handoff.NAMES
+        if self.manifest["scenario"]=="commit_uncertain_inverse_verified":
+            names=(*names,"commit-observer-review")
+        controls={name:self.control(name)[1] for name in names}
         require(encode(info)==raw and info=={"purpose":handoff.PURPOSE,"run":self.run,
             "manifest_sha":self.pin,"review_sha":self.review_sha,"controls":controls,
             "production_admission":"HOLD"} and _sig(path.lstat())==signature,
@@ -133,8 +136,8 @@ class Scope:
     def control(self,name):
         self.guard()
         require(name in ("runner-review","lifecycle-review","monitor-review","witness-review",
-                         "launch-review"),"R4G_R9_CONTROL_NAME")
-        path=self.v.ROOT/(name+"-"+self.run+".json")
+                         "launch-review","commit-observer-review"),"R4G_R9_CONTROL_NAME")
+        path=self.v.ROOT/(("observer-review" if name=="commit-observer-review" else name)+"-"+self.run+".json")
         original=control_snapshot(path,self.v)
         raw,pin=original[:2]
         value=json.loads(raw)
@@ -380,7 +383,9 @@ def supervise_monitor(manifest,review,channel,worker,result_channel,started,end,
     # The owned worker emits the actual finish request through a separate,
     # private socketpair (not the runner's socket). It must close its DB and
     # return zero before independent terminal evidence can be published.
-    return finish_owned_monitor(scope,channel,worker,result_channel,started,identity)
+    from .md08_f5n_r4g_reap import owned_children
+    with owned_children({"monitor-worker":worker},wall_end,end):
+        return finish_owned_monitor(scope,channel,worker,result_channel,started,identity)
 
 
 def finish_owned_monitor(scope,channel,worker,result_channel,started,identity):
@@ -455,6 +460,7 @@ class LifecycleOwner:
                     backend_identity(row["backend"]["pid"],scope.manifest)==row["backend"],
                     "R4G_R8_LIVE_ROLE")
         self.used=False
+        self.completed=False
 
     def serve(self,listener):
         scope=self.scope
@@ -473,14 +479,21 @@ class LifecycleOwner:
             require(ops.digest(raw)==request["terminal_sha"],"R4G_R8_LIFECYCLE_TERMINAL")
             result=completion.publish_lifecycle(scope.manifest,scope.review,self.children,left)
             require(result["terminal_sha"]==request["terminal_sha"],"R4G_R8_LIFECYCLE_TERMINAL")
+            # No archive request may be served on a failed or merely attempted
+            # lifecycle. Confirm the monitor grandchild is also gone.
+            require(not os.path.lexists("/proc/"+str(scope.monitor()["monitor"]["pid"])),
+                    "R4G_R10_MONITOR_WORKER_RESIDUE")
             left();d._send(channel,{"receipt":ops.digest(encode(result))},left);left()
+            self.completed=True
             return result
 
     def serve_full(self, lifecycle_listener, archive_listener, document, bound):
         """Same independently owned parent stays alive through final sealing."""
-        self.serve(lifecycle_listener)
-        from .md08_f5n_r4g_tail import serve
-        return serve(self,archive_listener,document,bound)
+        from .md08_f5n_r4g_reap import owned_children
+        with owned_children(self.children,self.scope.wall_end,self.scope.end):
+            self.serve(lifecycle_listener)
+            from .md08_f5n_r4g_tail import serve
+            return serve(self,archive_listener,document,bound)
 
 
 def finish_lifecycle(manifest,review,end,wall_end):

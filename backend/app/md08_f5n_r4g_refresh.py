@@ -53,12 +53,15 @@ def timer_facts(manifest,material,clock):
 
 def _fixed_dirs():
     from .md08_f5n_independent import root_parents
+    from . import md08_f5n_r4g_owner as owner
+    require(ROOT==owner.ROOT,"R4G_R10_RUNTIME_ROOT")
+    owner.runtime_root()
     ids=set()
     for path in (ROOT,SOURCE,PROJECTION,SHARED,LOCKS):
         root_parents(path)
         info=path.lstat()
         require(path.resolve(strict=True)==path and stat.S_ISDIR(info.st_mode) and
-                info.st_uid==0 and stat.S_IMODE(info.st_mode)==0o700 and
+                info.st_uid==0 and stat.S_IMODE(info.st_mode)==(0o710 if path==ROOT else 0o700) and
                 (info.st_dev,info.st_ino) not in ids,"R4G_R8_REFRESH_DIRECTORY")
         ids.add((info.st_dev,info.st_ino))
 

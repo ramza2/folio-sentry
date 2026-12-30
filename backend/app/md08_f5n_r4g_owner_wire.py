@@ -22,6 +22,13 @@ from .md08_f5i_access import file_identity
 SOCKET=owner.JOURNALS/"owner.sock"
 MAX_CONFIG=8192
 
+def endpoint(run):
+    # Abstract Linux socket: the cap-zero runner never traverses or writes
+    # the UID1000 private journal. Both roles share the pinned net namespace.
+    tx.require(ops.hex64(run),"R4G_R10_OWNER_ENDPOINT")
+    return "\0f5n-r4g-owner-"+run
+
+
 
 def parse_config(value):
     tx.require(type(value) is dict and set(value)=={"hba","tls"},"R4G_R9_OWNER_CONFIG")
@@ -70,11 +77,10 @@ def serve(run,listener,wall_end,mono_end):
     expected,raw=authority(run)
     tx.require(expected["review_pin"]==review_pin and process_identity(os.getpid())==expected["owner"]
                and type(listener) is socket.socket and listener.family==socket.AF_UNIX
-               and listener.getsockname()==str(SOCKET),"R4G_R9_OWNER_ENDPOINT")
-    sig=socket_signature()
+               and listener.getsockname()==os.fsencode(endpoint(run)),"R4G_R9_OWNER_ENDPOINT")
     def guard():
         tx.require(owner._review(run)==(review,review_pin) and authority(run)==(expected,raw)
-                   and socket_signature()==sig,"R4G_R9_OWNER_DRIFT")
+                   and listener.getsockname()==os.fsencode(endpoint(run)),"R4G_R9_OWNER_DRIFT")
         return check._remaining(mono_end,wall_end)
     listener.settimeout(guard())
     channel,_=listener.accept()
@@ -100,14 +106,25 @@ def serve_owned(config,channel,guard,runner):
             tx.require(set(request)==common|{"phase","old","new"},"R4G_R9_OWNER_REQUEST")
             before,after=parse_config(request["old"]),parse_config(request["new"])
             result=config.publish_phase(request["phase"],before,after)
+        elif op=="pending":
+            tx.require(set(request)==common and config.ownership.pending_reload is not None,
+                       "R4G_R10_OWNER_PENDING")
+            config.ownership.verify_snapshot(config.snapshot())
+            result=config.ownership.pending_reload
+        elif op=="records":
+            tx.require(set(request)==common|{"phase"},"R4G_R10_OWNER_RECORD_REQUEST")
+            result=config.phase_originals(request["phase"])
+        elif op=="seal":
+            tx.require(set(request)==common,"R4G_R10_OWNER_SEAL_REQUEST")
+            config.ownership.verify_snapshot(config.snapshot())
+            result=config.ownership.loaded_seal()
         elif op=="loaded":
             tx.require(set(request)==common|{"epoch","generation"},"R4G_R9_OWNER_REQUEST")
             result=config.finish_reload(request["epoch"],request["generation"])
         elif op=="close":
             tx.require(set(request)==common and config.ownership.pending_reload is None,
                        "R4G_R9_OWNER_CLOSE")
-            config.ownership.verify_snapshot(config.snapshot())
-            result={"closed":True}
+            result=config.finish()
         else:raise tx.Hold("R4G_R9_OWNER_OPERATION")
         guard()
         d._send(channel,{"request":ops.digest(encode(request)),"result":result},guard)
@@ -123,11 +140,11 @@ class Client:
         self.run=manifest["run"];self.identity,self.raw=authority(self.run)
         tx.require(self.identity["runner"]==self.scope.runner()==process_identity(os.getpid()),
                    "R4G_R9_OWNER_RUNNER")
-        self.signature=socket_signature()
+        self.address=endpoint(self.run)
         self.sock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
         self.sequence=0;self.invalid=False
         try:
-            self.sock.settimeout(self.scope.guard());self.sock.connect(str(SOCKET))
+            self.sock.settimeout(self.scope.guard());self.sock.connect(self.address)
             tx.require(process_identity(peer(self.sock,1000))==self.identity["owner"],
                        "R4G_R9_OWNER_PEER")
             self.guard()
@@ -136,7 +153,7 @@ class Client:
 
     def guard(self):
         tx.require(not self.invalid and authority(self.run)==(self.identity,self.raw)
-                   and socket_signature()==self.signature
+                   and self.sock.getpeername()==os.fsencode(self.address)
                    and process_identity(self.identity["owner"]["pid"])==self.identity["owner"],
                    "R4G_R9_OWNER_DRIFT")
         return self.scope.guard()
@@ -157,6 +174,18 @@ class Client:
     def publish(self,phase,old,new):
         tx.require(phase in ("forward","inverse"),"R4G_R9_OWNER_PHASE")
         return self._call("publish",{"phase":phase,"old":config_wire(old),"new":config_wire(new)})
+
+    def pending(self):
+        return self._call("pending",{})
+
+    def records(self,phase):
+        tx.require(phase in ("forward","inverse"),"R4G_R10_OWNER_RECORD_PHASE")
+        return self._call("records",{"phase":phase})
+
+    def seal(self):
+        value=self._call("seal",{})
+        tx.require(ops.hex64(value),"R4G_R10_OWNER_SEAL")
+        return value
 
     def loaded(self,epoch,generation):
         return self._call("loaded",{"epoch":epoch,"generation":generation})

@@ -100,8 +100,9 @@ class ACLSession(d.Session):
 def acl_statements():
     from . import md08_f5n_transition as n, md08_f5d_site as site
     from . import md08_f5n_r4g_lab as lab
+    from .md08_f5n_r4g_reload import STATE_SQL
     return frozenset({tx.IDENTITY,tx.PREFLIGHT,tx.REVOKE_GUARD,site.CATALOG_SQL,
-        n.ACL_OBJECT_SQL,*tx.INSTALL,*tx.REMOVE,lab.LOADED_SQL,
+        n.ACL_OBJECT_SQL,*tx.INSTALL,*tx.REMOVE,lab.LOADED_SQL,STATE_SQL,
         "SET LOCAL lock_timeout='1s'",d.LEGACY_LOCAL_TIMEOUT,
         "SET LOCAL search_path=pg_catalog,pg_temp","SELECT pg_try_advisory_xact_lock(80505)",
         "SELECT pg_current_xact_id()::text",lab.STATUS})
@@ -195,7 +196,8 @@ def serve(channel,db,seen,phase,scenario,ends,guard,*,verify_commit,record_fault
         else:
             tx.require(set(req)=={"op","sql","args"} and req["op"]=="execute","R4G_LAB_SQL_REQUEST")
             sql,args=req["sql"],req["args"]
-            if sql==lab.LOADED_SQL:tx.require(args is None,"R4G_LAB_SQL_ARGS")
+            from .md08_f5n_r4g_reload import STATE_SQL
+            if sql in (lab.LOADED_SQL,STATE_SQL):tx.require(args is None,"R4G_LAB_SQL_ARGS")
             else:
                 # The production allowlist contains path/role operations not
                 # usable here. Never accept production paths or reload SQL.

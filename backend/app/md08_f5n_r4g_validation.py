@@ -369,7 +369,13 @@ def _reserved_validation(value,raw,pin,facts,expires,mono_end):
     from .md08_f5n_r4g_checker import _remaining
     guard=lambda:_remaining(mono_end,expires)
     root_parents(ROOT)
-    require(stat.S_IMODE(ROOT.lstat().st_mode)==0o700,"R4G_VALIDATION_ROOT")
+    if LAB_EXECUTION_READY:
+        from .md08_f5n_r4g_owner import runtime_root
+        runtime_root()
+    else:
+        # Only the disabled primitive reservation uses this private layout.
+        # The fixed live lab entry must corroborate the exact split-UID ACL.
+        require(stat.S_IMODE(ROOT.lstat().st_mode)==0o700,"R4G_VALIDATION_ROOT")
     with _exclusive():
         for prior in ROOT.glob("run-*"):
             guard()

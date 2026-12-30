@@ -336,6 +336,7 @@ class RealEntrypoint(TestCase):
         immutable attempt records; only safety preflight and provider are
         substituted in the local non-root synthetic fixture."""
         from app import md08_f5n_independent as independent
+        from app import md08_f5n_r4g_owner as owner
         import stat
         uid=os.geteuid()
         def private(info,directory=False):
@@ -354,7 +355,8 @@ class RealEntrypoint(TestCase):
                  patch.object(v,"validate_manifest",return_value=value), \
                  patch.object(v,"_guard_manifest",return_value=({},RUN,(1,2,3))), \
                  patch.object(v,"LAB_EXECUTION_READY",True),patch.object(v,"_verify_provider"), \
-                 patch.object(independent,"root_parents"),patch.object(v,"_load_provider",return_value=provider):
+                 patch.object(independent,"root_parents"),patch.object(owner,"runtime_root"), \
+                 patch.object(v,"_load_provider",return_value=provider):
                 with self.assertRaises(Exception):v.run_validation()
                 run=root/("run-"+RUN)
                 self.assertTrue((run/"validation-reservation.json").exists())

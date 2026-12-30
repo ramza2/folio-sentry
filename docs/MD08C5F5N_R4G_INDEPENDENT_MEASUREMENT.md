@@ -354,3 +354,68 @@ reservation, original evidence, ownership conditions, production gate
 and prohibition on automatic retry remain. No actual isolation, operating
 changes, KIS/token/approval issuance or consumption, activation, or
 historic evidence write/deletion.
+
+## R10 – owner/reload boundary, Monitor originals and bounded process recovery
+
+**HOLD; this is not a completed fixed Provider.** The existing hard OFF gates
+remain unchanged. The source entry still deliberately refuses full execution.
+
+- D01-R9 (partial): establish an exact traverse-only split UID ACL contract
+  for the new lab root (root owns it, UID70 and UID1000 may traverse, no
+  other or group access, no default ACL). The reservation, refresh and owner
+  checks use the same contract when lab execution is enabled. Existing
+  private directories and journals remain private. The owner control wire
+  uses a run-bound abstract Unix socket with independently pinned kernel
+  peer identity, rather than requiring unprivileged traversal of the
+  owner's private evidence directory. No runtime installation, privilege
+  elevation, ACL change to an existing directory or external executable.
+  A fixed reload coordinator implements publication, original phase record
+  corroboration, durable dispatch, one actual lab-only reload request,
+  independent SQL connection absence, and readback of new load epoch,
+  exact HBA/TLS file hashes, parse status and SSL state. The owner ACK
+  alone cannot certify actual load. Unknown ownership, generation,
+  dispatch or closure blocks further execution. Primary and cleanup
+  failure classifications are kept separate.
+- D02-R10 (partial): independently published original COMMIT status is
+  bound to the same preexisting Monitor and its backend PID, immutable
+  original XID intent, phase and root SQL absence. Dynamic handoff seals
+  include the observer review and pin. No second observer connection is
+  opened on the actual fault-handoff path. Original review, intent and
+  absence remain subject to identity checks through final comparison.
+- D03-R9 (partial): own the actual waitpid child handles and recover all
+  affected roles within one absolute cleanup cap. A missing or unowned
+  child cannot cause signalling of a guessed PID. Monitor worker, Monitor
+  and Witness closure checks do not convert attempted finish or unknown
+  cleanup into a normal exit receipt. The final tail requires normal
+  lifecycle completion and verifies the Monitor worker is absent.
+
+Existing R9 829-test baseline was rerun on an ACL-capable workspace; the
+original assertions remain unchanged. The R7 non-root supervised-entry
+fixture now explicitly substitutes the newly added root ACL preflight
+alongside its existing substituted root/namespace checks; the new ACL
+contract has dedicated positive and adversarial metadata tests. R10
+fault coverage uses actual local fork/socketpair/waitpid, immutable
+original files, and mocked DB/OS boundaries. The real abstract socket
+test is explicitly skipped if the sandbox refuses AF_UNIX creation;
+no real lab owner IPC or PostgreSQL load is claimed on this basis.
+
+The remaining work is one joint fixed launch/coordinator implementation,
+not another collection of isolated helpers: independently provision and
+bind real root parent/runner, UID1000 owner, Monitor, Witness and phase
+checker; orchestrate all roles within the same absolute deadline;
+instantiate the actual Machine/Boundary in the fixed lab build with
+the refresh, reload and ACL operations; connect independently obtained
+phase/catalog/session originals to final archive acceptance; and prove
+the complete entrypoint including failure/cleanup and archive outcome
+in a single offline harness before considering readiness. The newly
+added reload coordinator is not yet called by the fixed build; the
+independent phase checker and full parent launch lifecycle are not
+connected. Therefore none of the three D-items is fully closed, and no
+complete entrypoint PASS or real timing measurement is asserted.
+
+No change to 25+25+5, 5s refresh, 60s common outer cap, 600s MD06
+priority, one-shot reservation, exact owned rollback, production or
+lab OFF gates, historical PASS/HOLD evidence, or prohibition on
+automatic retry. No actual isolated PG17 execution, operational DB
+changes, images, KIS, token/approval issuance/consumption, activation,
+evidence overwrite/deletion, or merge.

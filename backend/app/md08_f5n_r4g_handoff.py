@@ -147,6 +147,8 @@ def publish(manifest,review,document,initial,children,worker,monitor_pid,witness
     # handoff, even when the existing bytes happen to be identical.
     values,born=observe()
     paths={name:v.ROOT/(name+"-"+run+".json") for name in NAMES}
+    if manifest["scenario"]=="commit_uncertain_inverse_verified":
+        paths["commit-observer-review"]=v.ROOT/("observer-review-"+run+".json")
     seal=v.ROOT/("role-handoff-"+run+".json")
     claim=v.ROOT/("role-handoff-attempt-"+run+".json")
     require(not any(os.path.lexists(p) for p in [claim,seal,*paths.values(),
@@ -155,19 +157,24 @@ def publish(manifest,review,document,initial,children,worker,monitor_pid,witness
     published={}
     for name,path in paths.items():
         guard()
-        data=encode(values[name]);digest=ops.digest(data)
+        if name=="commit-observer-review":
+            value={"run":run,"cluster":manifest["cluster"],"manifest_sha":pin,
+                   "runner":values["runner-review"]["runner"],"observer":values["monitor-review"]["monitor"],
+                   "backend_pid":monitor_pid,"production_admission":"HOLD"}
+        else:value=values[name]
+        data=encode(value);digest=ops.digest(data)
         ops.once(path,data)
         ops.once(path.with_suffix(".sha256"),(digest+"\n").encode("ascii"))
         published[name]=sup.control_snapshot(path,v)
         require(published[name][:2]==(data,digest),"R4G_R9_HANDOFF_READBACK")
     require(observe()==(values,born) and all(sup.control_snapshot(paths[n],v)==published[n]
-            for n in NAMES),"R4G_R9_HANDOFF_DRIFT")
+            for n in paths),"R4G_R9_HANDOFF_DRIFT")
     result={"purpose":PURPOSE,"run":run,"manifest_sha":pin,"review_sha":ops.digest(encode(review)),
-            "controls":{name:published[name][1] for name in NAMES},"production_admission":"HOLD"}
+            "controls":{name:published[name][1] for name in paths},"production_admission":"HOLD"}
     guard();ops.once(seal,encode(result))
     signed=sup._sig(seal.lstat())
     require(v._read(seal,65536)==encode(result) and observe()==(values,born)
-            and all(sup.control_snapshot(paths[n],v)==published[n] for n in NAMES)
+            and all(sup.control_snapshot(paths[n],v)==published[n] for n in paths)
             and sup._sig(seal.lstat())==signed,"R4G_R9_HANDOFF_SEAL")
     guard()
     return result

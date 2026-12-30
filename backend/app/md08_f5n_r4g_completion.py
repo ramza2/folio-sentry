@@ -172,7 +172,10 @@ def observe_sql(manifest, review, phase, db, guard):
     require(v._read(observer/e,65536)==encode(receipt),"R4G_R7_SQL_OBSERVATION_READBACK")
     from . import md08_f5n_r4g_fault as fault
     if phase=="forward" and fault.enabled(manifest):
-        fault.observe(manifest,review,db,pid,receipt,guard)
+        event=fault.observe(manifest,review,db,pid,receipt,guard)
+        if manifest["scenario"]=="commit_uncertain_inverse_verified":
+            from .md08_f5n_r4g_observer import publish_monitor_commit
+            publish_monitor_commit(manifest,review,db,receipt,event,guard)
     guard()
     return receipt
 

@@ -72,6 +72,8 @@ def publish(scope,children,document,bound,request,guard):
     for row in scope.lifecycle()["roles"].values():
         for identity in (row["process"],row["backend"]):
             require(not os.path.lexists("/proc/"+str(identity["pid"])),"R4G_R9_TAIL_RESIDUE")
+    require(not os.path.lexists("/proc/"+str(scope.monitor()["monitor"]["pid"])),
+            "R4G_R10_MONITOR_WORKER_RESIDUE")
     guard()
     additions,raw,pin,independent,ipin=prepare(scope,document,bound,request,guard)
     originals={name:read_record(scope.observer,name) for name in independent}
@@ -95,7 +97,7 @@ def publish(scope,children,document,bound,request,guard):
 
 def serve(owner,listener,document,bound):
     scope=owner.scope
-    require(owner.used is True,"R4G_R9_TAIL_BEFORE_LIFECYCLE")
+    require(owner.used is True and owner.completed is True,"R4G_R9_TAIL_BEFORE_LIFECYCLE")
     with scope.accept(listener,"archive",scope.runner()) as channel:
         request=d._recv(channel,scope.guard)
         require(type(request) is dict and set(request)=={"run","review","capture_sha","wall_end","mono_end"}
