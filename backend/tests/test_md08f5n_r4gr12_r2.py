@@ -113,16 +113,7 @@ class R12R2(TestCase):
         self.assertFalse(v.LAB_EXECUTION_READY)
         self.assertFalse(d.LIVE_ENABLED)
         self.assertFalse(ops.ENABLED)
-        self.addCleanup(lambda: machine.SESSION_REGISTRY.set(None))
-        def _clear_seal():
-            pin = machine.SESSION_SEAL.get()
-            if pin is not None and type(pin.get("fd")) is int:
-                try:
-                    os.close(pin["fd"])
-                except OSError:
-                    pass
-            machine.SESSION_SEAL.set(None)
-        self.addCleanup(_clear_seal)
+        self.addCleanup(lambda: machine.close_session_registry())
         self.addCleanup(lambda: coord.PARENT_SUPERVISION.set(None))
 
     def test_run_validation_entry_stays_hold_with_gates_off(self):

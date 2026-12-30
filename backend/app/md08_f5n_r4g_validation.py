@@ -320,7 +320,8 @@ def _worker_owned(value, raw, pin, facts, run_dir, lifetime):
             guard()
             return machine.budget.final_guard()
         from .md08_f5n_r4g_coordinator import RUNNER_CHANNEL
-        if RUNNER_CHANNEL.get() is None:
+        live_parent = LAB_EXECUTION_READY and _fixed_lab_provider(_load_provider(value))
+        if RUNNER_CHANNEL.get() is None and not live_parent:
             from .md08_f5n_r4g_archive import publish_verified_completion
             publish_verified_completion(value["run"],run_dir,complete,machine.review,document,bound,
                                  final_guard)

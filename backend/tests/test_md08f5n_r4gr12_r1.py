@@ -111,22 +111,36 @@ def _inventory(root, roles):
     if not ledger.exists():
         ledger.mkdir(mode=0o700)
     sessions = {role: _record(role, pid) for role, pid in roles.items() if role != "acl"}
-    if "acl" in roles:
-        sessions["acl"] = _record("acl", roles["acl"])
     nonce = "a" * 32
     raw = encode({"run": RUN, "sessions": sessions, "cluster": CLUSTER,
                   "generation": GENERATION, "nonce": nonce,
                   "production_admission": "HOLD"})
     path = ledger / "role-inventory.json"
-    if path.exists():
-        path.unlink()
-        seal = ledger / "role-inventory.seal"
-        if seal.exists():
-            seal.unlink()
+    for stale in list(ledger.glob("role-inventory*")):
+        stale.unlink()
     ops.once(path, raw)
+    digest = ops.digest(raw)
     ops.once(ledger / "role-inventory.seal", encode({
-        "run": RUN, "digest": ops.digest(raw), "signature": list(_sig(path.lstat())),
+        "run": RUN, "digest": digest, "signature": list(_sig(path.lstat())),
         "nonce": nonce, "production_admission": "HOLD"}))
+    machine.SESSION_HANDOFF.set(None)
+    machine.bind_session_handoff(_manifest(), digest, nonce)
+    records = []
+    if "acl" in roles:
+        record = _record("acl", roles["acl"])
+        rec = ledger / ("role-inventory-acl-" + str(roles["acl"]) + ".json")
+        ops.once(rec, encode(record))
+        ops.once(ledger / ("role-inventory-acl-" + str(roles["acl"]) + ".pin.json"), encode({
+            "role": "acl", "pid": roles["acl"], "digest": ops.digest(encode(record)),
+            "signature": list(_sig(rec.lstat())), "owner_process": record["owner_process"],
+            "cluster": CLUSTER, "generation": GENERATION, "production_admission": "HOLD"}))
+        records.append({"role": "acl", "pid": roles["acl"],
+                        "digest": ops.digest(encode(record)),
+                        "signature": list(_sig(rec.lstat())),
+                        "owner_process": record["owner_process"]})
+    ops.once(ledger / "role-inventory.records.seal", encode({
+        "run": RUN, "cluster": CLUSTER, "generation": GENERATION,
+        "handoff_digest": digest, "records": records, "production_admission": "HOLD"}))
 
 
 def _roles(**pids):
@@ -141,6 +155,7 @@ class R12R1(TestCase):
         self.assertFalse(v.LAB_EXECUTION_READY)
         self.assertFalse(d.LIVE_ENABLED)
         self.assertFalse(ops.ENABLED)
+        self.addCleanup(lambda: machine.close_session_registry())
 
     def test_d01_new_reservation_dir_acquires_owned_lock(self):
         root = _private_dir()
@@ -483,7 +498,8 @@ class R12R1(TestCase):
                 machine.load_session_inventory(_manifest())
             _inventory(root, _roles())
             value, pids = machine.load_session_inventory(_manifest())
-            self.assertEqual(set(value["roles"]), set(machine.SESSION_ROLES))
+            self.assertEqual(set(value["sessions"]) >= set(machine.HANDOFF_SESSION_ROLES), True)
+            self.assertIn(46, pids)
             self.assertEqual(len(pids), 8)
             (root / ("observer-ledgers-" + RUN) / "role-inventory.json").write_bytes(encode({
                 "run": RUN, "roles": {"admin": 42}, "production_admission": "HOLD"}))

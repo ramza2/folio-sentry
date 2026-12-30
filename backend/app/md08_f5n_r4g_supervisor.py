@@ -516,6 +516,9 @@ class LifecycleOwner:
             def left():return min(scope.guard(),check._remaining(request["mono_end"],request["wall_end"]))
             raw=scope.v._read(scope.observer/"terminal.root-receipt",65536)
             require(ops.digest(raw)==request["terminal_sha"],"R4G_R8_LIFECYCLE_TERMINAL")
+            from .md08_f5n_r4g_machine import SESSION_SEAL, seal_session_records
+            if SESSION_SEAL.get() is not None:
+                seal_session_records(scope.manifest)
             result=completion.publish_lifecycle(scope.manifest,scope.review,self.children,left)
             require(result["terminal_sha"]==request["terminal_sha"],"R4G_R8_LIFECYCLE_TERMINAL")
             # No archive request may be served on a failed or merely attempted

@@ -381,7 +381,12 @@ def build(run_dir,socket,value,clock):
         handle.bind_admin_identity(seen)
         d._send(channel,{"op":"sessions","admin":seen["pid"],"process":os.getpid()},left)
         sealed=d._recv(channel,left)
-        require(type(sealed) is dict and sealed.get("sealed") is True,"R4G_R12_SESSION_SEAL")
+        require(type(sealed) is dict and set(sealed)=={"sealed","digest","nonce"}
+                and sealed.get("sealed") is True and ops.hex64(sealed.get("digest"))
+                and type(sealed.get("nonce")) is str and len(sealed["nonce"])==32,
+                "R4G_R12_SESSION_SEAL")
+        from .md08_f5n_r4g_machine import bind_session_handoff
+        bind_session_handoff(value, sealed["digest"], sealed["nonce"])
         entered=False
         return handle
     except BaseException as primary:

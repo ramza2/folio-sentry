@@ -271,6 +271,8 @@ def inspect_peer(manifest,review,role,admin,monitor,end,wall_end,*,phase,started
                 and readonly is True and cluster==manifest["cluster"]
                 and check._query(admin,check.PEER_SQL,remaining,(pid,))==(born,user,address,ssl),
                 "R4G_LAB_PEER_OBSERVATION")
+        from .md08_f5n_r4g_sql import report_checker_session, report_checker_close
+        report_checker_session("peer", pid, phase=phase)
         d._send(channel,{"observed":ops.digest(encode(received))},remaining)
         require(d._recv(channel,remaining)=={"closed":pid,"request":received["request"]},
                 "R4G_LAB_PEER_CLOSE")
@@ -280,6 +282,7 @@ def inspect_peer(manifest,review,role,admin,monitor,end,wall_end,*,phase,started
                 "R4G_LAB_PEER_DRIFT")
         require(check._query(monitor,check.ABSENT_SQL,remaining,(pid,))==(True,)
                 and check._admin(monitor,review,remaining)==monitor_pid,"R4G_LAB_PEER_REMAINS")
+        report_checker_close("peer", pid)
         _monitor_generation(monitor,review,remaining)
         remaining()
         return tuple(received["row"])

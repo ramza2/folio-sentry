@@ -519,3 +519,31 @@ completion publication. `LAB_EXECUTION_READY` and `LIVE_ENABLED` stay false.
 
 Live PG17/uid-0 measurement remains a separate HOLD. This change does not
 enable gates, issue approval, or claim isolated runtime success.
+
+## R12-R2 follow-up (same candidate, gate OFF)
+
+Independent review of `4649ace` reproduced session-observer closure, ACL
+slot overwrite, partial application-frame pump gaps, and completion
+publication before cleanup. This follow-up keeps the same candidate branch.
+
+1. Handoff seal now sends digest and nonce. The child binds that digest
+   before loading inventory. A paired inventory/seal replacement without
+   the parent digest is HOLD. The parent keeps an independent RO observer
+   open through lifecycle/ACL. ACL and peer registration require connect
+   intent, live `PEER_SQL` observation, durable per-PID record+pin files,
+   and ACK before work. Close lifecycle requires parent absence ACK.
+   Each slot keeps inode/content pins. The final record-set seal rejects
+   missing or extra files. Seal FDs close and registry ContextVars reset.
+2. Supervised recv/send and runner wait assemble one application frame
+   while pumping nested IPC on every partial read/write. Raw deadlines
+   apply. One decoder state is used; nested and application frames do not
+   share a buffer.
+3. `validation-complete.json` is published only after cleanup, registry
+   close, lock/source/inventory re-read and archive proof. Final guards use
+   the manager's tightened deadlines. Cleanup failure leaves no complete
+   file. `_worker_owned` fallback publication remains only for non-live
+   historical primitive tests.
+
+Focused tests live in `test_md08f5n_r4gr12_r2b.py`. Live `parent_run`
+success/inverse/uncertain still HOLD without isolated PG17, uid-0 ROOT,
+and independent launch/owner/peer/MD06 originals.

@@ -62,19 +62,60 @@ def _clear_inherited_updates():
 NESTED_IPC = __import__("contextvars").ContextVar("r4g_r12_nested_ipc", default=None)
 
 
-def report_nested_session(role, backend_pid):
+def _nested_left():
+    from .md08_f5n_r4g_checker import _remaining
+    from .md08_f5n_r4g_completion import WINDOW
+    value = WINDOW.get()
+    if value is None:
+        return 1
+    return _remaining(value[1], value[0])
+
+
+def report_nested_session(role, backend_pid, *, phase):
     sock = NESTED_IPC.get()
     if sock is None:
         return
-    from .md08_f5n_r4g_checker import _remaining
-    from .md08_f5n_r4g_completion import WINDOW
-    def left():
-        value = WINDOW.get()
-        if value is None:
-            return 1
-        return _remaining(value[1], value[0])
     d._send(sock, {"session": role, "role": role, "backend_pid": backend_pid,
-                   "pid": os.getpid()}, left)
+                   "pid": os.getpid(), "phase": phase}, _nested_left)
+    ack = d._recv(sock, _nested_left)
+    tx.require(ack == {"session_ack": backend_pid, "role": role, "pid": os.getpid()},
+               "R4G_R12_SESSION_ACK")
+
+
+def report_nested_close(role, backend_pid):
+    sock = NESTED_IPC.get()
+    if sock is None:
+        return
+    d._send(sock, {"session_close": role, "role": role, "backend_pid": backend_pid,
+                   "pid": os.getpid()}, _nested_left)
+    ack = d._recv(sock, _nested_left)
+    tx.require(ack == {"session_close_ack": backend_pid, "role": role, "pid": os.getpid()},
+               "R4G_R12_SESSION_CLOSE_ACK")
+
+
+CHECKER_PARENT = __import__("contextvars").ContextVar("r4g_r12_checker_parent", default=None)
+
+
+def report_checker_session(role, backend_pid, *, phase):
+    sock = CHECKER_PARENT.get()
+    if sock is None:
+        return
+    d._send(sock, {"session": role, "role": role, "backend_pid": backend_pid,
+                   "pid": os.getpid(), "phase": phase}, _nested_left)
+    ack = d._recv(sock, _nested_left)
+    tx.require(ack == {"session_ack": backend_pid, "role": role, "pid": os.getpid()},
+               "R4G_R12_SESSION_ACK")
+
+
+def report_checker_close(role, backend_pid):
+    sock = CHECKER_PARENT.get()
+    if sock is None:
+        return
+    d._send(sock, {"session_close": role, "role": role, "backend_pid": backend_pid,
+                   "pid": os.getpid()}, _nested_left)
+    ack = d._recv(sock, _nested_left)
+    tx.require(ack == {"session_close_ack": backend_pid, "role": role, "pid": os.getpid()},
+               "R4G_R12_SESSION_CLOSE_ACK")
 
 
 def _install_nested_updates(sock, identity):
@@ -369,7 +410,7 @@ def owned_acl_session(machine,phase,monitor):
         tx.require(type(row) is tuple and len(row)==3 and type(row[0]) is int and row[0]>0
                    and row[1:]==(machine.manifest["cluster"],machine.review["sql_generation"]),"R4G_LAB_SQL_ID")
         session.backend_pid=row[0]
-        report_nested_session("acl", session.backend_pid)
+        report_nested_session("acl", session.backend_pid, phase=phase)
         yield session,{"pid":row[0],"cluster":row[1],"generation":row[2]}
     except BaseException as exc:
         primary=exc;session.failed=True;raise
@@ -401,6 +442,7 @@ def owned_acl_session(machine,phase,monitor):
             ops.once(absence,encode({"run":machine.review_sha,"phase":phase,"pid":pid,
                           "pid_record":ops.digest(raw),"scope":"RUNNER_TRANSCRIPT_NOT_INDEPENDENT_ARCHIVE","production_admission":"HOLD"}))
             left();trace.note("session_closed",session)
+            report_nested_close("acl", pid)
         except BaseException:
             machine.session_unreaped=True
             raise CleanupHold(primary,["LAB_SQL_ABSENCE_OR_REAP_UNKNOWN"]) from None
