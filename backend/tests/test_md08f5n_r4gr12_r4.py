@@ -463,6 +463,29 @@ class R12R4(TestCase):
                 originals, _manifest(), review, roles[1], roles[0],
                 roles[2], {"entries": []})
 
+    def test_trace_rejects_monitor_supervisor_instead_of_worker_owner(self):
+        from app import md08_f5n_r4g_trace as trace
+        _root, _ledger, observer, _published = self._clean()
+        machine.publish_session_originals(_manifest(), observer)
+        originals = {name: (observer / name).read_bytes()
+                     for name in ("session-final.json", "session-originals.json")}
+        review = {**_review(), "cluster": CLUSTER}
+        roles = trace._sealed_role_pids(_manifest(), review)
+        inventory, pids = machine.load_session_inventory(_manifest())
+        monitor = inventory["sessions"]["monitor"]
+        final = json.loads(originals["session-final.json"])
+        acquired = next(item for item in final["acquisitions"] if item["pid"] == monitor["pid"])
+        self.assertEqual(monitor["owner_process"], acquired["owner"])
+        trace._verify_session_closure(originals, _manifest(), review, *roles, {"entries": []})
+        # Exactly the previous synthetic run's divergence: backend PID and role
+        # match, but the inventory names the supervisor rather than worker.
+        wrong = {**inventory, "sessions": {
+            **inventory["sessions"], "monitor": {
+                **monitor, "owner_process": acquired["owner"] + 1}}}
+        with patch.object(machine, "load_session_inventory", return_value=(wrong, pids)):
+            with self.assertRaisesRegex(tx.Hold, "R4G_VALIDATION_SESSION_CLOSURE"):
+                trace._verify_session_closure(originals, _manifest(), review, *roles, {"entries": []})
+
     def test_legacy_archive_set_without_session_final_stays_compatible(self):
         from app import md08_f5n_r4g_archive as archive
         self.assertIsNone(machine.verify_session_originals(RUN, {

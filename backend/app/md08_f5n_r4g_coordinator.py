@@ -1767,15 +1767,14 @@ def parent_run(value, raw, pin, facts, run_dir):
                     admin, value, review, peer_seen["pid"], aguard, role="peer",
                     owner_process=os.getpid())
                 register_observed_session(peer_record)
-                confirm_deferred_acquisition(
-                    value, review, admin, "monitor", monitor_info["backend_pid"],
-                    monitor_info["worker"]["pid"], aguard, expected_ns=expected_ns)
-                confirm_deferred_acquisition(
-                    value, review, admin, "witness", witness_info["backend_pid"],
-                    manager.children["witness"].pid, aguard, expected_ns=expected_ns)
+                # The monitor's DB session belongs to its nested worker, not
+                # the supervisor. Use the same owner for acquisition and seal.
                 for role, info, owner in (
-                        ("monitor", monitor_info, manager.children["monitor"].pid),
+                        ("monitor", monitor_info, monitor_info["worker"]["pid"]),
                         ("witness", witness_info, manager.children["witness"].pid)):
+                    confirm_deferred_acquisition(
+                        value, review, admin, role, info["backend_pid"], owner, aguard,
+                        expected_ns=expected_ns)
                     record = observe_backend_session(
                         admin, value, review, info["backend_pid"], aguard, role=role,
                         owner_process=owner)
