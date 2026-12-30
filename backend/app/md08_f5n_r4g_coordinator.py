@@ -1869,9 +1869,9 @@ def parent_run(value, raw, pin, facts, run_dir):
             require(wait_supervised(manager.children["monitor"], guard()) == 0
                     and wait_supervised(manager.children["witness"], guard()) == 0,
                     "R4G_R12_ROLE_EXIT")
-        final_wall, final_mono = manager.wall_end, manager.mono_end
-        require(wait_supervised(checker, min(final_wall - time.time(), final_mono - time.monotonic())) == 0,
-                "R4G_R12_CHECKER_EXIT")
+            # Checker IPC is supervised by this manager until its normal exit.
+            final_wall, final_mono = manager.wall_end, manager.mono_end
+            require(wait_supervised(checker, guard()) == 0, "R4G_R12_CHECKER_EXIT")
     except BaseException as exc:
         primary = exc
         if checker is not None:

@@ -623,6 +623,38 @@ class CloseoutConnections(TestCase):
             finally:
                 coord.PARENT_SUPERVISION.reset(token)
 
+    def test_checker_wait_precedes_manager_exit_in_fixed_parent(self):
+        import ast
+        import inspect
+        from app import md08_f5n_r4g_reap as reap, md08_f5n_r4g_sql as sql
+        tree = ast.parse(inspect.getsource(coord.parent_run))
+        scope = next(node for node in ast.walk(tree) if isinstance(node, ast.With)
+                     and isinstance(node.items[0].context_expr, ast.Name)
+                     and node.items[0].context_expr.id=="manager")
+        checker_waits = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                         and isinstance(node.func, ast.Name) and node.func.id=="wait_supervised"
+                         and isinstance(node.args[0], ast.Name) and node.args[0].id=="checker"]
+        self.assertEqual(len(checker_waits), 1)
+        self.assertIn(checker_waits[0], list(ast.walk(scope)))
+        with reap.ParentExecution(time.time()+8, time.monotonic()+8) as parent:
+            runner_channel, runner = parent.launch("runner", lambda sock: d._send(
+                sock, {"digest": RUN}, lambda: 1))
+            checker_channel, checker = sql.launch(lambda sock: None)
+            state = {"manager": parent, "child": runner, "runner_channel": runner_channel,
+                     "checker": checker, "checker_channel": checker_channel, "closed": True}
+            token = coord.PARENT_SUPERVISION.set(state)
+            try:
+                self.assertEqual(coord.wait_supervised(runner, 2), 0)
+                coord.retire_runner_channel(runner_channel, runner,
+                                            coord.recv_runner(runner_channel, runner, parent.guard))
+                self.assertEqual(coord.wait_supervised(checker, parent.guard()), 0)
+            finally:
+                coord.PARENT_SUPERVISION.reset(token)
+                checker_channel.close()
+                if checker.poll() is None:
+                    reap.recover({"checker": checker}, time.time()+2, time.monotonic()+2)
+        self.assertEqual(checker.poll(), 0)
+
     def test_abnormal_or_unconsumed_runner_never_retired(self):
         import socket
         for kind in ("early", "live", "failed", "reply", "trailing", "partial", "peer"):
