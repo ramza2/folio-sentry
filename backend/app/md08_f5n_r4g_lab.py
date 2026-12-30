@@ -317,11 +317,10 @@ class ACLProgram:
 def build(run_dir,socket,value,clock):
     """Fixed source entry; do not invoke external Provider code.
 
-    R8 adds a fixed lab-local refresh primitive and separate phase peer and
-    monitor/witness closure protocols. They are NOT yet composed into the
-    concrete Machine/Boundary and independently provisioned dynamic role
-    identities. No partial refresh, config mutation, or simulated completion
-    from this entry. Keep the readiness gate OFF until the composition exists.
+    Gate OFF still refuses. An enabled isolated entry requires independently
+    pinned launch authority, runner IPC, refresh.prepared, then LabMachine
+    and LabBoundary. The runner cannot manufacture launch authority or
+    skip missing owner/peer/MD06 originals.
     """
     from . import md08_f5n_r4g_validation as v
     require(v.LAB_EXECUTION_READY and socket==v.SOCKET and
@@ -332,8 +331,47 @@ def build(run_dir,socket,value,clock):
     from .md08_f5n_authority import process_identity
     from .md08_f5d_site import _root_pin
     from .md08_f5n_r4g_handoff import launch_authority
-    launch_authority(value,_root_pin(v.ANCHOR),process_identity(os.getppid()))
-    require(False,"R4G_LAB_CONFIG_PEER_REFRESH_BINDING_REQUIRED")
+    try:
+        launch_authority(value,_root_pin(v.ANCHOR),process_identity(os.getppid()))
+    except FileNotFoundError:
+        require(False,"R4G_R12_LAUNCH_AUTHORITY_MISSING")
+    from .md08_f5n_r4g_coordinator import runner_channel, independent_source_digests
+    from .md08_f5n_r4g_lifetime import current
+    from .md08_f5n_r4g_refresh import prepared
+    from .md08_f5n_r4g_machine import LabMachine, LabBoundary, LabHandle, connect_lab_checker
+    from .md08_f5n_r4g_connect import BoundedMonitorClient
+    from .md08_f5n_r4g_owner_wire import Client
+    from .md08_f5n_r4g_completion import window
+    from .md08_f5n_r4g_trace import validation_binding
+    channel=runner_channel()
+    lifetime=current()
+    material=lifetime.fence(prepared(value,clock,lifetime.verify))
+    wall,mono=window()
+    digests=independent_source_digests(lifetime.verify)
+    left=lambda:check._remaining(mono,wall)
+    d._send(channel,{"op":"refresh","review":material["review"],"document":material["document"],
+                    "proof":material["proof"],"source":material["source"].decode(),
+                    "initial":material["initial"],"digests":digests},left)
+    reply=d._recv(channel,left)
+    require(type(reply) is dict and reply.get("handoff") is True
+            and reply.get("review")==material["review"] and reply.get("document")==material["document"],
+            "R4G_R12_RUNNER_HANDOFF")
+    raw=v._read(v.MANIFEST,65536);pin=_root_pin(v.ANCHOR)
+    facts=v._guard_manifest(value,raw,pin,None)
+    bound=validation_binding(material["review"],material["document"],encode(material["proof"]))
+    require(reply.get("bound")==bound,"R4G_R12_BOUND")
+    catalog=v._read(v.ROOT/("catalog-evidence-"+value["run"]+".json"),65536)
+    require(ops.digest(catalog)==material["document"]["catalog_evidence"],"R4G_R12_CATALOG_PIN")
+    checker=connect_lab_checker(bound,mono,wall)
+    monitor=BoundedMonitorClient.connect_lab(value,material["review"],mono,wall)
+    owner_client=Client(value,material["review"],mono,wall)
+    admin_cm=local_admin(value,raw,pin,facts,mono,wall)
+    admin,seen,_,_=admin_cm.__enter__()
+    require(seen["generation"]==material["review"]["sql_generation"],"R4G_LAB_SQL_GENERATION")
+    machine=LabMachine(value,raw,pin,facts,material["review"],material["document"],bound,checker)
+    boundary=LabBoundary(machine,monitor,owner_client,admin)
+    return LabHandle(machine,boundary,material,material["initial"],catalog,material["receipt"],
+                     owner_client,monitor,admin_cm)
 
 
 def verify_initial_binding(manifest,initial,review,document):

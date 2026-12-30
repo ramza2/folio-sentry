@@ -142,7 +142,17 @@ def _attempt(machine, manifest):
              "scenario":manifest["scenario"],"production_admission":"HOLD"}))
 
 
+def _fixed_lab_provider(provider):
+    from types import ModuleType
+    return (type(provider) is ModuleType and getattr(provider,"__file__",None) is not None
+            and Path(provider.__file__).resolve()==PROVIDER)
+
+
 def _worker(value, raw, pin, facts, run_dir):
+    provider=_load_provider(value)
+    if LAB_EXECUTION_READY and _fixed_lab_provider(provider):
+        from .md08_f5n_r4g_coordinator import parent_run
+        return parent_run(value,raw,pin,facts,run_dir)
     from .md08_f5n_r4g_lifetime import owned
     with owned() as lifetime:
         return _worker_owned(value,raw,pin,facts,run_dir,lifetime)

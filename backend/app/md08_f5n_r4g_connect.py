@@ -267,6 +267,7 @@ class BoundedMonitorClient(MonitorClient):
                     "R4G_R8_MONITOR_RUNTIME")
             scope.guard()
             obj.lab_terminal=True
+            obj.strict_terminal=True
             return obj
         except BaseException:
             obj.invalid=True

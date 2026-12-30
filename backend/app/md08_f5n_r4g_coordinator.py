@@ -1,0 +1,625 @@
+"""R12 independent parent orchestration for the fixed isolated validation entry.
+
+No approval issuance, production path, self-witness, retry, or gate enablement.
+External UID1000 owner, separately networked peers, launch-review and MD06
+sources must already exist. Missing trust is an explicit HOLD.
+"""
+from contextlib import contextmanager
+from contextvars import ContextVar
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import select
+import socket
+import stat
+import time
+
+from . import md08_f5d_ops as ops, md08_f5n_deadline as d
+from . import md08_f5n_r4g_validation as v, md08_f5n_r4g_lab as lab
+from . import md08_f5n_r4g_handoff as handoff, md08_f5n_r4g_refresh as refresh
+from . import md08_f5n_r4g_owner as owner, md08_f5n_r4g_owner_wire as wire
+from . import md08_f5n_r4g_supervisor as sup, md08_f5n_r4g_lab_peer as peers
+from . import md08_f5n_r4g_reap as reap, md08_f5n_r4g_sql as sql
+from . import md08_f5n_r4g_checker as check, md08_f5n_measured as measured
+from . import md08_f5n_prearm as prearm, md08_f5n_transition as n
+from .md08_f5d_evidence import encode
+from .md08_f5d_transition import Hold, require
+from .md08_f5n_authority import process_identity, validate_process_identity
+
+RUNNER_CHANNEL = ContextVar("r4g_r12_runner_channel", default=None)
+CHECKER_SOCKET = Path("/run/f5n-r4g-validation/ipc/checker.sock")
+SIX_SOURCES = ("md06-schedule.json", "md06-last-KR.json", "md06-last-US.json",
+               "md06-ro-generation.json", "md06-host-observation.json", "md06-ops-link.json")
+
+
+def runner_channel():
+    channel = RUNNER_CHANNEL.get()
+    require(channel is not None, "R4G_R12_RUNNER_CHANNEL")
+    return channel
+
+
+def _exists(path):
+    return os.path.lexists(path)
+
+
+def require_external_provision(manifest):
+    """Fail closed before any role launch when independent trust is absent."""
+    require(v.LAB_EXECUTION_READY and not d.LIVE_ENABLED and not ops.ENABLED
+            and not v.tx.TRANSITION_ENABLED, "R4G_R12_GATE_OFF")
+    run = manifest["run"]
+    require(ops.hex64(run), "R4G_R12_RUN")
+    launch = v.ROOT / ("launch-review-" + run + ".json")
+    require(_exists(launch) and _exists(launch.with_suffix(".sha256")),
+            "R4G_R12_LAUNCH_AUTHORITY_MISSING")
+    require(_exists(owner.REVIEW) and _exists(owner.REVIEW.with_suffix(".sha256")),
+            "R4G_R12_OWNER_NOT_PROVISIONED")
+    require(_exists(owner.JOURNALS) and owner.JOURNALS.is_dir(),
+            "R4G_R12_OWNER_NOT_PROVISIONED")
+    process = owner.ROOT / ("owner-process-" + run + ".json")
+    require(_exists(process) and _exists(process.with_suffix(".sha256")),
+            "R4G_R12_OWNER_NOT_PROVISIONED")
+    require(_exists(wire.SOCKET), "R4G_R12_OWNER_NOT_PROVISIONED")
+    peer = v.ROOT / ("peer-template-" + run + ".json")
+    review = v.ROOT / ("peer-review-" + run + ".json")
+    require(_exists(peer) or _exists(review) or
+            _exists(v.ROOT / ("peer-review-" + run + "-forward.json")),
+            "R4G_R12_PEER_NOT_PROVISIONED")
+    require(_exists(v.ROOT / ("initial-state-" + run + ".json"))
+            and _exists(v.ROOT / ("timer-facts-" + run + ".json"))
+            and _exists(v.ROOT / ("catalog-evidence-" + run + ".json")),
+            "R4G_R12_REFRESH_INPUT_MISSING")
+    require(_exists(v.ROOT / ("observer-" + run)) and _exists(v.ROOT / ("observer-ledgers-" + run)),
+            "R4G_R12_OBSERVER_MISSING")
+    require(_exists(sup.SOCKET_ROOT) and _exists(refresh.SOURCE)
+            and _exists(refresh.PROJECTION) and _exists(refresh.SHARED) and _exists(refresh.LOCKS),
+            "R4G_R12_RUNTIME_LAYOUT_MISSING")
+    from . import md08_f5n_md06 as md06
+    for name, path in md06._paths(refresh.PROJECTION, refresh.SHARED).items():
+        require(_exists(path), "R4G_R12_MD06_SOURCE_MISSING")
+    for name in ("md06-schedule.json", "md06-last-KR.json", "md06-last-US.json"):
+        require(_exists(refresh.SOURCE / name), "R4G_R12_MD06_SOURCE_MISSING")
+    from .md08_f5n_r4g_machine import lab_lock_paths
+    for path in lab_lock_paths(v.ROOT / ("run-" + run)):
+        require(_exists(path), "R4G_R12_LOCK_MISSING")
+    return True
+
+
+def independent_source_digests(guard):
+    """Parent re-reads the six staged originals; runner bytes are not accepted."""
+    from . import md08_f5n_md06 as md06
+    from .md08_md06_ro_projection import MAX_FILE_BYTES
+    from .md08_c4b_oneshot import MAX_OBS_BYTES
+    from .md08_md06_observation_writer import HOST_OBSERVATION_FILENAME
+    result = {}
+    for name, path in md06._paths(refresh.PROJECTION, refresh.SHARED).items():
+        guard()
+        raw, _ = md06._read(path, MAX_OBS_BYTES if name == HOST_OBSERVATION_FILENAME else MAX_FILE_BYTES)
+        result[name] = ops.digest(raw)
+    require(set(result) == set(SIX_SOURCES), "R4G_R12_MD06_SOURCE_SET")
+    return result
+
+
+def _bind_unix(path):
+    require(path.parent == sup.SOCKET_ROOT and path.parent.resolve(strict=True) == path.parent,
+            "R4G_R12_SOCKET_ROOT")
+    info = path.parent.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o700,
+            "R4G_R12_SOCKET_ROOT")
+    require(not _exists(path), "R4G_R12_SOCKET_REPLAY")
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(path))
+    os.chmod(path, 0o600)
+    listener.listen(4)
+    return listener
+
+
+def _connect_ro(manifest, end, wall_end):
+    import psycopg
+    remaining = check._remaining(end, wall_end)
+    require(remaining >= 2, "R4G_R12_CONNECT_WINDOW")
+    raw = psycopg.connect(host=str(v.SOCKET.parent), port=55432, user="folio", dbname="folio",
+                          passfile="/dev/null", connect_timeout=min(3, int(remaining)),
+                          autocommit=True, options=d.startup_options(lambda: check._remaining(end, wall_end), cap=500)
+                          + " -c default_transaction_read_only=on")
+    seen = lab.identity(raw, manifest, lambda: check._remaining(end, wall_end))
+    require(raw.execute("SHOW transaction_read_only").fetchone() == ("on",), "R4G_LAB_READONLY")
+    return raw, seen
+
+
+def _send_fds(channel, socks):
+    import array
+    fds = array.array("i", [sock.fileno() for sock in socks])
+    channel.sendmsg([b"F"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, fds)])
+
+
+def _recv_fds(channel, count):
+    import array
+    item = array.array("i").itemsize
+    _msg, anc, _flags, _addr = channel.recvmsg(1, socket.CMSG_SPACE(item * count))
+    found = []
+    for level, kind, data in anc:
+        if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+            fds = array.array("i")
+            fds.frombytes(data[:len(data) - (len(data) % item)])
+            found.extend(fds.tolist())
+    require(len(found) == count, "R4G_R12_FD_TRANSFER")
+    return found
+
+
+def _finish_ledger(ledger, monitor, review, guard):
+    receipt = ledger.verify(monitor, review, guard)
+    ops.once(ledger.path.with_name(ledger.path.name + ".absence.json"), encode(receipt))
+    return receipt
+
+
+def _peer_observation_from_inspect(admin, review, loaded, relay, comparison, begun, guard):
+    """Build the peer receipt from inspect_peer rows already corroborated by PG.
+    Dummy peer clients are forbidden. loaded comes from lab.loaded_metadata.
+    """
+    admin_pid = check._admin(admin, review, guard)
+    require(type(relay) is tuple and type(comparison) is tuple and len(relay) == 8 and len(comparison) == 8,
+            "R4G_R12_PEER_ROW")
+    require(relay[4] == review["source"] and comparison[4] == check._comparison(review),
+            "R4G_R12_PEER_ADDRESS")
+    require(len({admin_pid, relay[0], comparison[0]}) == 3, "R4G_PEER_DRIFT")
+    observed = time.time()
+    require(begun <= observed, "R4G_R12_PEER_TIME")
+    value = {"scope": "AUTHENTICATED_EXISTING_SERVICE_PEER_ONLY", "distinct_pg_seen": True,
+             "observed": {"cluster": review["cluster"], "loaded": list(loaded),
+                          "admin_pid": admin_pid, "relay_pid": relay[0], "comparison_pid": comparison[0],
+                          "relay_sha": ops.digest(encode(review["source"])),
+                          "comparison_sha": ops.digest(encode(check._comparison(review))),
+                          "observed_wall": observed},
+             "writer_authentication": "NOT_TESTED", "wrong_source_denial": "NOT_TESTED",
+             "production_admission": "HOLD"}
+    guard()
+    return value
+
+
+def _checker_main(channel, manifest, end, wall_end):
+    """Independent phase checker. Never launched as a ParentExecution role."""
+    from . import md08_f5n_ready as ready
+    from .md08_f5n_r4g_sessions import Ledger
+    from .md08_f5n_r4g_machine import lab_witness_state
+    listener = None
+    db = None
+    channels = {}
+    try:
+        listener = _bind_unix(CHECKER_SOCKET)
+        d._send(channel, {"ready": True, "pid": os.getpid()}, lambda: check._remaining(end, wall_end))
+        ready_msg = d._recv(channel, lambda: check._remaining(end, wall_end))
+        require(type(ready_msg) is dict and ready_msg.get("handoff") is True
+                and type(ready_msg.get("review")) is dict and type(ready_msg.get("document")) is dict
+                and type(ready_msg.get("bound")) is dict and type(ready_msg.get("runner")) is dict,
+                "R4G_R12_CHECKER_HANDOFF")
+        review, document, bound, runner = (ready_msg["review"], ready_msg["document"],
+                                           ready_msg["bound"], ready_msg["runner"])
+        # One observer backend lives for the whole checker so every ledger
+        # receipt shares the same monitor_pid and that backend predates work.
+        db, _ = _connect_ro(manifest, end, wall_end)
+        listener.settimeout(check._remaining(end, wall_end))
+        for phase in ready.PHASES:
+            channels[phase], _ = listener.accept()
+            require(process_identity(__import__("app.md08_f5n_ready", fromlist=["peer"]).peer(
+                channels[phase], 0)) == runner, "R4G_R12_CHECKER_RUNNER")
+        used, authorized, catalog_used = set(), set(), set()
+        pid = os.getpid()
+        checker_id = process_identity(pid)
+        observer = v.ROOT / ("observer-" + manifest["run"])
+        ops.private(observer.lstat(), True)
+        ledger_root = v.ROOT / ("observer-ledgers-" + manifest["run"])
+        sequence = 0
+        while True:
+            left_now = check._remaining(end, wall_end)
+            readable, _, _ = select.select(list(channels.values()), [], [], min(0.2, left_now))
+            if not readable:
+                if all(sock.fileno() < 0 for sock in channels.values()):
+                    break
+                continue
+            sock = readable[0]
+            phase = "forward" if sock is channels["forward"] else "inverse"
+            def left():
+                return check._remaining(end, wall_end)
+            try:
+                msg = d._recv(sock, left)
+            except Exception:
+                break
+            if msg == {"op": "ready", "binding": bound, "phase": phase}:
+                d._send(sock, {"ready": bound, "pid": pid, "phase": phase}, left)
+                continue
+            require(type(msg) is dict and msg.get("phase") == phase and ops.hex64(msg.get("request")),
+                    "R4G_R12_CHECKER_REQUEST")
+            op = msg["op"]
+            if op == "authorize":
+                require(phase not in authorized, "R4G_R12_CHECKER_REPLAY")
+                authorized.add(phase)
+                expected = lab_witness_state(manifest, review, document, bound, runner, checker_id, phase)
+                digest = ops.digest(encode(expected))
+                require(msg["request"] == digest, "R4G_R12_CHECKER_WITNESS")
+                sequence += 1
+                ledger = Ledger(ledger_root / ("r4g-" + manifest["run"] + "-sessions-" + str(sequence)),
+                                manifest["run"], manifest["cluster"], phase, "authorize")
+                _finish_ledger(ledger, db, review, left)
+                ops.once(observer / (phase + ".root-witness"), encode(expected))
+                d._send(sock, {"op": op, "phase": phase, "request": msg["request"],
+                               "receipt": digest}, left)
+                continue
+            if op == "phase":
+                require(phase in authorized and phase not in used, "R4G_R12_CHECKER_REPLAY")
+                used.add(phase)
+                started = time.time()
+                request_name = prearm.REQUEST_NAMES[phase]
+                request_raw = v._read(v.ROOT / ("run-" + manifest["run"]) / request_name, 65536)
+                request = json.loads(request_raw)
+                require(ops.digest(request_raw) == msg["request"], "R4G_R12_CHECKER_REQUEST_PIN")
+                ops.once(observer / (phase + ".root-proof-attempt"), encode({
+                    "purpose": prearm.PURPOSE, "review_sha": manifest["run"], "phase": phase,
+                    "request_sha": msg["request"]}))
+                sequence += 1
+                ledger = Ledger(ledger_root / ("r4g-" + manifest["run"] + "-sessions-" + str(sequence)),
+                                manifest["run"], manifest["cluster"], phase, "phase")
+                work, _ = _connect_ro(manifest, end, wall_end)
+                try:
+                    loaded = lab.loaded_metadata(work)
+                    ledger.intent("admin")
+                    admin_pid = check._admin(work, review, left)
+                    ledger.connected(1, admin_pid)
+                    observed_peers = {}
+                    for role in peers.ROLES:
+                        observed_peers[role] = peers.inspect_peer(
+                            manifest, review, role, work, db, end, wall_end,
+                            phase=phase, started=started, ledger=ledger)
+                    relay, comparison = observed_peers["relay"], observed_peers["comparison"]
+                    peer_obs = _peer_observation_from_inspect(work, review, loaded, relay, comparison,
+                                                              started, left)
+                finally:
+                    work.close()
+                _finish_ledger(ledger, db, review, left)
+                proof = {"purpose": n.PURPOSE, "review_sha": manifest["run"],
+                         "phase": phase,
+                         "challenge": review["forward_challenge" if phase == "forward" else "rollback_challenge"],
+                         "db_cid": review["db_cid"], "cluster": review["cluster"],
+                         "generation": request["generation"], "hba": request["hba"],
+                         "tls": phase == "forward", "reload": request["reload"],
+                         "started": started, "observed": time.time(),
+                         "checks": {"backend": True, "md06": True, "backup": True},
+                         "request_sha": msg["request"], "peer_observation": peer_obs,
+                         "production_admission": "HOLD"}
+                n.verify_receipt(proof, review, manifest["run"], phase, request["generation"],
+                                 request["hba"], request["reload"], request["phase_started"],
+                                 proof["observed"])
+                check.verify_peer_observation(proof, review)
+                raw = encode(proof)
+                ops.once(observer / (phase + ".root-proof"), raw)
+                d._send(sock, {"op": op, "phase": phase, "request": msg["request"],
+                               "receipt": ops.digest(raw)}, left)
+                continue
+            if op == "catalog":
+                require(phase in used and phase not in catalog_used, "R4G_CATALOG_REPLAY")
+                catalog_used.add(phase)
+                request_raw = v._read(v.ROOT / ("run-" + manifest["run"]) / check.CATALOG_REQUESTS[phase], 65536)
+                request = json.loads(request_raw)
+                require(ops.digest(request_raw) == msg["request"], "R4G_R12_CATALOG_REQUEST_PIN")
+                ops.once(observer / (phase + ".root-catalog-attempt"), encode({
+                    "purpose": check.CATALOG_PURPOSE, "run": manifest["run"], "phase": phase,
+                    "request_sha": msg["request"], "production_admission": "HOLD"}))
+                record_ledger = phase == "inverse" or manifest["scenario"] == "forward_verified"
+                ledger = None
+                if record_ledger:
+                    sequence += 1
+                    ledger = Ledger(ledger_root / ("r4g-" + manifest["run"] + "-sessions-" + str(sequence)),
+                                    manifest["run"], manifest["cluster"], phase, "catalog")
+                work, _ = _connect_ro(manifest, end, wall_end)
+                try:
+                    if ledger is not None:
+                        ledger.intent("admin")
+                        ledger.connected(1, check._admin(work, review, left))
+                    observation = check.catalog_observation(work, review, request["expected"], left,
+                                                            validation_manifest=manifest)
+                    observed, observed_mono = time.time(), time.monotonic()
+                    receipt = check.catalog_receipt(request, observation, observed, observed_mono)
+                    check.verify_catalog_receipt(receipt, request, review)
+                finally:
+                    work.close()
+                if ledger is not None:
+                    _finish_ledger(ledger, db, review, left)
+                raw = encode(receipt)
+                ops.once(observer / (phase + ".root-catalog"), raw)
+                d._send(sock, {"op": op, "phase": phase, "request": msg["request"],
+                               "receipt": ops.digest(raw)}, left)
+                continue
+            if op == "finalize":
+                raw = v._read(observer / "terminal.root-receipt", 65536)
+                d._send(sock, {"op": op, "phase": phase, "request": msg["request"],
+                               "receipt": ops.digest(raw)}, left)
+                break
+            raise Hold("R4G_R12_CHECKER_OP")
+    finally:
+        for sock in channels.values():
+            try:
+                sock.close()
+            except Exception:
+                pass
+        if db is not None and not db.closed:
+            db.close()
+        if listener is not None:
+            listener.close()
+        try:
+            if _exists(CHECKER_SOCKET) and stat.S_ISSOCK(CHECKER_SOCKET.lstat().st_mode):
+                CHECKER_SOCKET.unlink()
+        except Exception:
+            pass
+
+
+def _witness_main(channel, manifest, end, wall_end):
+    db = None
+    listener = None
+    try:
+        listener = _bind_unix(sup.socket_path("witness"))
+        db, seen = _connect_ro(manifest, end, wall_end)
+        born = check._query(db, check.MONITOR_SQL, lambda: check._remaining(end, wall_end))[0]
+        d._send(channel, {"backend_pid": seen["pid"], "born": born, "process": process_identity(os.getpid()),
+                          "ready": True},
+                lambda: check._remaining(end, wall_end))
+        msg = d._recv(channel, lambda: check._remaining(end, wall_end))
+        require(type(msg) is dict and msg.get("handoff") is True and type(msg.get("review")) is dict,
+                "R4G_R12_WITNESS_HANDOFF")
+        sup.serve_witness(manifest, msg["review"], listener, db, end, wall_end)
+        db = None
+    finally:
+        if db is not None and not db.closed:
+            db.close()
+        if listener is not None:
+            listener.close()
+        path = sup.socket_path("witness")
+        try:
+            if _exists(path) and stat.S_ISSOCK(path.lstat().st_mode):
+                path.unlink()
+        except Exception:
+            pass
+
+
+def _monitor_worker_boot(channel, manifest, end, wall_end):
+    db = None
+    runner = None
+    result = None
+    try:
+        db, seen = _connect_ro(manifest, end, wall_end)
+        born = check._query(db, check.MONITOR_SQL, lambda: check._remaining(end, wall_end))[0]
+        d._send(channel, {"backend_pid": seen["pid"], "born": born},
+                lambda: check._remaining(end, wall_end))
+        msg = d._recv(channel, lambda: check._remaining(end, wall_end))
+        require(type(msg) is dict and msg.get("handoff") is True and type(msg.get("review")) is dict,
+                "R4G_R12_MONITOR_HANDOFF")
+        fds = _recv_fds(channel, 2)
+        runner = socket.socket(fileno=fds[0])
+        result = socket.socket(fileno=fds[1])
+        sup.monitor_worker(manifest, msg["review"], runner, result, db, end, wall_end)
+        db = None
+        runner = None
+        result = None
+    finally:
+        for sock in (runner, result, db):
+            if sock is not None and not getattr(sock, "closed", False):
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+
+def _monitor_main(channel, manifest, end, wall_end):
+    worker_channel = worker = listener = runner = result_parent = result_child = None
+    try:
+        listener = _bind_unix(sup.socket_path("monitor"))
+        worker_channel, worker = sql.launch(lambda ch: _monitor_worker_boot(ch, manifest, end, wall_end))
+        info = d._recv(worker_channel, lambda: check._remaining(end, wall_end))
+        require(type(info) is dict and type(info.get("backend_pid")) is int, "R4G_R12_MONITOR_BACKEND")
+        d._send(channel, {"backend_pid": info["backend_pid"], "born": info["born"],
+                          "worker": process_identity(worker.pid),
+                          "process": process_identity(os.getpid()), "ready": True},
+                lambda: check._remaining(end, wall_end))
+        msg = d._recv(channel, lambda: check._remaining(end, wall_end))
+        require(type(msg) is dict and msg.get("handoff") is True and type(msg.get("review")) is dict,
+                "R4G_R12_MONITOR_HANDOFF")
+        d._send(worker_channel, msg, lambda: check._remaining(end, wall_end))
+        listener.settimeout(check._remaining(end, wall_end))
+        runner, _ = listener.accept()
+        require(sup.peer_identity(runner)["pid"] != os.getpid(), "R4G_R12_MONITOR_PEER")
+        result_parent, result_child = socket.socketpair()
+        _send_fds(worker_channel, (runner, result_child))
+        result_child.close()
+        result_child = None
+        started = time.time()
+        sup.supervise_monitor(manifest, msg["review"], runner, worker, result_parent,
+                              started, end, wall_end)
+        result_parent = None
+        require(worker.wait(check._remaining(end, wall_end)) == 0, "R4G_R12_MONITOR_WORKER_EXIT")
+        d._send(channel, {"monitor_done": True}, lambda: check._remaining(end, wall_end))
+    finally:
+        for sock in (worker_channel, listener, runner, result_parent, result_child):
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+        path = sup.socket_path("monitor")
+        try:
+            if _exists(path) and stat.S_ISSOCK(path.lstat().st_mode):
+                path.unlink()
+        except Exception:
+            pass
+
+
+def _runner_main(channel, value, raw, pin, facts, run_dir):
+    token = RUNNER_CHANNEL.set(channel)
+    try:
+        from .md08_f5n_r4g_lifetime import owned
+        with owned() as lifetime:
+            digest = v._worker_owned(value, raw, pin, facts, run_dir, lifetime)
+        d._send(channel, {"digest": digest}, lambda: 5)
+    finally:
+        RUNNER_CHANNEL.reset(token)
+
+
+def _owner_review_pin(run):
+    raw = v._read(owner.REVIEW, 65536)
+    from .md08_f5d_site import _root_pin
+    pin = _root_pin(owner.REVIEW.with_suffix(".sha256"))
+    require(ops.digest(raw) == pin, "R4G_R12_OWNER_REVIEW_PIN")
+    return raw, pin
+
+
+def _publish_owner_peer(manifest, runner, admin, guard):
+    run = manifest["run"]
+    path = owner.ROOT / ("owner-process-" + run + ".json")
+    raw = v._read(path, 65536)
+    from .md08_f5d_site import _root_pin
+    require(ops.digest(raw) == _root_pin(path.with_suffix(".sha256")), "R4G_R12_OWNER_PROCESS_PIN")
+    value = json.loads(raw)
+    require(encode(value) == raw and set(value) == {"run", "owner", "production_admission"}
+            and value["run"] == run and value["production_admission"] == "HOLD",
+            "R4G_R12_OWNER_PROCESS")
+    owner_id = validate_process_identity(value["owner"])
+    require(process_identity(owner_id["pid"]) == owner_id, "R4G_R12_OWNER_PROCESS_DRIFT")
+    _raw, review_pin = _owner_review_pin(run)
+    loaded = lab.loaded_metadata(admin)
+    record = {"run": run, "runner": runner, "owner": owner_id, "review_pin": review_pin,
+              "epoch": loaded[2], "generation": loaded[0], "production_admission": "HOLD"}
+    guard()
+    from .md08_f5n_r4g_reload import _control_once
+    _control_once(owner.ROOT / ("owner-peer-" + run + ".json"), encode(record))
+    return record
+
+
+def _publish_peer_reviews(manifest, review, checker):
+    run = manifest["run"]
+    template_path = v.ROOT / ("peer-template-" + run + ".json")
+    if not _exists(template_path):
+        require(_exists(v.ROOT / ("peer-review-" + run + ".json"))
+                or _exists(v.ROOT / ("peer-review-" + run + "-forward.json")),
+                "R4G_R12_PEER_NOT_PROVISIONED")
+        return
+    raw = v._read(template_path, 65536)
+    template = json.loads(raw)
+    require(encode(template) == raw and template.get("production_admission") == "HOLD",
+            "R4G_R12_PEER_TEMPLATE")
+    from .md08_f5n_r4g_reload import _control_once
+    phases = ("forward",) if manifest["scenario"] == "forward_verified" else ("forward", "inverse")
+    if "roles" in template:
+        value = {**template, "checker": checker, "run": run,
+                 "manifest": ops.digest(encode(manifest)), "production_admission": "HOLD"}
+        peers.validate_topology({k: x for k, x in value.items() if k != "phase"}, manifest, review)
+        _control_once(v.ROOT / ("peer-review-" + run + ".json"), encode(value))
+        return
+    for phase in phases:
+        item = template[phase]
+        value = {**item, "phase": phase, "checker": checker, "run": run,
+                 "manifest": ops.digest(encode(manifest)), "production_admission": "HOLD"}
+        peers.validate_topology({k: x for k, x in value.items() if k != "phase"}, manifest, review)
+        _control_once(v.ROOT / ("peer-review-" + run + "-" + phase + ".json"), encode(value))
+
+
+def parent_run(value, raw, pin, facts, run_dir):
+    """Fixed parent: launch roles, independently corroborate refresh, serve
+    lifecycle/tail, wait every owned child including the runner, then read back.
+    """
+    from .md08_f5n_r4g_completion import window
+    require_external_provision(value)
+    wall_end, mono_end = window()
+    parent = process_identity(os.getpid())
+    handoff.launch_authority(value, pin, parent)
+    listeners = {}
+    checker = checker_channel = None
+    manager = reap.ParentExecution(wall_end, mono_end)
+    try:
+        for role in ("lifecycle", "archive"):
+            listeners[role] = _bind_unix(sup.socket_path(role))
+        checker_channel, checker = sql.launch(
+            lambda ch: _checker_main(ch, value, mono_end, wall_end))
+        ready_msg = d._recv(checker_channel, lambda: check._remaining(mono_end, wall_end))
+        require(ready_msg == {"ready": True, "pid": checker.pid}, "R4G_R12_CHECKER_START")
+        with manager:
+            def runner(ch):
+                _runner_main(ch, value, raw, pin, facts, run_dir)
+            runner_ch, _runner = manager.launch("runner", runner)
+            manager.launch("witness", lambda ch: _witness_main(ch, value, mono_end, wall_end))
+            manager.launch("monitor", lambda ch: _monitor_main(ch, value, mono_end, wall_end))
+            witness_info = d._recv(manager._channels["witness"], manager.guard)
+            monitor_info = d._recv(manager._channels["monitor"], manager.guard)
+            material = d._recv(runner_ch, manager.guard)
+            require(type(material) is dict and material.get("op") == "refresh"
+                    and type(material.get("source")) is str, "R4G_R12_REFRESH_HANDSHAKE")
+            guard = manager.guard
+            live = independent_source_digests(guard)
+            source = material["source"].encode()
+            parsed = json.loads(source)
+            require(measured.capture_digests(parsed["after"]) == live, "R4G_R12_SOURCE_DRIFT")
+            clock = datetime.now(timezone.utc)
+            snapshot, _files, captured = refresh.capture(live, clock, guard)
+            require(measured.capture_digests(captured) == live, "R4G_R12_SOURCE_DRIFT")
+            review, document = material["review"], material["document"]
+            proof, initial = material["proof"], material["initial"]
+            require(snapshot.observation_written_at.isoformat() == document["md06_observation"],
+                    "R4G_R12_REFRESH_LIVE")
+            with lab.local_admin(value, raw, pin, facts, mono_end - d.REAP_SECONDS,
+                                 wall_end - d.REAP_SECONDS) as (admin, _, aguard, _):
+                _publish_owner_peer(value, process_identity(manager.children["runner"].pid), admin, aguard)
+                _publish_peer_reviews(value, review, process_identity(checker.pid))
+                handoff.publish(value, review, document, initial, manager.children,
+                                monitor_info["worker"], monitor_info["backend_pid"],
+                                witness_info["backend_pid"], admin, mono_end - d.REAP_SECONDS,
+                                wall_end - d.REAP_SECONDS, proof, source)
+            from . import md08_f5n_r4g_trace as trace
+            bound = trace.validation_binding(review, document, encode(proof))
+            runner_id = process_identity(manager.children["runner"].pid)
+            d._send(checker_channel, {"handoff": True, "review": review, "document": document,
+                                      "bound": bound, "runner": runner_id}, manager.guard)
+            for role in ("witness", "monitor"):
+                d._send(manager._channels[role], {"handoff": True, "review": review}, manager.guard)
+            d._send(runner_ch, {"handoff": True, "review": review, "document": document,
+                                "bound": bound, "checker_pid": checker.pid}, manager.guard)
+            scope = sup.Scope(value, review, mono_end - d.REAP_SECONDS, wall_end - d.REAP_SECONDS)
+            lifecycle = sup.LifecycleOwner(scope, {k: manager.children[k] for k in ("monitor", "witness")})
+            lifecycle.serve(listeners["lifecycle"])
+            from .md08_f5n_r4g_tail import serve
+            serve(lifecycle, listeners["archive"], document, bound)
+            require(manager.children["runner"].wait(manager.guard()) == 0, "R4G_R12_RUNNER_EXIT")
+            reply = d._recv(runner_ch, manager.guard)
+            require(type(reply) is dict and ops.hex64(reply.get("digest")), "R4G_R12_RUNNER_DIGEST")
+            digest = reply["digest"]
+            require(manager.children["monitor"].wait(manager.guard()) == 0
+                    and manager.children["witness"].wait(manager.guard()) == 0,
+                    "R4G_R12_ROLE_EXIT")
+        require(checker.wait(min(wall_end - time.time(), mono_end - time.monotonic())) == 0,
+                "R4G_R12_CHECKER_EXIT")
+        complete = v._read(run_dir / "validation-complete.json", 65536)
+        capture = v._read(run_dir / "validation-capture.json", 65536)
+        require(digest == ops.digest(capture)
+                and complete == encode({"purpose": v.PURPOSE, "run": value["run"],
+                                        "capture_sha": digest, "production_admission": "HOLD"}),
+                "R4G_R12_READBACK")
+        return digest
+    except BaseException:
+        if checker is not None:
+            try:
+                reap.recover({"checker": checker}, min(wall_end, time.time() + d.REAP_SECONDS),
+                             min(mono_end, time.monotonic() + d.REAP_SECONDS))
+            except Exception:
+                pass
+        raise
+    finally:
+        if checker_channel is not None:
+            checker_channel.close()
+        for listener in listeners.values():
+            try:
+                listener.close()
+            except Exception:
+                pass
+        for role in ("lifecycle", "archive"):
+            path = sup.socket_path(role)
+            try:
+                if _exists(path) and stat.S_ISSOCK(path.lstat().st_mode):
+                    path.unlink()
+            except Exception:
+                pass

@@ -469,3 +469,30 @@ loopback-only launcher; the launcher must not weaken these constraints.
 No claim of successful transition, inverse, complete archive, or production
 R7 timing is made. The gate remains OFF, all historical PASS/HOLD evidence
 is preserved, and no production approval or lab readiness is promoted.
+
+## R12 continuous entry wiring (candidate, gate OFF)
+
+R12 wires the three previously disconnected points without enabling
+`LAB_EXECUTION_READY` or `LIVE_ENABLED`:
+
+1. Fixed `_worker` dispatches the real lab module to an independent parent
+   (`md08_f5n_r4g_coordinator.parent_run`). Mock `_load_provider` fixtures
+   keep the historical `_worker_owned` path.
+2. `lab.build()` still refuses while the gate is OFF. With a patched gate
+   it requires an independently pinned launch parent, runner IPC, and
+   `refresh.prepared`, then constructs `LabMachine`/`LabBoundary` rather
+   than production `TransitionMachine`/`TransitionSite`.
+3. The parent independently re-reads the six MD06 originals, publishes
+   handoff from live child/backend identities, and the lab checker writes
+   observer originals from `inspect_peer` and actual lock snapshots.
+   Dummy peer clients and invented lock tuples are forbidden. The checker
+   keeps one observer backend for every ledger receipt, closes each work
+   admin before absence verification, and records catalog ledgers only for
+   the session-bundle expected set.
+
+This Cloud VM is not the isolated root lab: there is no PG17, capability
+split, peer namespace, or pre-provisioned UID1000 owner. Full D01–D03
+end-to-end success is therefore not claimed. Missing external trust remains
+an explicit HOLD (`R4G_R12_LAUNCH_AUTHORITY_MISSING` and related codes).
+The candidate does not issue approval, consume tokens, or promote production
+admission. Historical R11 HOLD text above is unchanged.
