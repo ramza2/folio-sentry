@@ -200,7 +200,8 @@ def publish(manifest,review,document,initial,children,worker,monitor_pid,witness
                 *(p.with_suffix(".sha256") for p in paths.values())]),"R4G_R9_HANDOFF_REPLAY")
     guard();ops.once(claim,encode({"purpose":PURPOSE,"run":run,"production_admission":"HOLD"}))
     published={}
-    for name,path in paths.items():
+    # Keep the launch-authority path captured by base_guard unchanged.
+    for name,control_path in paths.items():
         guard()
         if name=="commit-observer-review":
             value={"run":run,"cluster":manifest["cluster"],"manifest_sha":pin,
@@ -208,9 +209,9 @@ def publish(manifest,review,document,initial,children,worker,monitor_pid,witness
                    "backend_pid":monitor_pid,"production_admission":"HOLD"}
         else:value=values[name]
         data=encode(value);digest=ops.digest(data)
-        ops.once(path,data)
-        ops.once(path.with_suffix(".sha256"),(digest+"\n").encode("ascii"))
-        published[name]=sup.control_snapshot(path,v)
+        ops.once(control_path,data)
+        ops.once(control_path.with_suffix(".sha256"),(digest+"\n").encode("ascii"))
+        published[name]=sup.control_snapshot(control_path,v)
         require(published[name][:2]==(data,digest),"R4G_R9_HANDOFF_READBACK")
     require(observe()==(values,born) and all(sup.control_snapshot(paths[n],v)==published[n]
             for n in paths),"R4G_R9_HANDOFF_DRIFT")

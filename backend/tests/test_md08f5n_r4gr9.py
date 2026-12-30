@@ -160,6 +160,99 @@ class Roles(TestCase):
         with self.assertRaisesRegex(tx.Hold,"ROLE_ALIAS"):
             handoff.control_values(RUN,RUN,review,*args,time.time()-1)
 
+    def test_handoff_publish_keeps_launch_pin_during_each_control_write(self):
+        # Only external SQL/process/MD06 observations are synthetic. Real
+        # exclusive files, snapshots, and the publish loop are exercised.
+        from contextlib import ExitStack
+        from types import SimpleNamespace
+        from datetime import datetime, timezone
+        from app import md08_f5n_r4g_refresh as refresh
+        from app import md08_f5n_ready as ready, md08_f5n_measured as measured
+        from app import md08_c4b_oneshot as oneshot
+        from app import md08_f5d_site as site
+        class FakeConnection:
+            autocommit = True
+            closed = False
+        parent, launcher = proc(os.getpid()), proc(os.getppid())
+        children = {name: sql.Child(os.getpid()+101+i)
+                    for i, name in enumerate(("runner", "monitor", "witness"))}
+        worker, monitor, witness = (proc(os.getpid()+i) for i in (104,105,106))
+        now = time.time()
+        review = {"approval":None,"cluster":"123","sql_generation":"b"*64}
+        proof = {"synthetic":True}
+        initial = {"initial_sources":{}}
+        for scenario in ("forward_verified","forward_timeout_inverse_verified",
+                         "commit_uncertain_inverse_verified"):
+            for tamper in (False, True):
+                with self.subTest(scenario=scenario,tamper=tamper), tempfile.TemporaryDirectory() as tmp:
+                    root=Path(tmp); manifest={"run":RUN,"cluster":"123","scenario":scenario,
+                        "initial_state_sha":"c"*64,"expires":now+300,"timer_due":now+900}
+                    raw=encode(manifest); pin=ops.digest(raw)
+                    mpath=root/"manifest.json"; anchor=root/"manifest.sha256"
+                    ops.once(mpath,raw); ops.once(anchor,(pin+"\n").encode())
+                    launch=root/("launch-review-"+RUN+".json")
+                    launch_raw=encode({"purpose":handoff.PURPOSE,"run":RUN,
+                        "manifest_sha":pin,"parent":launcher,"initial_state_sha":"c"*64,
+                        "production_admission":"HOLD"})
+                    ops.once(launch,launch_raw)
+                    ops.once(launch.with_suffix(".sha256"),(ops.digest(launch_raw)+"\n").encode())
+                    clock=datetime.now(timezone.utc)
+                    document={"projection":RUN,"md06_observation":clock.isoformat()}
+                    def capture(_digests,_clock,guard):
+                        guard()
+                        return SimpleNamespace(observation_written_at=clock),{},None
+                    original_once=ops.once
+                    def once(path,data):
+                        original_once(path,data)
+                        if tamper and path.name.startswith("role-handoff-attempt-"):
+                            replacement=root/"launch.next"
+                            original_once(replacement,launch_raw)
+                            os.replace(replacement,launch)
+                    with ExitStack() as stack:
+                        def mock(module,name,**kwargs):
+                            stack.enter_context(patch.object(module,name,**kwargs))
+                        for name,value in (("ROOT",root),("MANIFEST",mpath),("ANCHOR",anchor),
+                                           ("LAB_EXECUTION_READY",True)):
+                            stack.enter_context(patch.object(v,name,value))
+                        mock(v,"_read",side_effect=lambda p,_limit:p.read_bytes())
+                        mock(v,"_guard_manifest",return_value=None)
+                        mock(site,"_root_pin",side_effect=lambda p:p.read_text().strip())
+                        mock(handoff,"process_identity",side_effect=lambda pid:proc(pid))
+                        mock(handoff,"process_ppid",return_value=launcher["pid"])
+                        mock(handoff,"exact_child",side_effect=lambda c,p:proc(c.pid))
+                        mock(handoff,"verify_parent",return_value=None)
+                        mock(handoff.lab,"verify_initial_binding",return_value=None)
+                        mock(handoff.lab,"identity",return_value={"generation":review["sql_generation"]})
+                        mock(ready,"validate_refresh",return_value=proof)
+                        mock(measured,"capture_digests",return_value={})
+                        mock(measured,"refresh_source_digests",return_value={})
+                        mock(refresh,"capture",side_effect=capture)
+                        mock(refresh.md06,"verify_identities",side_effect=lambda p,s,f,g:g())
+                        mock(oneshot,"snapshot_digest",return_value=RUN)
+                        mock(handoff.check,"_admin",return_value=os.getpid()+107)
+                        mock(handoff.check,"_query",return_value=(now-1,"folio",None,False))
+                        mock(sup,"backend_identity",side_effect=lambda pid,m:proc(pid))
+                        mock(ops,"once",side_effect=once)
+                        stack.enter_context(patch.dict("sys.modules",{"psycopg":SimpleNamespace(
+                            Connection=FakeConnection)}))
+                        def publish():
+                            return handoff.publish(manifest,review,document,initial,children,worker,
+                                monitor["pid"],witness["pid"],FakeConnection(),
+                                time.monotonic()+30,time.time()+30,proof,b'{"before":{}}')
+                        seal=root/("role-handoff-"+RUN+".json")
+                        if tamper:
+                            with self.assertRaisesRegex(tx.Hold,"LAUNCH_DRIFT"):
+                                publish()
+                            self.assertFalse(seal.exists())
+                        else:
+                            result=publish()
+                            expected=set(handoff.NAMES)
+                            if scenario.startswith("commit_uncertain"):
+                                expected.add("commit-observer-review")
+                            self.assertEqual(set(result["controls"]),expected)
+                            self.assertEqual(seal.read_bytes(),encode(result))
+                            self.assertEqual(launch.read_bytes(),launch_raw)
+
     def test_handoff_gate_off(self):
         with patch.object(v,"_read") as read:
             with self.assertRaisesRegex(tx.Hold,"HANDOFF_OFF"):
