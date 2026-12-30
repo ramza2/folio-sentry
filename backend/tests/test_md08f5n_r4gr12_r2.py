@@ -364,7 +364,9 @@ class R12R2(TestCase):
         self.assertIn("R4G_VALIDATION_RUNNER_COMPLETION", source)
         parent = Path(coord.__file__).read_text()
         self.assertIn("verify_precompletion", parent)
-        self.assertIn("ops.once(run_dir / \"validation-complete.json\", complete)", parent)
+        self.assertIn("publish_verified_completion", parent)
+        self.assertIn("parent_publish_completion", parent)
+        self.assertNotIn("ops.once(run_dir / \"validation-complete.json\", complete)", parent)
         self.assertNotIn("complete = v._read(run_dir / \"validation-complete.json\"", parent)
 
     def test_integrated_observe_seal_absence_after_real_close(self):

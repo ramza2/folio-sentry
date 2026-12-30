@@ -1728,10 +1728,26 @@ def parent_run(value, raw, pin, facts, run_dir):
     from .md08_f5n_r4g_machine import publish_session_originals, verify_session_originals
     observer = v.ROOT / ("observer-" + value["run"])
     publish_session_originals(value, observer)
+    return parent_publish_completion(
+        value, review, document, bound, run_dir, digest, published, final_mono, final_wall)
+
+
+def parent_publish_completion(value, review, document, bound, run_dir, digest, published,
+                              final_mono, final_wall):
+    """Fixed parent completion: full snapshot/inode/post-audit publication.
+
+    Session-only re-read is not sufficient. The same archive publisher used by
+    the isolated worker path re-audits runner and observer originals before
+    and after exclusive completion bytes. Final dual-clock guard and later
+    prior binding remain the reservation's responsibility.
+    """
+    from .md08_f5n_r4g_machine import (load_session_inventory, readback_session_final,
+                                       require_live_session_originals, verify_session_originals)
+    from .md08_f5n_r4g_archive import publish_verified_completion, verify_precompletion
+    observer = v.ROOT / ("observer-" + value["run"])
     identity = v.RUN_LOCK.get()
     require(identity is not None, "R4G_R12_LOCK_IDENTITY")
     v.verify_run_lock(run_dir, identity)
-    from .md08_f5n_r4g_machine import load_session_inventory
     load_session_inventory(value)
     readback_session_final(value, published)
     independent_source_digests(lambda: check._remaining(final_mono, final_wall))
@@ -1741,8 +1757,6 @@ def parent_run(value, raw, pin, facts, run_dir):
             "R4G_R12_RUNNER_COMPLETION")
     complete = encode({"purpose": v.PURPOSE, "run": value["run"],
                        "capture_sha": digest, "production_admission": "HOLD"})
-    from .md08_f5n_r4g_archive import verify_precompletion
-    from .md08_f5n_r4g_machine import require_live_session_originals
     final_left = lambda: check._remaining(final_mono, final_wall)
     require_live_session_originals(value["run"], {
         "session-final.json": ops.read(observer / "session-final.json", limit=65536),
@@ -1755,12 +1769,17 @@ def parent_run(value, raw, pin, facts, run_dir):
     independent_source_digests(final_left)
     require(not os.path.lexists(run_dir / "validation-complete.json"),
             "R4G_R12_RUNNER_COMPLETION")
-    ops.once(run_dir / "validation-complete.json", complete)
+    publish_verified_completion(value["run"], run_dir, complete, review, document, bound,
+                                final_left)
     require(v._read(run_dir / "validation-complete.json", 65536) == complete,
             "R4G_R12_READBACK")
+    v.verify_run_lock(run_dir, identity)
+    final_left()
     readback_session_final(value, published)
     originals = {}
     for name in ("session-final.json", "session-originals.json"):
         originals[name] = ops.read(observer / name, limit=65536)
     verify_session_originals(value["run"], originals)
+    independent_source_digests(final_left)
+    final_left()
     return digest

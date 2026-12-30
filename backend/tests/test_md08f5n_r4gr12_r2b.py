@@ -337,14 +337,18 @@ class R12R2B(TestCase):
 
     def test_completion_publishes_only_after_cleanup_and_tightened_deadlines(self):
         source = Path(coord.__file__).read_text()
-        body = source.split("def parent_run", 1)[1]
-        once_at = body.rfind('ops.once(run_dir / "validation-complete.json", complete)')
+        body = source.split("def parent_run", 1)[1].split("def parent_publish_completion", 1)[0]
+        once_at = body.rfind("parent_publish_completion(")
         finally_at = body.find("finally:")
         close_at = body.find("close_session_registry")
         self.assertGreater(once_at, finally_at)
         self.assertGreater(once_at, close_at)
+        helper = source.split("def parent_publish_completion", 1)[1]
+        self.assertIn("publish_verified_completion", helper)
+        self.assertNotIn('ops.once(run_dir / "validation-complete.json", complete)', helper)
+        self.assertNotIn('ops.once(run_dir / "validation-complete.json", complete)', body)
         self.assertIn("final_wall, final_mono = manager.wall_end, manager.mono_end", body)
-        self.assertIn("check._remaining(final_mono, final_wall)", body)
+        self.assertIn("check._remaining(final_mono, final_wall)", helper)
         self.assertNotIn('PARENT_SUPERVISION.get()["session_admin"] = None\n            scope', body)
         worker = Path(v.__file__).read_text()
         self.assertIn("live_parent = LAB_EXECUTION_READY and _fixed_lab_provider", worker)
