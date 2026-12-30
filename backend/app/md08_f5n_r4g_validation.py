@@ -30,6 +30,7 @@ PROVIDER = Path(__file__).with_name("md08_f5n_r4g_lab.py").resolve()
 SOCKET = Path("/run/f5n-r4g-validation/pg/.s.PGSQL.55432")
 PURPOSE = "F5N_R4G_ISOLATED_VALIDATION_ONLY_V1"
 RUN_LOCK = ContextVar("r4g_r12_run_lock", default=None)
+RUN_LOCK_MARKER = encode({"purpose":"F5N_R4G_RUN_LOCK_V1","production_admission":"HOLD"})
 # Full isolated ownership/config/SQL orchestration is not yet concrete.
 # Do not invoke an arbitrary provider against even a provisioned lab.
 LAB_EXECUTION_READY = False
@@ -410,7 +411,7 @@ def acquire_run_lock(run_dir):
         fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
         # The retained lock is part of the independent run archive. A zero-byte
         # file fails the archive reader, so the lock original must be non-empty.
-        marker=encode({"purpose":"F5N_R4G_RUN_LOCK_V1","production_admission":"HOLD"})
+        marker=RUN_LOCK_MARKER
         require(os.write(fd,marker)==len(marker),"R4G_R12_LOCK_IDENTITY")
         identity=(info.st_dev,info.st_ino,info.st_uid,stat.S_IMODE(info.st_mode),info.st_nlink)
         os.fsync(fd)

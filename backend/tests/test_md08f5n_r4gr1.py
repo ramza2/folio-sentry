@@ -1,6 +1,7 @@
 """R4-G-R1 fault injection; no Docker/PG/production/approval access."""
 from contextlib import contextmanager
 from copy import deepcopy
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -287,14 +288,32 @@ class Archive(TestCase):
              "late_record":"ABSENT_AT_INDEPENDENT_SOURCE_SCAN","production_admission":"HOLD"})
         return rec
 
-    def check(self):
+    def check(self, *, validation_run_lock=False):
         records=self.records()
-        core=t._strict_records(self.candidate,records,review=self.x.review,document=self.x.doc,bound=self.x.bound)
+        core=t._strict_records(self.candidate,records,review=self.x.review,document=self.x.doc,bound=self.x.bound,
+                               validation_run_lock=validation_run_lock)
         pin=ops.digest(encode({k:ops.digest(v) for k,v in core.items()}))
         return t._audit_phase_records(self.candidate,core,expected_pin=pin,review=self.x.review,
                                       document=self.x.doc,bound=self.x.bound)
     def test_complete_archive(self):
         self.assertEqual(self.check()["production_admission"],"HOLD")
+    def test_validation_archive_retains_original_lock(self):
+        self.values[ops.LOCK]=json.loads(v.RUN_LOCK_MARKER)
+        rec=self.records()
+        self.assertEqual(json.loads(rec["inventory.json"])["source_records"][ops.LOCK],
+                         ops.digest(v.RUN_LOCK_MARKER))
+        self.assertEqual(self.check(validation_run_lock=True)["production_admission"],"HOLD")
+    def test_validation_archive_missing_lock(self):
+        with self.assertRaisesRegex(tx.Hold,"ARCHIVE_RUN_LOCK"):
+            self.check(validation_run_lock=True)
+    def test_validation_archive_altered_lock(self):
+        self.values[ops.LOCK]={**json.loads(v.RUN_LOCK_MARKER),"unexpected":True}
+        with self.assertRaisesRegex(tx.Hold,"ARCHIVE_RUN_LOCK"):
+            self.check(validation_run_lock=True)
+    def test_nonvalidation_archive_rejects_validation_lock(self):
+        self.values[ops.LOCK]=json.loads(v.RUN_LOCK_MARKER)
+        with self.assertRaisesRegex(tx.Hold,"COMPLETE_RECORD_SET"):
+            self.check()
     def test_altered_time_with_same_original_capture(self):
         self.candidate["wall"]["final"]+=.5
         self.candidate["mono"]["final"]+=.5

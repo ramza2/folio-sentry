@@ -499,7 +499,7 @@ def _read_complete_archive(path, uid):
         os.close(fd)
 
 
-def _strict_records(candidate, records, *, review, document, bound, independent=False):
+def _strict_records(candidate, records, *, review, document, bound, independent=False, validation_run_lock=False):
     """No subset-archive acceptance; all records must be from one stable scan."""
     import json
     from . import md08_f5n_transition as n, md08_f5n_deadline as d, md08_f5n_prearm as p
@@ -537,6 +537,11 @@ def _strict_records(candidate, records, *, review, document, bound, independent=
     core = {n.ATTEMPT,n.FORWARD,n.RESULT,d.FINAL_RECORD,p.BUDGET_RECORD}
     if inverse:core.add(n.INVERSE)
     extras = {"capture.json","fault.json","inventory.json"}
+    if validation_run_lock:
+        # The reserved validation run retains its original lock in both inventories.
+        from .md08_f5n_r4g_validation import RUN_LOCK_MARKER
+        require(records.get(ops.LOCK)==RUN_LOCK_MARKER,"R4G_ARCHIVE_RUN_LOCK")
+        extras.add(ops.LOCK)
     if independent:
         extras.add("session-ledger-bundle.json")
         if scenario=="commit_uncertain_inverse_verified":
@@ -848,7 +853,8 @@ def _audit_validation_records(records,pin,*,review,document,bound):
               if k not in required|terminal_names|extended|r9|session_outer}
     # The core inventory is bound to the pre-terminal source records. The
     # outer inventory binds both additional terminal originals as well.
-    core=_strict_records(candidate,original,review=review,document=document,bound=bound,independent=True)
+    core=_strict_records(candidate,original,review=review,document=document,bound=bound,independent=True,
+                         validation_run_lock=True)
     core_pin=ops.digest(encode({k:ops.digest(raw) for k,raw in core.items()}))
     result=_audit_phase_records(candidate,core,expected_pin=core_pin,review=review,
                                 document=document,bound=bound,validation=manifest)
