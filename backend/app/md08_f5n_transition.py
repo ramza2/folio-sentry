@@ -25,6 +25,8 @@ from . import md08_f5n_safety as safety
 from . import md08_f5n_ownership as ownership
 from . import md08_f5n_prearm as prearm
 from . import md08_f5n_deadline as r2, md08_f5n_ready as ready, md08_f5n_authority as authority
+from .md08_f5n_r4g_trace import note as timing_note
+from .md08_f5n_r4g_terminal import INTENT as TERMINAL_INTENT
 
 PURPOSE = "MD08_F5N_DB_TRANSITION_ONLY"
 ANCHOR = Path("/etc/folio-sentry/f5n-db-transition.sha256")
@@ -37,7 +39,8 @@ ACL_INTENT = "f5n-db-transition.acl-intent.json"
 ACL_READY = "f5n-db-transition.acl-ready.json"
 ACL_COMMIT = "f5n-db-transition.acl-commit.json"
 ACL_INVERSE = "f5n-db-transition.acl-inverse.json"
-RECORDS = (ATTEMPT, RESULT, FORWARD, INVERSE, ACL_INTENT, ACL_READY, ACL_COMMIT, ACL_INVERSE) + ownership.RECORDS + tuple(prearm.REQUEST_NAMES.values()) + (prearm.BUDGET_RECORD,) + tuple(r2.PHASE_RECORDS.values()) + tuple(r2.RELOAD_DISPATCH.values()) + (r2.FINAL_RECORD,r2.LATE_RECORD)
+CATALOG_REQUESTS = {p: "f5n-db-r4g-"+p+".catalog-request.json" for p in ("forward","inverse")}
+RECORDS = tuple(CATALOG_REQUESTS.values()) + (ATTEMPT, RESULT, FORWARD, INVERSE, ACL_INTENT, ACL_READY, ACL_COMMIT, ACL_INVERSE) + ownership.RECORDS + tuple(prearm.REQUEST_NAMES.values()) + (prearm.BUDGET_RECORD,) + tuple(r2.PHASE_RECORDS.values()) + tuple(r2.RELOAD_DISPATCH.values()) + (r2.FINAL_RECORD,r2.LATE_RECORD,TERMINAL_INTENT)
 # These are independent from the runtime review / owner / approval file names.
 DIGESTS = frozenset(("evidence", "prior_r4_journal", "baseline_catalog", "installed_catalog",
     "rollback_catalog", "baseline_hba", "baseline_tls", "candidate_hba", "candidate_tls",
@@ -296,7 +299,12 @@ class TransitionMachine:
     def select_inverse(self):
         require(self.budget is not None, "DB_BUDGET_STATE")
         require(getattr(self,"session_unreaped",False) is not True,"DB_R2_OWNED_SESSION_UNREAPED")
-        self.budget.inverse()
+        if isinstance(self.budget, r2.Deadline):
+            wall, mono = time.time(), time.monotonic()
+            self.budget.inverse(wall=wall, monotonic=mono)
+            timing_note("inverse_start", self, (wall, mono))
+        else:
+            self.budget.inverse()
         self.require_budget()
         if isinstance(self.budget,r2.Deadline):
             ops.once(self.root/r2.PHASE_RECORDS["inverse"],encode(r2.phase_record(
@@ -880,6 +888,8 @@ class TransitionSite(tx.ConfigFiles):
             receipt = self.machine.deadline_ready.phase(self._phase,request)
             proof = _root_probe(self.machine.review_sha,self._phase)
             require(ops.digest(encode(proof)) == receipt,"DB_R2_CHECKER_RECEIPT")
+            from .md08_f5n_r4g_checker import verify_peer_observation
+            verify_peer_observation(proof)
         else:
             while True:
                 self.machine.require_budget()
@@ -1029,6 +1039,24 @@ class TransitionSite(tx.ConfigFiles):
             require(ops.read(self.machine.root/ACL_COMMIT) == encode(self.acl_ready),
                     "DB_ACL_COMMIT_DRIFT")
 
+    def _post_acl_catalog(self, phase, expected, generation, hba, loaded):
+        if not isinstance(getattr(self.machine,"deadline_ready",None),ready.Checker):
+            return  # legacy/offline path still gated separately; no live promotion
+        from . import md08_f5n_r4g_checker as check
+        proof = _root_probe(self.machine.review_sha,phase)
+        request = check.request_catalog(self.machine,phase,expected,generation,hba,loaded,proof)
+        path = self.machine.root/CATALOG_REQUESTS[phase]
+        ops.once(path,encode(request))
+        digest = self.machine.deadline_ready.catalog(phase,request)
+        receipt, identity = _root_record_snapshot(check.catalog_path(self.machine.review_sha,phase))
+        self.machine.require_budget()
+        require(ops.digest(encode(receipt)) == digest and ops.read(path) == encode(request),
+                "R4G_CATALOG_RECEIPT_DRIFT")
+        check.verify_catalog_receipt(receipt,request,self.review)
+        require(_root_record_snapshot(check.catalog_path(self.machine.review_sha,phase))
+                == (receipt,identity), "R4G_CATALOG_RECEIPT_DRIFT")
+        self.machine.require_budget()
+
     def install(self, plan):
         target = plan.candidate()
         require(self._reserved and self._phase is None and self.quiet(), "DB_NOT_RESERVED")
@@ -1064,6 +1092,7 @@ class TransitionSite(tx.ConfigFiles):
             require(site.config_generation(db) == loaded, "DB_LOAD_DRIFT")
             self.record_acl_ready(db)
             self.verify_acl_precommit(db, plan)
+            timing_note("acl_commit_expected", db)
         # Confirm commit, no lease/login or approved window.
         with self.local_admin() as db, db.transaction():
             tx._admin(db)
@@ -1075,6 +1104,7 @@ class TransitionSite(tx.ConfigFiles):
         self.machine.require_budget()
         ops.once(self.machine.root/ACL_COMMIT, encode(self.acl_ready))
         self.machine.require_budget()
+        self._post_acl_catalog("forward","installed",generation,self.acl_intent["hba"],reload_time)
 
     def inverse(self, plan):
         """One conditional inverse, including ambiguous commit/readback failures.
@@ -1134,11 +1164,37 @@ class TransitionSite(tx.ConfigFiles):
             require(catalog_pin(db) == expected_final
                     and site.config_generation(db) == generation and site.reload_epoch(db) == loaded,
                     "DB_INVERSE_VERIFY")
+        if isinstance(getattr(self.machine,"deadline_ready",None),ready.Checker):
+            proof = _root_probe(self.machine.review_sha,"inverse")
+            self._post_acl_catalog("inverse",
+                "inverse" if expected_final == self.review["rollback_catalog"]
+                and os.path.lexists(self.machine.root/ACL_INVERSE) else "baseline",
+                generation,proof["hba"],loaded)
         return "VERIFIED"
 
 
+def _production_attempt(machine):
+    ops.once(machine.root/ATTEMPT, encode({"purpose": PURPOSE,
+        "review_sha": machine.review_sha, "approval": machine.review["approval"],
+        "production_admission": "HOLD"}))
+
+
+def _production_final_history(machine):
+    evidence = site.pinned(machine.config/"evidence.json",machine.review["evidence"])
+    facts, identity = safety.bind_history(machine.review,evidence)
+    require(facts == machine.history and identity == machine.history_identity,"R4_JOURNAL_DRIFT")
+
+
 def execute_once(machine, boundary):
-    """Testable state machine; only apply_reviewed constructs the production boundary."""
+    """Production engine always selects fixed production reservation/history."""
+    return _execute_once(machine,boundary,_production_attempt,_production_final_history)
+
+
+def _execute_once(machine, boundary, record_attempt, final_history, *, final_start=None, before_inverse=None, phase_start=None, validation_finish=None):
+    """Shared execution engine. Only the separate, pinned validation runtime
+    may call this private core with its own isolated reservation/history.
+    apply_reviewed never accepts injectable callbacks or a validation switch.
+    """
     with machine.locks():
         require(not any(os.path.lexists(machine.root/name)
                         for name in RECORDS), "DB_TRANSITION_REPLAY")
@@ -1147,11 +1203,11 @@ def execute_once(machine, boundary):
             nonlocal reserved
             require(not reserved and machine.quiet(), "DB_RESERVATION")
             machine.arm_budget()
+            if phase_start is not None:phase_start(machine.budget)
+            timing_note("reserved", machine)
             machine.reserve_budget_record()
             # O_EXCL + fsync before the first possible DB/config mutation.
-            ops.once(machine.root/ATTEMPT, encode({"purpose": PURPOSE,
-                "review_sha": machine.review_sha, "approval": machine.review["approval"],
-                "production_admission": "HOLD"}))
+            record_attempt(machine)
             reserved = True
         try:
             plan = boundary.precheck(reserve)
@@ -1167,34 +1223,45 @@ def execute_once(machine, boundary):
             boundary.install(plan)
         except Exception as exc:
             code = error_code(exc)
+            timing_note("forward_end", machine, code)
             if boundary.mutation_started is not True:
                 outcome = Outcome("HOLD", "FORWARD", code, "NOT_STARTED")
             else:
                 try:
+                    require(getattr(machine,"session_unreaped",False) is not True,"DB_R2_OWNED_SESSION_UNREAPED")
+                    if before_inverse is not None:
+                        before_inverse(machine,code)
                     machine.select_inverse()
+                    if phase_start is not None:phase_start(machine.budget)
                     require(machine.quiet(), "DB_PRIORITY")
                     ops.once(machine.root/INVERSE, encode({"review_sha": machine.review_sha,
                                                           "phase": "inverse"}))
                     inverse = boundary.inverse(plan)
                     require(inverse in ("VERIFIED", "NO_MUTATION_VERIFIED"), "DB_INVERSE_RESULT")
+                    timing_note("inverse_end", machine)
                 except Exception as inverse_error:
                     outcome = Outcome("HOLD", "FORWARD", code, "HOLD_"+error_code(inverse_error))
                 else:
                     outcome = Outcome("HOLD", "FORWARD", code, inverse)
         else:
+            timing_note("forward_end", machine)
             outcome = Outcome("PASS_DB_TRANSITION_ONLY", "POSTCHECK", "NONE", "NOT_REQUIRED")
         finally:
             boundary._phase = None
         # Final slack protects full historical readback and result publication.
         if isinstance(getattr(machine,"budget",None),r2.Deadline):
             try:
-                machine.budget.begin_final()
+                if final_start is None:machine.budget.begin_final()
+                else:final_start(machine.budget)
                 machine.budget.final_guard()
-                evidence = site.pinned(machine.config/"evidence.json",machine.review["evidence"])
-                facts, identity = safety.bind_history(machine.review,evidence)
-                require(facts == machine.history and identity == machine.history_identity,
-                        "R4_JOURNAL_DRIFT")
+                final_history(machine)
                 machine.budget.final_guard()
+                if isinstance(getattr(machine,"deadline_ready",None),ready.Checker):
+                    machine.deadline_ready.finalize(machine,outcome)
+                    machine.budget.final_guard()
+                if validation_finish is not None:
+                    validation_finish(machine,outcome)
+                    machine.budget.final_guard()
             except Exception as exc:
                 outcome = Outcome("HOLD","FINAL",error_code(exc),outcome.inverse)
         # R2 RESULT is provisional even when all SQL checks passed. Never
@@ -1239,8 +1306,10 @@ def apply_reviewed(review_sha):
         require(r2.LIVE_ENABLED,"DB_R2_LIVE_OFF")
         machine.deadline_ready = ready.connect_checker(machine)
         try:
-            return execute_once(machine, TransitionSite(machine))
+            outcome = execute_once(machine, TransitionSite(machine))
         finally:
             machine.deadline_ready.close()
+        timing_note("complete", machine, outcome)
+        return outcome
     except Exception as exc:
         raise tx.Hold(error_code(exc)) from None

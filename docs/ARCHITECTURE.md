@@ -232,3 +232,30 @@ Ops Link를 동일한 감시 범위로 결합한다. Quiet/arm 및 설정 교체
 마지막 원본 identity 검사, kernel lock 소유권 검사 및 큐 확인을 유지한다.
 기존 기한과 원복 소유권을 변경하지 않으며 실측 및 독립 검토 전까지
 gate OFF / admission HOLD를 유지한다.
+
+### MD08C5-F5N-R4-G 독립 실행 증적 (OFF)
+- R4-F-R2 준비 저널의 원본 pin/6개 교환·보존과 실제 R7 timing/refresh 증적을 엄격히 분리한다.
+- 실제 실행 경계 passive timing capture, 별도 검토용 record/proof 검증, 독립 RO 서비스 세션의 소유 PID 및 종료 확인을 추가한다. 출력은 unreviewed/consistency-only HOLD 후보이며 root pin, Writer LOGIN, approval 또는 운영 실행 경로를 발행하지 않는다.
+- 상세: [R4-G 독립 시간·접속 검증](MD08C5F5N_R4G_INDEPENDENT_MEASUREMENT.md).
+
+- R4-G-R1: 최초 시간 관찰을 위해 운영 승인/기한 pin과 분리된 후보 검증 계약을 추가한다. 별도 root-pinned 물리 검증 provider/runtime과 선재 독립 monitor가 없으면 실행 불가이며, production timing/approval의 우회 경로가 아니다. 전체 원본 archive 및 COMMIT dispatch 결합, 실제 연결 PID 정리·후속 ACL 카탈로그 1회 독립 readback을 운영 전환 경로에 적용한다. 기존 OFF 및 600초·MD06 우선권 유지. 실제 provider 배치·PG17 실측·운영 접속 및 root pin 발행은 HOLD. 상세: [R4-G-R1](MD08C5F5N_R4G_INDEPENDENT_MEASUREMENT.md#r4-g-r1--실행-경계-및-증적-결합-보완-draft-운영-off).
+
+### MD08C5 F5N R4-G-R4 독립 실행 종료 계약 (Draft; HOLD)
+
+R3 기반 R4는 마지막 catalog proof와 명시적 Monitor 종료·선재 witness
+부재 기록을 공통 final deadline의 원본 receipt에 결합한다. 별도 source
+namespace의 주소 검증, root 독립 archive 후보와 원본 재검증을 요구한다.
+격리 lab의 UID 분리 config/peer/observer 연결 및 실제 시간 실측은 미완료로
+남아 검증 실행과 운영 전환 gate는 OFF를 유지한다.
+상세: `docs/MD08C5F5N_R4G_INDEPENDENT_MEASUREMENT.md`.
+
+### MD08C5-F5N R4-G-R5 isolated review boundary (OFF)
+
+R5 isolates config publication (UID1000/70), fixed pre-staged peer identity
+and COMMIT observer originals from the root runner. The final worker's
+wall/monotonic window can only shrink the supervisor's hard deadline; an
+archive candidate requires separately pinned original ledgers and terminal
+witness review. The isolated provider's full owner/refresh/SQL/peer and
+observer lifecycle is not yet connected. Both validation and production gates
+remain OFF; no measured timing, operational approval or actual transition is
+issued. See `MD08C5F5N_R4G_INDEPENDENT_MEASUREMENT.md` for precise gaps.

@@ -229,6 +229,9 @@ class Checker:
         self.used = set()
         self.authorized = set()
         self.failed = set()
+        self.catalog_used = set()
+        self.terminal_used = False
+        self.catalog_verified = {}
 
     def _close_phase(self, phase):
         self.failed.add(phase)
@@ -288,6 +291,50 @@ class Checker:
             return value
         return self._request("phase",phase,ops.digest(encode(request)),left)
 
+    def catalog(self, phase, request):
+        require(phase in PHASES and phase in self.used and phase not in self.catalog_used
+                and not (phase == "forward" and "inverse" in self.authorized),
+                "R4G_CATALOG_REPLAY")
+        self.catalog_used.add(phase)
+        def left():
+            value = min(self.remaining(), request["expires"]-time.time(),
+                        request["mono_end"]-time.monotonic())
+            require(value > 0, "R4G_CATALOG_DEADLINE")
+            return value
+        result = self._request("catalog", phase, ops.digest(encode(request)), left)
+        self.catalog_verified=getattr(self,"catalog_verified",{})
+        self.catalog_verified[phase]=result
+        return result
+
+    def finalize(self, machine, outcome):
+        from . import md08_f5n_r4g_terminal as terminal
+        from . import md08_f5n_transition as n
+        require(not self.terminal_used,"R4G_TERMINAL_REPLAY")
+        self.terminal_used = True
+        phase = "inverse" if outcome.inverse == "VERIFIED" else "forward"
+        require(phase in self.catalog_verified and
+                not (phase=="forward" and "inverse" in self.authorized),
+                "R4G_TERMINAL_UNVERIFIED")
+        def left():
+            machine.budget.final_guard()
+            return min(machine.budget.final_wall_end-time.time(),
+                       machine.budget.final_mono_end-time.monotonic())
+        left()
+        common=json.loads(ops.read(machine.root/prearm.BUDGET_RECORD))
+        value=terminal.intent(machine.review_sha,phase,common,outcome,machine.budget,self.catalog_verified[phase])
+        ops.once(machine.root/terminal.INTENT,encode(value))
+        digest=self._request("finalize",phase,ops.digest(encode(value)),left)
+        # Receipt must already be durable and independently owned.
+        receipt,identity=n._root_record_snapshot(terminal.root_path(machine.review_sha))
+        require(ops.digest(encode(receipt))==digest and
+                ops.read(machine.root/terminal.INTENT)==encode(value) and
+                n._root_record_snapshot(terminal.root_path(machine.review_sha))==(receipt,identity),
+                "R4G_TERMINAL_RECEIPT_DRIFT")
+        terminal.verify_receipt(receipt,value,receipt["monitor"]["closed_backend"],
+                                now=time.time(),mono=time.monotonic())
+        left()
+        return digest
+
     def close(self):
         for sock in self.channels.values():
             sock.close()
@@ -323,7 +370,7 @@ def connect_checker(machine):
         raise
 
 
-def serve_channels(channels, bound, authorize, publish, *, remaining, run):
+def serve_channels(channels, bound, authorize, publish, *, remaining, run, catalog=None, run_scoped=None, finalize=None):
     """Root coordinator. Accept exactly two streams from one kernel peer.
     A broken frame/late response closes only its own phase. An unreaped
     checker child is a global unsafe boundary and blocks further work.
@@ -334,7 +381,8 @@ def serve_channels(channels, bound, authorize, publish, *, remaining, run):
     require(len(parent_pids) == 1,"DB_R3_CHECKER_PEER")
     parent_pid = parent_pids.pop()
     ready_count = dict.fromkeys(PHASES,0)
-    authorized, used = set(), set()
+    authorized, used, catalog_used = set(), set(), set()
+    catalog_verified = {}
     active = dict(channels)
     def bounded(seconds):
         end = time.monotonic()+seconds
@@ -351,7 +399,28 @@ def serve_channels(channels, bound, authorize, publish, *, remaining, run):
             sock = active.get(phase)
             if sock is None or sock not in readable:
                 continue
+            scoped_verified = False
             try:
+                if run_scoped is not None:
+                    # Distinguish clean frame-boundary EOF from a truncated
+                    # length/body. Only completed or unused inverse streams
+                    # may close normally; ambiguous work never enables inverse.
+                    import socket
+                    sock.settimeout(bounded(1.)())
+                    if not sock.recv(1,socket.MSG_PEEK):
+                        if finalize is not None:
+                            # Forward may be abandoned after a local failure;
+                            # only an explicit inverse terminal ACK can finish.
+                            require(phase=="forward" and ready_count[phase]==2
+                                    and phase in authorized,"R4G_TERMINAL_EOF")
+                            active.pop(phase).close()
+                            continue
+                        require(ready_count[phase]==2 and
+                            (phase in catalog_used or (phase=="inverse" and
+                             phase not in authorized and "forward" in catalog_used)),
+                            "R4G_CHECKER_INCOMPLETE_CLOSE")
+                        active.pop(phase).close()
+                        continue
                 request = deadline._recv(sock,bounded(1.))
                 if request == {"op":"ready","binding":bound,"phase":phase}:
                     require(ready_count[phase] < 2 and not authorized,"DB_R2_CHECKER_BINDING")
@@ -371,19 +440,52 @@ def serve_channels(channels, bound, authorize, publish, *, remaining, run):
                         and mono<request["mono_end"]<=mono+5,"DB_R3_CHECKER_REQUEST_TIME")
                 expires=min(request["expires"],wall+remaining())
                 mono_end=min(request["mono_end"],mono+remaining())
+                def execute(work):
+                    return (run_scoped(phase,op,work,expires,mono_end) if run_scoped else
+                            run(work,expires,mono_end))
                 if op == "authorize":
                     require(phase not in authorized,"DB_R3_AUTH_REPLAY")
                     authorized.add(phase)
-                    digest = run(lambda:authorize(phase,request["request"],parent_pid),expires,mono_end)
+                    digest = execute(lambda:authorize(phase,request["request"],parent_pid))
+                elif op == "catalog":
+                    require(catalog is not None and phase in used and phase not in catalog_used,
+                            "R4G_CATALOG_REPLAY")
+                    catalog_used.add(phase)
+                    digest = execute(lambda:catalog(phase,request["request"],parent_pid))
+                    catalog_verified[phase]=digest
+                elif op == "finalize":
+                    require(finalize is not None and phase in catalog_verified,
+                            "R4G_TERMINAL_UNVERIFIED")
+                    digest=finalize(phase,request["request"],parent_pid,expires,mono_end,catalog_verified[phase])
                 else:
                     require(op == "phase" and phase in authorized and phase not in used,
                             "DB_R2_CHECKER_PHASE")
                     used.add(phase)
-                    digest = run(lambda:publish(phase,request["request"],parent_pid),expires,mono_end)
+                    digest = execute(lambda:publish(phase,request["request"],parent_pid))
+                scoped_verified = True
                 require(ops.hex64(digest),"DB_R2_CHECKER_OUTCOME")
-                deadline._send(sock,{"op":op,"phase":phase,"request":request["request"],"receipt":digest},bounded(.2))
+                ack = bounded(.2)
+                def ack_remaining():
+                    left=min(ack(),expires-time.time(),mono_end-time.monotonic())
+                    require(left>0,"R4G_CHECKER_ACK_DEADLINE")
+                    return left
+                deadline._send(sock,{"op":op,"phase":phase,"request":request["request"],"receipt":digest},ack_remaining)
+                if op == "finalize":
+                    return digest
             except Exception as exc:
                 # Never send an ambiguous late frame on the inverse stream.
                 active.pop(phase).close()
-                if isinstance(exc,Hold) and str(exc) == "DB_R2_CHECKER_UNREAPED":
+                if run_scoped is not None:
+                    from .md08_f5n_r4g_sessions import VerifiedWorkFailure
+                    # Only a positively verified, reaped failed phase can leave
+                    # the inverse route available. Lost/late ACK, invalid frames,
+                    # ledger faults and unknown monitor state invalidate both.
+                    if scoped_verified or not isinstance(exc,VerifiedWorkFailure):
+                        for other in active.values():other.close()
+                        active.clear()
+                        raise
+                elif isinstance(exc,Hold) and str(exc) in ("DB_R2_CHECKER_UNREAPED",
+                        "R4G_CHECKER_SESSIONS_UNRESOLVED"):
                     raise
+
+    require(finalize is None,"R4G_TERMINAL_MISSING")

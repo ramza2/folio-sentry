@@ -277,7 +277,73 @@ def _bounded_checker(connect, review, review_sha, phase, request):
             require(reaped, "DB_R2_CHECKER_UNREAPED")
 
 
-def _bounded_work(work, expires, mono_end):
+# Only an opted-in owned child can shorten its supervisor's deadline.
+# Nested bounded operations never inherit the outer update channel.
+from contextvars import ContextVar
+_DEADLINE_UPDATE = ContextVar("r4g_deadline_update",default=None)
+_PHASE_UPDATE = ContextVar("r4g_phase_update",default=None)
+
+
+def worker_phase_deadline(phase, wall, mono):
+    """Notify the owned parent before a potentially blocking phase operation."""
+    update=_PHASE_UPDATE.get()
+    require(update is not None,"R4G_PHASE_CHANNEL")
+    update(phase,wall,mono)
+
+
+class PhaseCutoff:
+    """Both sides validate the same monotone phase protocol. The temporary
+    cutoff may advance only to the next pre-reserved phase, never by retry.
+    No expiry is refreshed by a repeated message or by successful I/O.
+    """
+    def __init__(self,hard):
+        self.hard=tuple(hard)
+        self.current=self.hard
+        self.phase=None
+        self.refresh=None
+        self.forward=None
+
+    def advance(self,phase,ends,*,wall=None,mono=None):
+        import math
+        from . import md08_f5n_deadline as d
+        now=(time.time() if wall is None else wall,time.monotonic() if mono is None else mono)
+        allowed={None:{"refresh"},"refresh":{"forward"},"forward":{"handoff","inverse"},
+                 "handoff":{"inverse"},"inverse":set()}
+        require(type(phase) is str and phase in allowed.get(self.phase,set()) and type(ends) is list and len(ends)==2
+                and all(type(x) in (float,int) and math.isfinite(x) for x in ends)
+                and all(a+d.REAP_SECONDS<b and b<=h and a<old-d.REAP_SECONDS
+                        for a,b,h,old in zip(now,ends,self.hard,self.current)),"R4G_PHASE_UPDATE")
+        limit={"refresh":d.ARM_AGE_SECONDS,"forward":d.FORWARD_SECONDS,
+               "handoff":d.HANDOFF_SECONDS,"inverse":d.INVERSE_SECONDS}[phase]
+        require(all(b<=a+limit for a,b in zip(now,ends)),"R4G_PHASE_WINDOW")
+        if phase=="refresh":self.refresh=tuple(ends)
+        if phase=="forward":
+            require(all(b<=h-d.INVERSE_SECONDS-d.FINAL_SECONDS for b,h in zip(ends,self.hard)),"R4G_PHASE_INVERSE_RESERVE")
+            self.forward=tuple(ends)
+        if phase=="handoff":
+            require(all(b<=old for b,old in zip(ends,self.current)),"R4G_PHASE_HANDOFF_EXTENSION")
+        if phase=="inverse":
+            require(all(b<=min(h-d.FINAL_SECONDS,f+d.INVERSE_SECONDS) for b,h,f in zip(ends,self.hard,self.forward)),"R4G_PHASE_FINAL_RESERVE")
+        self.phase,self.current=phase,tuple(ends)
+        return self.current
+
+    def finalize(self,ends,*,wall=None,mono=None):
+        from . import md08_f5n_deadline as d
+        now=(time.time() if wall is None else wall,time.monotonic() if mono is None else mono)
+        require(self.phase in ("forward","handoff","inverse") and
+                all(a+d.REAP_SECONDS<b<=min(h,a+d.FINAL_SECONDS) and a<old-d.REAP_SECONDS
+                    for a,b,h,old in zip(now,ends,self.hard,self.current)),"R4G_FINAL_PHASE_WINDOW")
+        self.phase="final"
+
+
+def tighten_worker_deadline(wall,mono):
+    update=_DEADLINE_UPDATE.get()
+    require(update is not None,"R4G_DEADLINE_CHANNEL")
+    update(wall,mono)
+
+
+def _bounded_work(work, expires, mono_end, *, return_value=False, keep_fds=(), hard_end=None,
+                  deadline_updates=False, phase_updates=False):
     """Bound the ENTIRE independent phase operation (including readback and
     publication), not just connector I/O. A single owned worker; no nested
     process, no automatic restart. Never return a late digest.
@@ -287,12 +353,24 @@ def _bounded_work(work, expires, mono_end):
     import threading
     from . import md08_f5n_deadline as d
     require(threading.active_count()==1,"DB_R2_CHECKER_THREADS")
+    phase_cap=PhaseCutoff(hard_end) if phase_updates and hard_end is not None else None
     def remaining():
         left=min(expires-time.time(),mono_end-time.monotonic())
+        if phase_cap is not None:
+            left=min(left,phase_cap.current[0]-time.time()-d.REAP_SECONDS,
+                     phase_cap.current[1]-time.monotonic()-d.REAP_SECONDS)
         require(left>0,"DB_R2_CHECKER_DEADLINE")
         return left
     remaining()
+    require(not (deadline_updates or phase_updates) or hard_end is not None,"R4G_DEADLINE_CHANNEL")
+    # Strict callers reserve reaping before the absolute hard deadline.
+    if hard_end is not None:
+        require(expires <= hard_end[0]-.02 and mono_end <= hard_end[1]-.02,
+                "R4G_REAP_RESERVE")
+    require(type(keep_fds) is tuple and all(type(fd) is int and fd>2 for fd in keep_fds),
+            "R4G_WORKER_FDS")
     parent,child=socket.socketpair()
+    owner_pid=os.getpid()
     try:
         pid=os.fork()
     except BaseException:
@@ -301,29 +379,97 @@ def _bounded_work(work, expires, mono_end):
     if pid==0:
         try:
             parent.close()
+            if hard_end is not None:
+                import ctypes
+                libc=ctypes.CDLL(None,use_errno=True)
+                require(libc.prctl(1,signal.SIGKILL,0,0,0)==0 and os.getppid()==owner_pid,
+                        "R4G_WORKER_PARENT_DEATH")
             keep=child.fileno()
             for value in os.listdir("/proc/self/fd"):
                 number=int(value)
-                if number>2 and number!=keep:
+                if number>2 and number!=keep and number not in keep_fds:
                     try:os.close(number)
                     except OSError:pass
-            digest=work()
-            require(ops.hex64(digest),"DB_R2_CHECKER_OUTCOME")
+            updated=False
+            def update(wall,mono):
+                nonlocal expires,mono_end,hard_end,updated
+                import math
+                require(not updated and all(type(x) in (float,int) and math.isfinite(x) for x in (wall,mono))
+                        and time.time()+d.REAP_SECONDS<wall<=hard_end[0]
+                        and time.monotonic()+d.REAP_SECONDS<mono<=hard_end[1],
+                        "R4G_DEADLINE_UPDATE")
+                if phase_cap is not None:
+                    phase_cap.finalize([wall,mono])
+                d._send(child,{"deadline":[wall,mono]},remaining)
+                updated=True
+                hard_end=(wall,mono)
+                if phase_cap is not None:phase_cap.current=hard_end
+                expires=min(expires,wall-d.REAP_SECONDS)
+                mono_end=min(mono_end,mono-d.REAP_SECONDS)
+                remaining()
+            def phase_update(phase,wall,mono):
+                require(not updated and phase_cap is not None,"R4G_PHASE_CHANNEL")
+                remaining()
+                phase_cap.advance(phase,[wall,mono])
+                d._send(child,{"phase":[phase,wall,mono]},remaining)
+                remaining()
+            token=_DEADLINE_UPDATE.set(update if deadline_updates else None)
+            phase_token=_PHASE_UPDATE.set(phase_update if phase_updates else None)
+            try:
+                digest=work()
+            finally:
+                _PHASE_UPDATE.reset(phase_token)
+                _DEADLINE_UPDATE.reset(token)
+            require(return_value or ops.hex64(digest),"DB_R2_CHECKER_OUTCOME")
             d._send(child,{"receipt":digest},remaining)
-        except BaseException:
+        except BaseException as exc:
+            try:
+                from .md08_f5n_r4g_checker import CleanupHold
+                failure={"failure":transition.error_code(exc)}
+                if isinstance(exc,CleanupHold):
+                    failure.update(primary=exc.primary_code,cleanup=list(exc.cleanup_codes))
+                d._send(child,failure,remaining)
+            except BaseException:
+                pass
             os._exit(1)
         os._exit(0)
     child.close()
     reaped=False
     try:
         result=d._recv(parent,remaining)
+        while type(result) is dict and set(result)=={"phase"}:
+            data=result["phase"]
+            require(phase_cap is not None and type(data) is list and len(data)==3,"R4G_PHASE_CHANNEL")
+            phase_cap.advance(data[0],data[1:])
+            result=d._recv(parent,remaining)
+        if type(result) is dict and set(result)=={"deadline"}:
+            import math
+            ends=result["deadline"]
+            require(deadline_updates and type(ends) is list and len(ends)==2
+                    and all(type(x) in (float,int) and math.isfinite(x) for x in ends)
+                    and 0<ends[0]<=hard_end[0] and 0<ends[1]<=hard_end[1],
+                    "R4G_DEADLINE_UPDATE")
+            if phase_cap is not None:phase_cap.finalize(ends)
+            hard_end=tuple(ends)
+            if phase_cap is not None:phase_cap.current=hard_end
+            expires=min(expires,ends[0]-d.REAP_SECONDS)
+            mono_end=min(mono_end,ends[1]-d.REAP_SECONDS)
+            result=d._recv(parent,remaining)
         while True:
             done,status=os.waitpid(pid,os.WNOHANG)
             if done:
                 reaped=True
+                if os.WIFEXITED(status) and os.WEXITSTATUS(status)==1 and type(result) is dict:
+                    from .md08_f5n_r4g_checker import CleanupHold
+                    import re
+                    valid=lambda v:type(v) is str and re.fullmatch("[A-Z][A-Z0-9_]{0,63}",v)
+                    if set(result)=={"failure","primary","cleanup"} and valid(result["failure"]) and valid(result["primary"]) and type(result["cleanup"]) is list and all(valid(x) for x in result["cleanup"]):
+                        raise CleanupHold(transition.tx.Hold(result["primary"]) if result["primary"]!="NONE" else None,result["cleanup"])
+                    if set(result)=={"failure"} and valid(result["failure"]):
+                        raise transition.tx.Hold(result["failure"])
                 require(os.WIFEXITED(status) and os.WEXITSTATUS(status)==0
                         and type(result) is dict and set(result)=={"receipt"}
-                        and ops.hex64(result["receipt"]),"DB_R3_CHECKER_WORKER")
+                        and (return_value or ops.hex64(result["receipt"])),"DB_R3_CHECKER_WORKER")
                 remaining()
                 return result["receipt"]
             time.sleep(min(.01,remaining()))
@@ -334,18 +480,24 @@ def _bounded_work(work, expires, mono_end):
                 try:os.kill(pid,signal.SIGKILL)
                 except ProcessLookupError:pass
                 end=time.monotonic()+d.REAP_SECONDS
-                while time.monotonic()<end:
+                if hard_end is not None:end=min(end,hard_end[1])
+                kill_wall=hard_end[0] if hard_end is not None else float("inf")
+                if phase_cap is not None:
+                    end=min(end,phase_cap.current[1]);kill_wall=min(kill_wall,phase_cap.current[0])
+                while time.monotonic()<end and time.time()<kill_wall:
                     done,_=os.waitpid(pid,os.WNOHANG)
                     if done:
                         reaped=True
                         break
-                    time.sleep(.01)
+                    left=end-time.monotonic()
+                    left=min(left,kill_wall-time.time())
+                    if left>0:time.sleep(min(.01,left))
             except OSError:
                 require(False,"DB_R2_CHECKER_UNREAPED")
             require(reaped,"DB_R2_CHECKER_UNREAPED")
 
 
-def serve_reviewed_r2(review_sha, connect, listener):
+def serve_reviewed_r2(review_sha, connect, listener, *, open_service=None, admin_observer=None):
     """Independent root launch API for the candidate engine. No automatic
     launcher/install, no approval issuance. A root-owned exact listener must
     already be provided by the separately reviewed deployment.
@@ -353,26 +505,47 @@ def serve_reviewed_r2(review_sha, connect, listener):
     import socket
     from . import md08_f5n_deadline as d, md08_f5n_ready as ready
     require(d.LIVE_ENABLED, "DB_R2_LIVE_OFF")
-    transition._runtime_off()
     require(os.geteuid() == 0 and ops.hex64(review_sha), "DB_OBSERVER_SCOPE")
-    review, document, pin = _review(review_sha)
-    prearm.verify_runtime(document)
-    _verify_connector(connect)
-    timing_pin, _ = ready.load_timing(transition.REVIEW_DIR,document)
-    refresh_pin = ready.load_refresh(transition.REVIEW_DIR,document)
-    bound = ready.binding(review_sha,pin,document,timing_pin,refresh_pin)
-    path = ready.channel_path(review_sha)
-    root_parents(path.parent)
-    info = path.lstat()
-    require(type(listener) is socket.socket and listener.family == socket.AF_UNIX
-            and listener.getsockname() == str(path)
-            and stat.S_ISSOCK(info.st_mode) and info.st_uid == 0 and info.st_gid == 1000
-            and stat.S_IMODE(info.st_mode) == 0o660, "DB_R2_CHECKER_SOCKET")
-    # Root observer as well as caller is bounded by the SAME fresh observation.
-    expires = min(review["expires"],prearm.observation_epoch(document)+60)
-    end = time.monotonic()+expires-time.time()
+    launched_wall,launched_mono=time.time(),time.monotonic()
+    from . import md08_f5n_r4g_checker as check
+    from .md08_f5n_r4g_connect import Connections, BoundedMonitorClient
+    concrete = type(getattr(connect,"__self__",None)) is Connections
+    path=ready.channel_path(review_sha)
+    def startup():
+        transition._runtime_off()
+        review,document,pin=_review(review_sha)
+        prearm.verify_runtime(document)
+        if concrete:
+            adapter=connect.__self__
+            require(connect==adapter.admin and open_service==adapter.service
+                    and admin_observer==adapter.observer and adapter.review==review
+                    and adapter.document==document,"R4G_CONNECT_BINDING")
+        else:
+            for opener in (connect,open_service,admin_observer):
+                _verify_connector(opener)
+        timing_pin,_=ready.load_timing(transition.REVIEW_DIR,document)
+        refresh_pin=ready.load_refresh(transition.REVIEW_DIR,document)
+        root_parents(path.parent)
+        info=path.lstat()
+        require(stat.S_ISSOCK(info.st_mode) and info.st_uid==0 and info.st_gid==1000
+                and stat.S_IMODE(info.st_mode)==0o660,"DB_R2_CHECKER_SOCKET")
+        expires=min(launched_wall+60,review["expires"],prearm.observation_epoch(document)+60)
+        return {"review":review,"document":document,"pin":pin,"timing_pin":timing_pin,
+                "refresh_pin":refresh_pin,"socket":list(prearm._sig(info)),"expires":expires}
+    startup_result=_bounded_work(startup,launched_wall+2,launched_mono+2,
+            hard_end=(launched_wall+2.2,launched_mono+2.2),return_value=True)
+    review,document,pin,timing_pin,refresh_pin=(startup_result[k] for k in
+            ("review","document","pin","timing_pin","refresh_pin"))
+    bound=ready.binding(review_sha,pin,document,timing_pin,refresh_pin)
+    require(type(listener) is socket.socket and listener.family==socket.AF_UNIX
+            and listener.getsockname()==str(path),"DB_R2_CHECKER_SOCKET")
+    expires=startup_result["expires"]
+    end=launched_mono+expires-launched_wall
+    common_cap=None
     def remaining():
         left = min(expires-time.time(),end-time.monotonic())
+        if common_cap is not None:
+            left=min(left,common_cap["wall_end"]-time.time(),common_cap["monotonic_end"]-time.monotonic())
         require(left > 0,"DB_R2_CHECKER_DEADLINE")
         return left
     from . import md08_f5n_authority as authority
@@ -411,11 +584,20 @@ def serve_reviewed_r2(review_sha, connect, listener):
         # This entire callback already runs in the single bounded worker.
         # Do not fork a grandchild or leave a connector after worker termination.
         started=time.time()
-        with connect(request["phase_monotonic_end"]) as (admin,connections):
-            proof=transition.independent_receipt(review,review_sha,phase,admin,connections,started)
+        with check.reviewed_connections(review,request["phase_monotonic_end"],
+                connect,open_service,admin_observer,peers=True) as (admin,connections):
+            proof=transition.independent_receipt(review,review_sha,phase,admin,
+                {role:connections[role] for role in check.ROLES},started)
             transition.verify_receipt(proof,review,review_sha,phase,request["generation"],
                     request["hba"],request["reload"],request["phase_started"],time.time())
+            proof["peer_observation"] = check.peer_observation(admin,connections["relay"],
+                connections["comparison"],review,comparison_address=check._comparison(review),
+                begun=started,guard=lambda:check._remaining(request["phase_monotonic_end"],request["expires"]),
+                expected_loaded=(proof["generation"],proof["hba"],proof["reload"]))
         authority.confirm(machine,parent_pid,checker_pid,phase)
+        proof["observed"] = time.time()
+        transition.verify_receipt(proof,review,review_sha,phase,request["generation"],
+                    request["hba"],request["reload"],request["phase_started"],time.time())
         proof["request_sha"] = expected
         require(_review(review_sha) == (review,document,pin)
                 and _phase_records(review,review_sha,phase,pin,document,r2_bound=bound,checker_pid=checker_pid) == request,
@@ -428,13 +610,196 @@ def serve_reviewed_r2(review_sha, connect, listener):
         prearm.verify_request_receipt(proof,request,review,review_sha,phase,
             now=time.time(),monotonic=time.monotonic())
         return ops.digest(raw)
+    def catalog(phase, expected, parent_pid):
+        """One additional independent readback AFTER ACL commit/reload. No SQL mutation."""
+        authority.confirm(machine,parent_pid,checker_pid,phase)
+        require(_review(review_sha) == (review,document,pin), "R4G_CATALOG_REVIEW_DRIFT")
+        path = WATCHDOG/check.CATALOG_REQUESTS[phase]
+        phase_path = WATCHDOG/d.PHASE_RECORDS[phase]
+        req, raw = _read_user(path)
+        phase_record, phase_raw = _read_user(phase_path)
+        proof, proof_identity = transition._root_record_snapshot(transition._proof_path(review_sha,phase))
+        require(expected == ops.digest(raw), "R4G_CATALOG_REQUEST_PIN")
+        check.validate_catalog_request(req,phase,review_sha,review,proof,phase_record,
+                                       now=time.time(),mono=time.monotonic())
+        def acl_state():
+            if phase == "forward":
+                intent, intent_raw = _read_user(WATCHDOG/transition.ACL_INTENT,65536)
+                approved, ready_raw = _read_user(WATCHDOG/transition.ACL_READY,65536)
+                committed, commit_raw = _read_user(WATCHDOG/transition.ACL_COMMIT,65536)
+                require(intent["review_sha"] == review_sha and approved == committed
+                        and approved["intent"] == ops.digest(intent_raw)
+                        and intent["installed_catalog"] == review["installed_catalog"]
+                        and req["loaded"] == [intent["generation"],intent["hba"],intent["reload"]],
+                        "R4G_CATALOG_ACL_COMMIT")
+                return (intent_raw,ready_raw,commit_raw)
+            inverse = WATCHDOG/transition.ACL_INVERSE
+            if os.path.lexists(inverse):
+                value, data = _read_user(inverse,65536)
+                intent, intent_raw = _read_user(WATCHDOG/transition.ACL_INTENT,65536)
+                approved, ready_raw = _read_user(WATCHDOG/transition.ACL_READY,65536)
+                require(req["expected"] == "inverse" and value ==
+                        {"ready":approved,"review_sha":review_sha,"phase":"acl-inverse"}
+                        and intent["review_sha"] == review_sha
+                        and approved["intent"] == ops.digest(intent_raw)
+                        and intent["baseline_catalog"] == review["baseline_catalog"]
+                        and intent["installed_catalog"] == review["installed_catalog"],
+                        "R4G_CATALOG_ACL_INVERSE")
+                return (data,intent_raw,ready_raw)
+            require(req["expected"] == "baseline", "R4G_CATALOG_ACL_INVERSE")
+            return ()
+        state = acl_state()
+        def guard():
+            return check._remaining(req["mono_end"],req["expires"])
+        guard()
+        out = check.catalog_path(review_sha,phase)
+        require(not os.path.lexists(out),"R4G_CATALOG_REPLAY")
+        _publish_once(out.parent,out.name+".attempt",encode({
+            "purpose":check.CATALOG_PURPOSE,"run":review_sha,"phase":phase,
+            "request_sha":expected,"production_admission":"HOLD"}),uid=0)
+        guard()
+        with check.reviewed_connections(review,req["mono_end"],connect,open_service,
+                                        admin_observer,catalog_only=True) as (admin,connections):
+            observation = check.catalog_observation(admin,review,req["expected"],guard)
+        from .md08_f5n_r4g_trace import pair
+        seen_wall,seen_mono = pair()
+        receipt = check.catalog_receipt(req,observation,seen_wall,seen_mono)
+        check.verify_catalog_receipt(receipt,req,review)
+        authority.confirm(machine,parent_pid,checker_pid,phase)
+        require(_review(review_sha) == (review,document,pin)
+                and _read_user(path) == (req,raw) and _read_user(phase_path) == (phase_record,phase_raw)
+                and transition._root_record_snapshot(transition._proof_path(review_sha,phase)) ==
+                (proof,proof_identity) and acl_state() == state,"R4G_CATALOG_REQUEST_DRIFT")
+        guard()
+        result = encode(receipt)
+        _publish_once(out.parent,out.name,result,uid=0)
+        guard()
+        return ops.digest(result)
+
+    from . import md08_f5n_r4g_sessions as sessions
+    # The parent owns one already established monitor through both phases.
+    # Never use its inherited driver fd in a forked child.
+    monitor=admin_observer(end)
+    try:
+        require(type(monitor) is BoundedMonitorClient,"R4G_CHECKER_BOUNDED_MONITOR_REQUIRED")
+        monitor_pid=check._driver_pid(monitor)
+        def confirm_monitor():
+            require(check._admin(monitor,review,remaining)==monitor_pid,"R4G_CHECKER_MONITOR")
+            return ops.digest(encode(monitor_pid))
+        _bounded_work(confirm_monitor,min(expires-.2,time.time()+1),
+            min(end-.2,time.monotonic()+1),hard_end=(expires,end),keep_fds=(monitor.sock.fileno(),))
+    except BaseException:
+        monitor.close()
+        raise
+    sequence=0
+    def common_record():
+        common,_=_read_user(WATCHDOG/prearm.BUDGET_RECORD)
+        prearm.verify_budget_record(common,common,review_sha,pin,document)
+        require(common["wall_end"]<=expires and common["monotonic_end"]<=end,
+                "R4G_COMMON_EXTENSION")
+        return common
+
+    def owned_work(phase,operation,work, wall_end, mono_end):
+        nonlocal sequence,common_cap
+        from .md08_f5n_r4g_checker import _remaining
+        # Read the durable reservation in the bounded worker, never rebase.
+        now_common=_bounded_work(common_record,wall_end-.15,mono_end-.15,
+                                 hard_end=(wall_end-.05,mono_end-.05),return_value=True)
+        require(common_cap is None or common_cap==now_common,"R4G_COMMON_DRIFT")
+        common_cap=now_common
+        wall_end=min(wall_end,common_cap["wall_end"])
+        mono_end=min(mono_end,common_cap["monotonic_end"])
+        _remaining(mono_end,wall_end)
+        monitor.tighten(mono_end,wall_end)
+        sequence+=1
+        # Root proof directory, separate from user-controlled watchdog.
+        return sessions.bounded_scoped_work(path.parent/("r4g-"+review_sha+"-sessions-"+str(sequence)),
+                        review_sha,review,phase,operation,monitor,work,wall_end,mono_end,_bounded_work)
+    from . import md08_f5n_r4g_terminal as terminal
+
+    def finalize(phase, expected, parent_pid, wall_end, mono_end, catalog_sha):
+        require(common_cap is not None,"R4G_TERMINAL_NO_COMMON")
+        wall_end=min(wall_end,common_cap["wall_end"])
+        mono_end=min(mono_end,common_cap["monotonic_end"])
+        def snapshot():
+            value,raw=_read_user(WATCHDOG/terminal.INTENT)
+            require(expected==ops.digest(raw) and common_record()==common_cap and
+                    value["catalog_sha"]==catalog_sha,"R4G_TERMINAL_INTENT_DRIFT")
+            req,req_raw=_read_user(WATCHDOG/check.CATALOG_REQUESTS[phase])
+            catalog_record,catalog_identity=transition._root_record_snapshot(check.catalog_path(review_sha,phase))
+            require(ops.digest(encode(catalog_record))==catalog_sha,"R4G_TERMINAL_CATALOG_DRIFT")
+            check.verify_catalog_receipt(catalog_record,req,review)
+            require(_read_user(WATCHDOG/check.CATALOG_REQUESTS[phase])==(req,req_raw) and
+                    transition._root_record_snapshot(check.catalog_path(review_sha,phase))==
+                    (catalog_record,catalog_identity),"R4G_TERMINAL_CATALOG_DRIFT")
+            terminal.validate_intent(value,review_sha,phase,common_cap,now=time.time(),
+                mono=time.monotonic(),expires=wall_end,mono_end=mono_end)
+            authority.verify_review_pins(machine)
+            authority.verify_ready_pins(bound)
+            witness,_=authority.read_root(review_sha,phase)
+            authority.verify_publication_owners(machine,witness,parent_pid,checker_pid)
+            require(witness["binding"]==bound and
+                    witness["common_sha"]==ops.digest(encode(common_cap))
+                    and not os.path.lexists(WATCHDOG/transition.RESULT)
+                    and not os.path.lexists(WATCHDOG/d.LATE_RECORD)
+                    and (phase=="inverse")==os.path.lexists(WATCHDOG/transition.INVERSE)
+                    and (phase=="forward" or _read_user(WATCHDOG/transition.INVERSE)[0]==
+                         {"review_sha":review_sha,"phase":"inverse"}),
+                    "R4G_TERMINAL_OWNERSHIP")
+            return value
+        value=_bounded_work(snapshot,wall_end-.4,mono_end-.4,
+                             hard_end=(wall_end-.25,mono_end-.25),return_value=True)
+        # Leave time for stable root publication, readback and final ACK.
+        monitor.tighten(mono_end-.5,wall_end-.5)
+        try:
+            observed=_bounded_work(monitor.finish,wall_end-.6,mono_end-.6,
+                hard_end=(wall_end-.4,mono_end-.4),keep_fds=(monitor.sock.fileno(),),
+                return_value=True)
+        finally:
+            monitor.invalid=True
+            monitor.close()
+        def publish_terminal():
+            require(snapshot()==value,"R4G_TERMINAL_INTENT_DRIFT")
+            receipt={"purpose":terminal.PURPOSE,"run":review_sha,"phase":phase,
+                "intent_sha":expected,"monitor":observed,"observed":time.time(),
+                "observed_mono":time.monotonic(),"production_admission":"HOLD"}
+            digest=terminal.verify_receipt(receipt,value,monitor_pid,now=time.time(),mono=time.monotonic())
+            out=terminal.root_path(review_sha)
+            _publish_once(out.parent,out.name,encode(receipt),uid=0)
+            require(transition._root_record_snapshot(out)[0]==receipt and snapshot()==value,
+                    "R4G_TERMINAL_RECEIPT_DRIFT")
+            return digest
+        return _bounded_work(publish_terminal,wall_end-.2,mono_end-.2,
+                             hard_end=(wall_end-.05,mono_end-.05))
+
     channels = {}
     try:
         for phase in ready.PHASES:
             listener.settimeout(remaining())
             channel, _ = listener.accept()
             channels[phase] = channel
-            require(prearm._sig(info) == prearm._sig(path.lstat()),"DB_R2_CHECKER_SOCKET_DRIFT")
-        ready.serve_channels(channels,bound,authorize,publish,remaining=remaining,run=_bounded_work)
+            def socket_recheck():
+                require(startup_result["socket"]==list(prearm._sig(path.lstat())),"DB_R2_CHECKER_SOCKET_DRIFT")
+                return ops.digest(encode(startup_result["socket"]))
+            _bounded_work(socket_recheck,min(expires-.2,time.time()+.5),
+                min(end-.2,time.monotonic()+.5),hard_end=(expires,end))
+        require(ops.hex64(ready.serve_channels(channels,bound,authorize,publish,remaining=remaining,run=_bounded_work,catalog=catalog,run_scoped=owned_work,finalize=finalize)),
+                "R4G_TERMINAL_MISSING")
+        remaining()
     finally:
         for channel in channels.values(): channel.close()
+        monitor.close()
+
+
+def serve_concrete_r4g(review_sha, listener):
+    """Fixed reviewed adapter, no setup/launch/authorization side effect."""
+    from .md08_f5n_r4g_connect import Connections
+    from . import md08_f5n_deadline as d
+    require(d.LIVE_ENABLED,"DB_R2_LIVE_OFF")
+    wall,mono=time.time(),time.monotonic()
+    prepared=_bounded_work(lambda:list(_review(review_sha)),wall+2,mono+2,
+                           hard_end=(wall+2.2,mono+2.2),return_value=True)
+    review,document,_=prepared
+    adapter=Connections(review,document)
+    return serve_reviewed_r2(review_sha,adapter.admin,listener,
+                             open_service=adapter.service,admin_observer=adapter.observer)
