@@ -107,6 +107,31 @@ def _live_map():
     return {pid: BORN + pid / 1000.0 for pid in range(41, 70)}
 
 
+def _spawn_backend():
+    hold_r, hold_w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(hold_w)
+        try:
+            os.read(hold_r, 1)
+        finally:
+            os._exit(0)
+    os.close(hold_r)
+    return pid, hold_w
+
+
+def _stop_backend(pid, hold_w):
+    try:
+        os.write(hold_w, b"x")
+    except OSError:
+        pass
+    try:
+        os.close(hold_w)
+    except OSError:
+        pass
+    os.waitpid(pid, 0)
+
+
 def _seal_handoff(admin):
     token = machine.begin_session_registry(_manifest(), _review())
     owners = {"admin": 101, "monitor": 102, "checker": 103, "witness": 104,
@@ -127,6 +152,8 @@ class R12R2B(TestCase):
         self.assertFalse(d.LIVE_ENABLED)
         self.assertFalse(ops.ENABLED)
         self.addCleanup(lambda: machine.close_session_registry())
+        self.addCleanup(lambda: machine.clear_session_final())
+        self.addCleanup(lambda: machine.release_kernel_backends())
         self.addCleanup(lambda: coord.PARENT_SUPERVISION.set(None))
         self.addCleanup(lambda: sql.NESTED_IPC.set(None))
         self.addCleanup(lambda: sql.CHECKER_PARENT.set(None))
@@ -176,13 +203,16 @@ class R12R2B(TestCase):
                 coord.drain_nested_ipc(child, coord.raw_parent_guard)
             ops.once(run_dir / "sql-forward.intent.json", encode({
                 "run": RUN, "phase": "forward", "begun": 1.0, "production_admission": "HOLD"}))
+            backend, hold_w = _spawn_backend()
+            self.addCleanup(lambda: _stop_backend(backend, hold_w))
+            admin.live[backend] = BORN
             work_started = []
             pid = os.fork()
             if pid == 0:
                 parent.close()
                 try:
                     sql.NESTED_IPC.set(child_end)
-                    sql.report_nested_session("acl", 52, phase="forward")
+                    sql.report_nested_session("acl", backend, phase="forward")
                     work_started.append(True)
                     os._exit(0 if work_started else 2)
                 except BaseException:
@@ -199,8 +229,8 @@ class R12R2B(TestCase):
                 time.sleep(0.01)
             self.assertTrue(status is not None and os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0)
             loaded, pids = machine.load_session_inventory(_manifest())
-            self.assertIn(52, pids)
-            self.assertEqual(loaded["slots"]["acl:52"]["pid"], 52)
+            self.assertIn(backend, pids)
+            self.assertEqual(loaded["slots"]["acl:" + str(backend)]["pid"], backend)
 
     def test_acl_slot_delete_and_child_paired_replace_are_hold(self):
         root = _private_dir()
@@ -230,9 +260,9 @@ class R12R2B(TestCase):
             _seal_handoff(admin)
             pin = machine.SESSION_SEAL.get()
             digest, nonce = pin["digest"], pin["nonce"]
+            machine.seal_session_records(_manifest())
             machine.close_session_registry()
-            with self.assertRaisesRegex(tx.Hold, "SESSION_SEAL_DRIFT"):
-                machine.load_session_inventory(_manifest())
+            machine.load_session_inventory(_manifest())
             machine.bind_session_handoff(_manifest(), digest, nonce)
             machine.load_session_inventory(_manifest())
             path = ledger2 / "role-inventory.json"
@@ -333,17 +363,23 @@ class R12R2B(TestCase):
                 "closed": False, "manifest": _manifest(), "review": _review(),
                 "session_admin": admin})
             self.addCleanup(lambda: coord.PARENT_SUPERVISION.reset(supervision))
+            backend, hold_w = _spawn_backend()
+            admin.live[backend] = BORN
+            ready_r, ready_w = os.pipe()
             pid = os.fork()
             if pid == 0:
                 parent.close()
+                os.close(ready_w)
                 try:
                     sql.NESTED_IPC.set(child_end)
-                    sql.report_nested_session("acl", 60, phase="forward")
-                    sql.report_nested_close("acl", 60)
+                    sql.report_nested_session("acl", backend, phase="forward")
+                    os.read(ready_r, 1)
+                    sql.report_nested_close("acl", backend)
                     os._exit(0)
                 except BaseException:
                     os._exit(1)
             child_end.close()
+            os.close(ready_r)
             child.pid = pid
             deadline = time.monotonic() + 2
             status = None
@@ -351,13 +387,22 @@ class R12R2B(TestCase):
             while time.monotonic() < deadline:
                 coord.drain_nested_ipc(child, coord.raw_parent_guard)
                 if not registered and (root / ("observer-ledgers-" + RUN) /
-                                       "role-inventory-acl-60.json").exists():
-                    admin.live.pop(60, None)
+                                       ("role-inventory-acl-" + str(backend) + ".json")).exists():
+                    admin.live.pop(backend, None)
+                    _stop_backend(backend, hold_w)
+                    os.write(ready_w, b"x")
+                    os.close(ready_w)
                     registered = True
                 waited, status = os.waitpid(pid, os.WNOHANG)
                 if waited:
                     break
                 time.sleep(0.01)
+            if not registered:
+                _stop_backend(backend, hold_w)
+                try:
+                    os.close(ready_w)
+                except OSError:
+                    pass
             self.assertTrue(status is not None and os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0)
             machine.seal_session_records(_manifest())
             pin = machine.SESSION_SEAL.get()
@@ -365,11 +410,11 @@ class R12R2B(TestCase):
             machine.close_session_registry()
             machine.bind_session_handoff(_manifest(), digest, nonce)
             loaded, pids = machine.load_session_inventory(_manifest())
-            self.assertIn(60, pids)
+            self.assertIn(backend, pids)
             self.assertFalse((run_dir / "validation-complete.json").exists())
             gone = _Admin(99, absent={item: True for item in pids})
             absent, seen, _ = machine.observe_owned_sessions(
                 gone, _manifest(), _review(), pids, lambda: 1)
             self.assertTrue(absent)
-            self.assertNotEqual(seen["pid"], 60)
+            self.assertNotEqual(seen["pid"], backend)
             parent.close()

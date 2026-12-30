@@ -99,7 +99,7 @@ class R12Entry(TestCase):
     def test_checker_keeps_one_observer_and_closes_work_admin(self):
         source = Path(coord.__file__).read_text()
         self.assertIn("One observer backend lives for the whole checker", source)
-        self.assertIn("work.close()", source)
+        self.assertIn("close_owned_ro(work, work_seen[\"pid\"], left)", source)
         self.assertIn("_finish_ledger(ledger, db, review, left)", source)
         self.assertIn("record_ledger = phase == \"inverse\" or manifest[\"scenario\"] == \"forward_verified\"",
                       source)

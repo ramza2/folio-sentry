@@ -186,10 +186,16 @@ def serve_phase_peer(channel,manifest,review,phase,role,end,wall_end):
                 and max(req["started"],original[1][0]["begun"])<=actual[1]<=time.time()
                 and actual[2:5]==("folio","folio",row["address"]) and actual[5] is False and actual[6] is True
                 and actual[7]==manifest["cluster"],"R4G_R8_PEER_OBSERVATION")
+        from .md08_f5n_r4g_machine import bind_kernel_backend
+        bind_kernel_backend({"role":"peer","pid":pid,"backend_start":float(actual[1]),
+                             "cluster":manifest["cluster"],"generation":review["sql_generation"],
+                             "owner_process":__import__("os").getpid()})
         receipt={"request":ops.digest(encode(req)),"process":identity,"row":list(actual)}
         d._send(channel,receipt,left)
         require(d._recv(channel,left)=={"observed":ops.digest(encode(receipt))},"R4G_R8_PEER_ACK")
     require(db.closed is True,"R4G_R8_PEER_CLOSE")
+    from .md08_f5n_r4g_machine import wait_kernel_backend
+    wait_kernel_backend(pid,left)
     d._send(channel,{"closed":pid,"request":receipt["request"]},left)
     left()
 

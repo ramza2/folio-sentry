@@ -156,6 +156,8 @@ class R12R1(TestCase):
         self.assertFalse(d.LIVE_ENABLED)
         self.assertFalse(ops.ENABLED)
         self.addCleanup(lambda: machine.close_session_registry())
+        self.addCleanup(lambda: machine.clear_session_final())
+        self.addCleanup(lambda: machine.release_kernel_backends())
 
     def test_d01_new_reservation_dir_acquires_owned_lock(self):
         root = _private_dir()

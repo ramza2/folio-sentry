@@ -39,6 +39,9 @@ SESSION_RECORD_FIELDS = ("role", "pid", "backend_start", "cluster", "generation"
 SESSION_SEAL = ContextVar("r4g_r12_session_seal", default=None)
 SESSION_REGISTRY = ContextVar("r4g_r12_session_registry", default=None)
 SESSION_HANDOFF = ContextVar("r4g_r12_session_handoff", default=None)
+SESSION_FINAL = ContextVar("r4g_r12_session_final", default=None)
+SESSION_KERNEL = ContextVar("r4g_r12_session_kernel", default=None)
+SESSION_CLOSURES = ContextVar("r4g_r12_session_closures", default=None)
 ACL_SLOT_ROLES = ("acl", "peer")
 
 
@@ -143,21 +146,119 @@ def _close_fd(fd):
         try:
             os.close(fd)
         except OSError:
-            pass
+            require(False, "R4G_R12_SESSION_CLOSE")
 
 
 def close_session_registry():
-    """Drop parent seal FDs and reset registry/handoff ContextVars."""
+    """Drop parent seal FDs. SESSION_FINAL remains the post-close authority."""
     pin = SESSION_SEAL.get()
+    errors = []
     if pin is not None:
-        _close_fd(pin.get("fd"))
-        _close_fd(pin.get("records_fd"))
+        for fd in (pin.get("fd"), pin.get("records_fd")):
+            try:
+                _close_fd(fd)
+            except Exception:
+                errors.append(fd)
         for item in pin.get("slots", {}).values():
-            _close_fd(item.get("fd"))
-            _close_fd(item.get("pin_fd"))
+            for fd in (item.get("fd"), item.get("pin_fd")):
+                try:
+                    _close_fd(fd)
+                except Exception:
+                    errors.append(fd)
     SESSION_SEAL.set(None)
     SESSION_REGISTRY.set(None)
     SESSION_HANDOFF.set(None)
+    require(not errors, "R4G_R12_SESSION_CLOSE")
+
+
+def clear_session_final():
+    SESSION_FINAL.set(None)
+    SESSION_CLOSURES.set(None)
+
+
+def _inode(path):
+    info = path.lstat()
+    return (info.st_dev, info.st_ino, info.st_nlink)
+
+
+def freeze_session_final(manifest):
+    """Independent parent memory authority after the record-set seal.
+
+    Survives FD close. File re-read alone is never a replacement for this pin.
+    """
+    pin = SESSION_SEAL.get()
+    require(pin is not None and pin["value"]["run"] == manifest["run"]
+            and pin.get("records_digest") is not None, "R4G_R12_SESSION_UNKNOWN")
+    root = session_ledger(manifest["run"])
+    records_path = root / "role-inventory.records.seal"
+    require(records_path.is_file() and not records_path.is_symlink(),
+            "R4G_R12_SESSION_UNKNOWN")
+    slots = {}
+    for key, item in pin["slots"].items():
+        path = Path(item["path"])
+        pin_path = Path(item["pin_path"])
+        slots[key] = {
+            "record": dict(item["record"]),
+            "path": item["path"],
+            "pin_path": item["pin_path"],
+            "digest": item["digest"],
+            "signature": tuple(item["signature"]),
+            "inode": _inode(path),
+            "pin_inode": _inode(pin_path),
+            "pin_digest": ops.digest(ops.read(pin_path, limit=65536)),
+        }
+    value = {
+        "run": manifest["run"],
+        "handoff_digest": pin["digest"],
+        "handoff_nonce": pin["nonce"],
+        "handoff_signature": tuple(pin["signature"]),
+        "handoff_path": pin["path"],
+        "handoff_inode": _inode(Path(pin["path"])),
+        "records_digest": pin["records_digest"],
+        "records_signature": tuple(_session_sig(records_path)),
+        "records_inode": _inode(records_path),
+        "slots": slots,
+        "cluster": pin["value"]["cluster"],
+        "generation": pin["value"]["generation"],
+        "closures": list(SESSION_CLOSURES.get() or []),
+    }
+    SESSION_FINAL.set(value)
+    return value
+
+
+def record_session_closure(receipt):
+    final = SESSION_FINAL.get()
+    require(final is not None and type(receipt) is dict, "R4G_R12_SESSION_UNKNOWN")
+    require(receipt.get("pid") not in {item.get("pid") for item in final["closures"]},
+            "R4G_R12_SESSION_REPLAY")
+    final["closures"].append(dict(receipt))
+    return receipt
+
+
+def publish_session_final(manifest):
+    """Bind the frozen final set into an independent archive and read it back."""
+    final = SESSION_FINAL.get()
+    require(final is not None and final["run"] == manifest["run"], "R4G_R12_SESSION_UNKNOWN")
+    root = session_ledger(manifest["run"])
+    path = root / "session-final.json"
+    require(not os.path.lexists(path), "R4G_R12_SESSION_REPLAY")
+    slots = []
+    for (role, pid), item in sorted(final["slots"].items()):
+        slots.append({"role": role, "pid": pid, "digest": item["digest"],
+                      "signature": list(item["signature"]),
+                      "inode": list(item["inode"]),
+                      "owner_process": item["record"]["owner_process"]})
+    value = {"run": manifest["run"], "handoff_digest": final["handoff_digest"],
+             "handoff_nonce": final["handoff_nonce"],
+             "records_digest": final["records_digest"],
+             "records_inode": list(final["records_inode"]),
+             "slots": slots, "closures": list(final["closures"]),
+             "cluster": final["cluster"], "generation": final["generation"],
+             "production_admission": "HOLD"}
+    raw = encode(value)
+    ops.once(path, raw)
+    require(ops.read(path, limit=65536) == raw, "R4G_R12_SESSION_SEAL_DRIFT")
+    return ops.digest(raw)
 
 
 def bind_session_handoff(manifest, digest, nonce):
@@ -289,6 +390,7 @@ def seal_session_records(manifest):
     fd, _, digest = _open_pin(path)
     pin["records_fd"] = fd
     pin["records_digest"] = digest
+    freeze_session_final(manifest)
     return value
 
 
@@ -341,6 +443,7 @@ def load_session_inventory(manifest):
             "R4G_R12_SESSION_UNKNOWN")
     memory = SESSION_SEAL.get()
     handoff = SESSION_HANDOFF.get()
+    final = SESSION_FINAL.get()
     if memory is not None:
         require(memory["digest"] == seal["digest"]
                 and memory["signature"] == tuple(seal["signature"])
@@ -349,6 +452,14 @@ def load_session_inventory(manifest):
         held = os.fstat(memory["fd"])
         live = path.lstat()
         require((held.st_dev, held.st_ino, held.st_nlink) == (live.st_dev, live.st_ino, 1),
+                "R4G_R12_SESSION_SEAL_DRIFT")
+    elif final is not None:
+        require(final["run"] == manifest["run"]
+                and final["handoff_digest"] == seal["digest"]
+                and final["handoff_nonce"] == seal["nonce"]
+                and final["handoff_signature"] == tuple(seal["signature"])
+                and final["handoff_path"] == str(path)
+                and final["handoff_inode"] == _inode(path),
                 "R4G_R12_SESSION_SEAL_DRIFT")
     else:
         require(handoff is not None and handoff["run"] == manifest["run"]
@@ -404,7 +515,20 @@ def load_session_inventory(manifest):
         require(set(memory_slots) == set(found), "R4G_R12_SESSION_SEAL_DRIFT")
         for key, item in memory_slots.items():
             _require_slot_file(Path(item["path"]), item["digest"], item["signature"], item["fd"])
+    elif final is not None:
+        require(set(final["slots"]) == set(found), "R4G_R12_SESSION_SEAL_DRIFT")
+        for key, item in final["slots"].items():
+            slot_path = Path(item["path"])
+            _require_slot_file(slot_path, item["digest"], item["signature"])
+            require(_inode(slot_path) == item["inode"]
+                    and _inode(Path(item["pin_path"])) == item["pin_inode"]
+                    and ops.digest(ops.read(Path(item["pin_path"]), limit=65536))
+                    == item["pin_digest"],
+                    "R4G_R12_SESSION_SEAL_DRIFT")
     records_path = root / "role-inventory.records.seal"
+    require_records = (final is not None
+                       or (memory is None and handoff is not None)
+                       or (memory is not None and memory.get("records_digest") is not None))
     if os.path.lexists(records_path):
         require(records_path.is_file() and not records_path.is_symlink(),
                 "R4G_R12_SESSION_UNKNOWN")
@@ -436,8 +560,15 @@ def load_session_inventory(manifest):
             require((held.st_dev, held.st_ino, held.st_nlink) == (live.st_dev, live.st_ino, 1)
                     and memory.get("records_digest") == ops.digest(records_raw),
                     "R4G_R12_SESSION_SEAL_DRIFT")
-    elif found:
-        require(memory is not None, "R4G_R12_SESSION_UNKNOWN")
+        if final is not None:
+            require(final["records_digest"] == ops.digest(records_raw)
+                    and final["records_signature"] == tuple(_session_sig(records_path))
+                    and final["records_inode"] == _inode(records_path),
+                    "R4G_R12_SESSION_SEAL_DRIFT")
+    else:
+        require(not require_records, "R4G_R12_SESSION_UNKNOWN")
+        if found:
+            require(memory is not None, "R4G_R12_SESSION_UNKNOWN")
     require(ops.read(path, limit=65536) == raw and _session_sig(path) == tuple(seal["signature"]),
             "R4G_R12_SESSION_SEAL_DRIFT")
     value["slots"] = {role + ":" + str(pid): found[(role, pid)] for role, pid in found}
@@ -447,6 +578,157 @@ def load_session_inventory(manifest):
             value["sessions"]["acl"] = last_acl[-1]
     value["roles"] = {role: value["sessions"][role]["pid"] for role in value["sessions"]}
     return value, pids
+
+
+def current_pid_namespace():
+    try:
+        value = os.readlink("/proc/self/ns/pid")
+    except OSError:
+        require(False, "R4G_R12_PID_NAMESPACE")
+    require(type(value) is str and value.startswith("pid:[") and value.endswith("]"),
+            "R4G_R12_PID_NAMESPACE")
+    return value
+
+
+def proc_backend_facts(pid, *, expected_ns=None):
+    """Cross-bind a live kernel PID in the same isolated PID namespace."""
+    require(type(pid) is int and pid > 0, "R4G_R12_SESSION_UNKNOWN")
+    self_ns = current_pid_namespace()
+    if expected_ns is not None:
+        require(self_ns == expected_ns, "R4G_R12_PID_NAMESPACE")
+    try:
+        raw = Path("/proc/" + str(pid) + "/stat").read_text()
+        status = Path("/proc/" + str(pid) + "/status").read_text()
+        pid_ns = os.readlink("/proc/" + str(pid) + "/ns/pid")
+    except OSError:
+        require(False, "R4G_R12_PID_NAMESPACE")
+    require(pid_ns == self_ns, "R4G_R12_PID_NAMESPACE")
+    fields = raw.rsplit(")", 1)[-1].split()
+    require(len(fields) > 19 and fields[19].isdigit(), "R4G_R12_PID_START")
+    parents = [line.split(":", 1)[1].strip() for line in status.splitlines()
+               if line.startswith("PPid:")]
+    require(len(parents) == 1 and parents[0].isdigit() and int(parents[0]) > 0,
+            "R4G_R12_PID_PARENT")
+    return {"pid": pid, "start": fields[19], "parent": int(parents[0]), "namespace": pid_ns}
+
+
+def bind_kernel_backend(record, *, expected_ns=None):
+    """Open an independent pidfd for a PG-observed backend. Signals are forbidden."""
+    require(type(record) is dict and type(record.get("pid")) is int, "R4G_R12_SESSION_UNKNOWN")
+    pid = record["pid"]
+    facts = proc_backend_facts(pid, expected_ns=expected_ns)
+    try:
+        fd = os.pidfd_open(pid)
+    except (AttributeError, OSError):
+        require(False, "R4G_R12_PIDFD")
+    try:
+        again = proc_backend_facts(pid, expected_ns=facts["namespace"])
+        require(again == facts, "R4G_R12_PID_DRIFT")
+        held = os.fstat(fd)
+        require(stat.S_ISCHR(held.st_mode) or held.st_ino >= 0, "R4G_R12_PIDFD")
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            require(False, "R4G_R12_SESSION_CLOSE")
+        raise
+    kernel = SESSION_KERNEL.get()
+    if kernel is None:
+        kernel = {}
+        SESSION_KERNEL.set(kernel)
+    existing = kernel.get(pid)
+    if existing is not None and existing.get("closed") is not True:
+        require(existing.get("proc_start") == facts["start"]
+                and existing.get("namespace") == facts["namespace"]
+                and existing.get("owner") == os.getpid(), "R4G_R12_PID_DRIFT")
+        return existing
+    require(existing is None or existing.get("closed") is True, "R4G_R12_SESSION_REPLAY")
+    binding = {"pid": pid, "backend_start": record.get("backend_start"),
+               "cluster": record.get("cluster"), "generation": record.get("generation"),
+               "role": record.get("role"), "owner_process": record.get("owner_process"),
+               "proc_start": facts["start"], "proc_parent": facts["parent"],
+               "namespace": facts["namespace"], "pidfd": fd, "owner": os.getpid(),
+               "closed": False}
+    kernel[pid] = binding
+    return binding
+
+
+def wait_kernel_backend(pid, guard):
+    """Observe exact backend exit through the owned pidfd. Never signal."""
+    kernel = SESSION_KERNEL.get()
+    require(kernel is not None and pid in kernel, "R4G_R12_PIDFD")
+    binding = kernel[pid]
+    if binding.get("closed") is True:
+        require(binding.get("owner") == os.getpid(), "R4G_R12_PIDFD")
+        return {"pid": pid, "role": binding.get("role"),
+                "backend_start": binding.get("backend_start"),
+                "cluster": binding.get("cluster"), "generation": binding.get("generation"),
+                "proc_start": binding["proc_start"], "namespace": binding["namespace"],
+                "exited": True, "production_admission": "HOLD"}
+    require(binding.get("owner") == os.getpid() and binding.get("closed") is False
+            and type(binding.get("pidfd")) is int, "R4G_R12_PIDFD")
+    require(current_pid_namespace() == binding["namespace"], "R4G_R12_PID_NAMESPACE")
+    import select
+    poller = select.poll()
+    try:
+        poller.register(binding["pidfd"], select.POLLIN)
+    except Exception:
+        require(False, "R4G_R12_PIDFD")
+    while True:
+        left = guard()
+        require(type(left) in (int, float) and left > 0, "R4G_R12_PIDFD")
+        ready = poller.poll(max(1, int(min(left, 0.05) * 1000)))
+        if ready:
+            events = ready[0][1]
+            require(events & select.POLLIN and not (events & (select.POLLERR | select.POLLNVAL)),
+                    "R4G_R12_PIDFD")
+            break
+    gone = True
+    try:
+        live = proc_backend_facts(pid, expected_ns=binding["namespace"])
+        gone = live["start"] != binding["proc_start"]
+    except Exception:
+        gone = True
+    require(gone, "R4G_R12_SESSION_UNREAPED")
+    try:
+        os.close(binding["pidfd"])
+    except OSError:
+        require(False, "R4G_R12_SESSION_CLOSE")
+    binding["closed"] = True
+    binding["pidfd"] = None
+    receipt = {"pid": pid, "role": binding.get("role"),
+               "backend_start": binding.get("backend_start"),
+               "cluster": binding.get("cluster"), "generation": binding.get("generation"),
+               "proc_start": binding["proc_start"], "namespace": binding["namespace"],
+               "exited": True, "production_admission": "HOLD"}
+    pending = SESSION_CLOSURES.get()
+    if pending is None:
+        pending = []
+        SESSION_CLOSURES.set(pending)
+    if receipt["pid"] not in {item.get("pid") for item in pending}:
+        pending.append(dict(receipt))
+    if SESSION_FINAL.get() is not None:
+        if receipt["pid"] not in {item.get("pid") for item in SESSION_FINAL.get()["closures"]}:
+            record_session_closure(receipt)
+    return receipt
+
+
+def release_kernel_backends():
+    kernel = SESSION_KERNEL.get()
+    if kernel is None:
+        return
+    errors = []
+    for binding in kernel.values():
+        fd = binding.get("pidfd")
+        if type(fd) is int and binding.get("closed") is not True:
+            try:
+                os.close(fd)
+            except OSError:
+                errors.append(binding.get("pid"))
+            binding["closed"] = True
+            binding["pidfd"] = None
+    SESSION_KERNEL.set(None)
+    require(not errors, "R4G_R12_SESSION_CLOSE")
 
 
 def observe_owned_sessions(admin, manifest, review, pids, guard, *, final=False):
@@ -920,9 +1202,10 @@ class LabHandle:
         try:
             if admin is None:
                 from .md08_f5n_r4g_completion import window
-                from .md08_f5n_r4g_coordinator import _connect_ro
+                from .md08_f5n_r4g_coordinator import acquire_owned_ro
                 wall, mono = window()
-                observer, seen = _connect_ro(self.machine.manifest, mono, wall)
+                observer, seen = acquire_owned_ro(
+                    self.machine.manifest, self.machine.review, mono, wall, "residual_observer")
                 require(seen["cluster"] == self._admin_seen["cluster"]
                         and seen["generation"] == self._admin_seen["generation"],
                         "R4G_R12_SESSION_IDENTITY")
@@ -936,22 +1219,29 @@ class LabHandle:
             result = absent is True
         finally:
             if observer is not None:
-                observer.close()
+                from .md08_f5n_r4g_coordinator import close_owned_ro
+                close_owned_ro(observer, closed_observer_pid, self.machine.scope_guard)
         if closed_observer_pid is not None:
             confirm = None
+            confirm_pid = None
             try:
                 from .md08_f5n_r4g_completion import window
-                from .md08_f5n_r4g_coordinator import _connect_ro
+                from .md08_f5n_r4g_coordinator import acquire_owned_ro, close_owned_ro
                 wall, mono = window()
-                confirm, seen2 = _connect_ro(self.machine.manifest, mono, wall)
-                require(seen2["pid"] != closed_observer_pid, "R4G_R12_SESSION_SELF")
+                confirm, seen2 = acquire_owned_ro(
+                    self.machine.manifest, self.machine.review, mono, wall, "residual_confirm")
+                confirm_pid = seen2["pid"]
+                require(confirm_pid != closed_observer_pid, "R4G_R12_SESSION_SELF")
                 gone, _, _ = observe_owned_sessions(
                     confirm, self.machine.manifest, self.machine.review, [closed_observer_pid],
                     self.machine.scope_guard, final=self._closed)
                 require(gone is True, "R4G_R12_SESSION_UNREAPED")
+                close_owned_ro(confirm, confirm_pid, self.machine.scope_guard)
+                confirm = None
             finally:
                 if confirm is not None:
-                    confirm.close()
+                    from .md08_f5n_r4g_coordinator import close_owned_ro
+                    close_owned_ro(confirm, confirm_pid, self.machine.scope_guard)
         return result
 
     def finalize(self, outcome):

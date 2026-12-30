@@ -44,35 +44,101 @@ def _exists(path):
     return os.path.lexists(path)
 
 
+def _connect_intent(manifest, role):
+    ledger = v.ROOT / ("observer-ledgers-" + manifest["run"])
+    require(ledger.is_dir(), "R4G_R12_SESSION_UNKNOWN")
+    seq = 0
+    while True:
+        path = ledger / ("connect-intent-" + role + "-" + str(seq) + ".json")
+        if not os.path.lexists(path):
+            break
+        seq += 1
+        require(seq < 64, "R4G_R12_SESSION_UNKNOWN")
+    ops.once(path, encode({"run": manifest["run"], "role": role, "owner": os.getpid(),
+                           "production_admission": "HOLD"}))
+    return path
+
+
+def acquire_owned_ro(manifest, review, end, wall_end, role, *, expected_ns=None):
+    """Intent, RO connect, PG identity, same-namespace /proc bind, pidfd."""
+    from .md08_f5n_r4g_machine import bind_kernel_backend
+    _connect_intent(manifest, role)
+    raw, seen = _connect_ro(manifest, end, wall_end)
+    try:
+        row = raw.execute(check.PEER_SQL, (seen["pid"],)).fetchone()
+        require(type(row) is tuple and len(row) == 4 and type(row[0]) in (int, float),
+                "R4G_R12_SESSION_UNKNOWN")
+        require(seen["cluster"] == manifest["cluster"], "R4G_R12_SESSION_IDENTITY")
+        if review is not None:
+            require(seen["generation"] == review["sql_generation"], "R4G_R12_SESSION_IDENTITY")
+        record = {"role": role, "pid": seen["pid"], "backend_start": float(row[0]),
+                  "cluster": seen["cluster"], "generation": seen["generation"],
+                  "owner_process": os.getpid()}
+        bind_kernel_backend(record, expected_ns=expected_ns)
+    except Exception:
+        try:
+            raw.close()
+        except Exception:
+            require(False, "R4G_R12_SESSION_CLOSE")
+        raise
+    return raw, seen
+
+
+def close_owned_ro(conn, pid, guard):
+    from .md08_f5n_r4g_machine import wait_kernel_backend
+    require(conn is not None, "R4G_R12_SESSION_UNKNOWN")
+    try:
+        conn.close()
+    except Exception:
+        require(False, "R4G_R12_SESSION_CLOSE")
+    return wait_kernel_backend(pid, guard)
+
+
 def parent_final_sessions(manifest, review, run_dir, wall_end, mono_end):
-    """Independent parent confirmation after every owned role has exited."""
-    from .md08_f5n_r4g_machine import load_session_inventory, observe_owned_sessions
+    """Independent parent confirmation after every owned role has exited.
+
+    Owned backends are proven exited by the pidfds bound at acquire. The first
+    observer confirms PG absence; a second observer confirms the first. The
+    last observer's own exit is proven by its pidfd, never by reconnect.
+    """
+    from .md08_f5n_r4g_machine import (load_session_inventory, observe_owned_sessions,
+                                       wait_kernel_backend)
     require(run_dir == v.ROOT / ("run-" + manifest["run"]), "R4G_R12_RUN")
     _inventory, pids = load_session_inventory(manifest)
+    guard = lambda: check._remaining(mono_end, wall_end)
+    for pid in pids:
+        wait_kernel_backend(pid, guard)
     observer = None
     confirm = None
+    observer_pid = confirm_pid = None
     try:
-        observer, seen = _connect_ro(manifest, mono_end, wall_end)
-        absent, _, _catalog = observe_owned_sessions(
-            observer, manifest, review, pids, lambda: check._remaining(mono_end, wall_end),
-            final=True)
-        require(absent is True, "R4G_R12_SESSION_UNREAPED")
-        observer.close()
+        observer, seen = acquire_owned_ro(manifest, review, mono_end, wall_end, "final_observer")
         observer_pid = seen["pid"]
+        absent, _, _catalog = observe_owned_sessions(
+            observer, manifest, review, pids, guard, final=True)
+        require(absent is True, "R4G_R12_SESSION_UNREAPED")
+        close_owned_ro(observer, observer_pid, guard)
         observer = None
-        confirm, seen2 = _connect_ro(manifest, mono_end, wall_end)
-        require(seen2["pid"] != observer_pid, "R4G_R12_SESSION_SELF")
+        confirm, seen2 = acquire_owned_ro(manifest, review, mono_end, wall_end, "final_confirm")
+        confirm_pid = seen2["pid"]
+        require(confirm_pid != observer_pid, "R4G_R12_SESSION_SELF")
         gone, _, _ = observe_owned_sessions(
-            confirm, manifest, review, [observer_pid],
-            lambda: check._remaining(mono_end, wall_end), final=True)
+            confirm, manifest, review, [observer_pid], guard, final=True)
         require(gone is True, "R4G_R12_SESSION_UNREAPED")
+        close_owned_ro(confirm, confirm_pid, guard)
+        confirm = None
     finally:
-        for conn in (observer, confirm):
+        for conn, pid in ((observer, observer_pid), (confirm, confirm_pid)):
             if conn is not None:
                 try:
                     conn.close()
                 except Exception:
                     require(False, "R4G_R12_SESSION_UNKNOWN")
+                if type(pid) is int:
+                    try:
+                        wait_kernel_backend(pid, guard)
+                    except Exception:
+                        require(False, "R4G_R12_SESSION_UNREAPED")
 
 
 def require_external_provision(manifest):
@@ -321,6 +387,8 @@ def _register_slot(msg, pid, ipc, *, expect_role):
     record = observe_backend_session(observer, manifest, review, msg["backend_pid"],
                                      raw_parent_guard, role=expect_role, owner_process=pid)
     append_owned_slot(manifest, record)
+    from .md08_f5n_r4g_machine import bind_kernel_backend
+    bind_kernel_backend(record)
     _ack_nested(ipc, {"session_ack": msg["backend_pid"], "role": expect_role, "pid": pid})
 
 
@@ -334,8 +402,9 @@ def _close_slot(msg, pid, ipc, *, expect_role):
     review = None if state is None else state.get("review")
     require(observer is not None and manifest is not None and review is not None,
             "R4G_R12_SESSION_UNKNOWN")
-    from .md08_f5n_r4g_machine import observe_backend_absent
+    from .md08_f5n_r4g_machine import observe_backend_absent, wait_kernel_backend
     observe_backend_absent(observer, manifest, review, msg["backend_pid"], raw_parent_guard)
+    wait_kernel_backend(msg["backend_pid"], raw_parent_guard)
     _ack_nested(ipc, {"session_close_ack": msg["backend_pid"], "role": expect_role, "pid": pid})
 
 
@@ -628,8 +697,8 @@ def _checker_main(channel, manifest, end, wall_end):
                                            ready_msg["bound"], ready_msg["runner"])
         # One observer backend lives for the whole checker so every ledger
         # receipt shares the same monitor_pid and that backend predates work.
-        db, observer_seen = _connect_ro(manifest, end, wall_end)
-        checker_db, checker_seen = _connect_ro(manifest, end, wall_end)
+        db, observer_seen = acquire_owned_ro(manifest, review, end, wall_end, "checker_observer")
+        checker_db, checker_seen = acquire_owned_ro(manifest, review, end, wall_end, "checker_admin")
         require(checker_seen["pid"] != observer_seen["pid"], "R4G_R12_SESSION_ALIAS")
         d._send(channel, {"sessions": True, "observer": observer_seen["pid"],
                           "checker": checker_seen["pid"], "process": os.getpid()},
@@ -695,7 +764,7 @@ def _checker_main(channel, manifest, end, wall_end):
                 sequence += 1
                 ledger = Ledger(ledger_root / ("r4g-" + manifest["run"] + "-sessions-" + str(sequence)),
                                 manifest["run"], manifest["cluster"], phase, "phase")
-                work, _ = _connect_ro(manifest, end, wall_end)
+                work, work_seen = acquire_owned_ro(manifest, review, end, wall_end, "checker_work")
                 try:
                     loaded = lab.loaded_metadata(work)
                     ledger.intent("admin")
@@ -710,7 +779,7 @@ def _checker_main(channel, manifest, end, wall_end):
                     peer_obs = _peer_observation_from_inspect(work, review, loaded, relay, comparison,
                                                               started, left)
                 finally:
-                    work.close()
+                    close_owned_ro(work, work_seen["pid"], left)
                 _finish_ledger(ledger, db, review, left)
                 proof = {"purpose": n.PURPOSE, "review_sha": manifest["run"],
                          "phase": phase,
@@ -746,7 +815,7 @@ def _checker_main(channel, manifest, end, wall_end):
                     sequence += 1
                     ledger = Ledger(ledger_root / ("r4g-" + manifest["run"] + "-sessions-" + str(sequence)),
                                     manifest["run"], manifest["cluster"], phase, "catalog")
-                work, _ = _connect_ro(manifest, end, wall_end)
+                work, work_seen = acquire_owned_ro(manifest, review, end, wall_end, "checker_catalog")
                 try:
                     if ledger is not None:
                         ledger.intent("admin")
@@ -757,7 +826,7 @@ def _checker_main(channel, manifest, end, wall_end):
                     receipt = check.catalog_receipt(request, observation, observed, observed_mono)
                     check.verify_catalog_receipt(receipt, request, review)
                 finally:
-                    work.close()
+                    close_owned_ro(work, work_seen["pid"], left)
                 if ledger is not None:
                     _finish_ledger(ledger, db, review, left)
                 raw = encode(receipt)
@@ -779,10 +848,14 @@ def _checker_main(channel, manifest, end, wall_end):
                 sock.close()
             except Exception:
                 cleanup.append("SOCKET_CLOSE_UNKNOWN")
-        for conn in (db, checker_db):
+        for conn, seen in ((db, locals().get("observer_seen")),
+                           (checker_db, locals().get("checker_seen"))):
             if conn is not None and not conn.closed:
                 try:
-                    conn.close()
+                    if type(seen) is dict and type(seen.get("pid")) is int:
+                        close_owned_ro(conn, seen["pid"], lambda: check._remaining(end, wall_end))
+                    else:
+                        conn.close()
                 except Exception:
                     cleanup.append("DB_CLOSE_UNKNOWN")
         if listener is not None:
@@ -803,6 +876,7 @@ def _checker_main(channel, manifest, end, wall_end):
 
 def _witness_main(channel, manifest, end, wall_end):
     db = None
+    seen = None
     listener = None
     owned = None
     owner_pid = os.getpid()
@@ -811,7 +885,7 @@ def _witness_main(channel, manifest, end, wall_end):
     cleanup = []
     try:
         listener, owned = _bind_unix(path)
-        db, seen = _connect_ro(manifest, end, wall_end)
+        db, seen = acquire_owned_ro(manifest, None, end, wall_end, "witness")
         born = check._query(db, check.MONITOR_SQL, lambda: check._remaining(end, wall_end))[0]
         d._send(channel, {"backend_pid": seen["pid"], "born": born, "process": process_identity(os.getpid()),
                           "ready": True},
@@ -820,13 +894,17 @@ def _witness_main(channel, manifest, end, wall_end):
         require(type(msg) is dict and msg.get("handoff") is True and type(msg.get("review")) is dict,
                 "R4G_R12_WITNESS_HANDOFF")
         sup.serve_witness(manifest, msg["review"], listener, db, end, wall_end)
+        close_owned_ro(db, seen["pid"], lambda: check._remaining(end, wall_end))
         db = None
     except BaseException as exc:
         primary = exc
     finally:
         if db is not None and not db.closed:
             try:
-                db.close()
+                if type(seen) is dict and type(seen.get("pid")) is int:
+                    close_owned_ro(db, seen["pid"], lambda: check._remaining(end, wall_end))
+                else:
+                    db.close()
             except Exception:
                 cleanup.append("DB_CLOSE_UNKNOWN")
         if listener is not None:
@@ -847,10 +925,11 @@ def _witness_main(channel, manifest, end, wall_end):
 
 def _monitor_worker_boot(channel, manifest, end, wall_end):
     db = None
+    seen = None
     runner = None
     result = None
     try:
-        db, seen = _connect_ro(manifest, end, wall_end)
+        db, seen = acquire_owned_ro(manifest, None, end, wall_end, "monitor")
         born = check._query(db, check.MONITOR_SQL, lambda: check._remaining(end, wall_end))[0]
         d._send(channel, {"backend_pid": seen["pid"], "born": born},
                 lambda: check._remaining(end, wall_end))
@@ -861,11 +940,20 @@ def _monitor_worker_boot(channel, manifest, end, wall_end):
         runner = socket.socket(fileno=fds[0])
         result = socket.socket(fileno=fds[1])
         sup.monitor_worker(manifest, msg["review"], runner, result, db, end, wall_end)
+        close_owned_ro(db, seen["pid"], lambda: check._remaining(end, wall_end))
         db = None
         runner = None
         result = None
     finally:
-        for sock in (runner, result, db):
+        if db is not None and not getattr(db, "closed", False):
+            try:
+                if type(seen) is dict and type(seen.get("pid")) is int:
+                    close_owned_ro(db, seen["pid"], lambda: check._remaining(end, wall_end))
+                else:
+                    db.close()
+            except Exception:
+                pass
+        for sock in (runner, result):
             if sock is not None and not getattr(sock, "closed", False):
                 try:
                     sock.close()
@@ -1027,6 +1115,7 @@ def parent_run(value, raw, pin, facts, run_dir):
     supervision = None
     review = document = bound = None
     session_observer = None
+    session_observer_pid = None
     handoff_bind = None
     final_wall, final_mono = wall_end, mono_end
     try:
@@ -1068,27 +1157,37 @@ def parent_run(value, raw, pin, facts, run_dir):
             require(snapshot.observation_written_at.isoformat() == document["md06_observation"],
                     "R4G_R12_REFRESH_LIVE")
             from .md08_f5n_r4g_machine import (begin_session_registry, observe_backend_session,
-                                               register_observed_session, seal_session_inventory)
+                                               register_observed_session, seal_session_inventory,
+                                               bind_kernel_backend)
             begin_session_registry(value, review)
             PARENT_SUPERVISION.get()["review"] = review
             peer_admin = None
+            peer_pid = None
+            expected_ns = None if not facts else facts[0].get("pid")
             with lab.local_admin(value, raw, pin, facts, mono_end - d.REAP_SECONDS,
                                  wall_end - d.REAP_SECONDS) as (admin, admin_seen, aguard, _):
                 PARENT_SUPERVISION.get()["session_admin"] = admin
-                register_observed_session(observe_backend_session(
+                parent_admin_record = observe_backend_session(
                     admin, value, review, admin_seen["pid"], aguard, role="parent_admin",
-                    owner_process=os.getpid()))
-                peer_admin, peer_seen = _connect_ro(value, mono_end - d.REAP_SECONDS,
-                                                    wall_end - d.REAP_SECONDS)
-                register_observed_session(observe_backend_session(
+                    owner_process=os.getpid())
+                register_observed_session(parent_admin_record)
+                bind_kernel_backend(parent_admin_record, expected_ns=expected_ns)
+                peer_admin, peer_seen = acquire_owned_ro(
+                    value, review, mono_end - d.REAP_SECONDS, wall_end - d.REAP_SECONDS,
+                    "peer", expected_ns=expected_ns)
+                peer_pid = peer_seen["pid"]
+                peer_record = observe_backend_session(
                     admin, value, review, peer_seen["pid"], aguard, role="peer",
-                    owner_process=os.getpid()))
+                    owner_process=os.getpid())
+                register_observed_session(peer_record)
                 for role, info, owner in (
                         ("monitor", monitor_info, manager.children["monitor"].pid),
                         ("witness", witness_info, manager.children["witness"].pid)):
-                    register_observed_session(observe_backend_session(
+                    record = observe_backend_session(
                         admin, value, review, info["backend_pid"], aguard, role=role,
-                        owner_process=owner))
+                        owner_process=owner)
+                    register_observed_session(record)
+                    bind_kernel_backend(record, expected_ns=expected_ns)
                 _publish_owner_peer(value, process_identity(manager.children["runner"].pid), admin, aguard)
                 _publish_peer_reviews(value, review, process_identity(checker.pid))
                 handoff.publish(value, review, document, initial, manager.children,
@@ -1106,12 +1205,16 @@ def parent_run(value, raw, pin, facts, run_dir):
                         and type(checker_sessions.get("checker")) is int
                         and checker_sessions.get("process") == checker.pid,
                         "R4G_R12_CHECKER_SESSIONS")
-                register_observed_session(observe_backend_session(
+                checker_record = observe_backend_session(
                     admin, value, review, checker_sessions["checker"], aguard, role="checker",
-                    owner_process=checker.pid))
-                register_observed_session(observe_backend_session(
+                    owner_process=checker.pid)
+                register_observed_session(checker_record)
+                bind_kernel_backend(checker_record, expected_ns=expected_ns)
+                observer_record = observe_backend_session(
                     admin, value, review, checker_sessions["observer"], aguard, role="observer",
-                    owner_process=checker.pid))
+                    owner_process=checker.pid)
+                register_observed_session(observer_record)
+                bind_kernel_backend(observer_record, expected_ns=expected_ns)
                 for role in ("witness", "monitor"):
                     supervised_send(manager._channels[role], {"handoff": True, "review": review}, guard)
                 supervised_send(runner_ch, {"handoff": True, "review": review, "document": document,
@@ -1121,9 +1224,11 @@ def parent_run(value, raw, pin, facts, run_dir):
                         and type(runner_sessions.get("admin")) is int
                         and runner_sessions.get("process") == manager.children["runner"].pid,
                         "R4G_R12_RUNNER_SESSIONS")
-                register_observed_session(observe_backend_session(
+                admin_record = observe_backend_session(
                     admin, value, review, runner_sessions["admin"], aguard, role="admin",
-                    owner_process=manager.children["runner"].pid))
+                    owner_process=manager.children["runner"].pid)
+                register_observed_session(admin_record)
+                bind_kernel_backend(admin_record, expected_ns=expected_ns)
                 seal_session_inventory(value)
                 from .md08_f5n_r4g_machine import SESSION_SEAL
                 sealed_pin = SESSION_SEAL.get()
@@ -1132,13 +1237,15 @@ def parent_run(value, raw, pin, facts, run_dir):
                 supervised_send(runner_ch, {"sealed": True, "digest": sealed_pin["digest"],
                                             "nonce": sealed_pin["nonce"]}, guard)
                 if peer_admin is not None:
-                    try:
-                        peer_admin.close()
-                    except Exception:
-                        require(False, "R4G_R12_SESSION_UNKNOWN")
+                    close_owned_ro(peer_admin, peer_pid, aguard)
                     peer_admin = None
-            session_observer, _ = _connect_ro(value, mono_end - d.REAP_SECONDS,
-                                              wall_end - d.REAP_SECONDS)
+            from .md08_f5n_r4g_machine import wait_kernel_backend
+            wait_kernel_backend(admin_seen["pid"], lambda: check._remaining(
+                mono_end - d.REAP_SECONDS, wall_end - d.REAP_SECONDS))
+            session_observer, session_seen = acquire_owned_ro(
+                value, review, mono_end - d.REAP_SECONDS, wall_end - d.REAP_SECONDS,
+                "session_observer", expected_ns=expected_ns)
+            session_observer_pid = session_seen["pid"]
             PARENT_SUPERVISION.get()["session_admin"] = session_observer
             PARENT_SUPERVISION.get()["checker_channel"] = checker_channel
             PARENT_SUPERVISION.get()["checker"] = checker
@@ -1176,7 +1283,8 @@ def parent_run(value, raw, pin, facts, run_dir):
     finally:
         if session_observer is not None:
             try:
-                session_observer.close()
+                close_owned_ro(session_observer, session_observer_pid,
+                               lambda: check._remaining(manager.mono_end, manager.wall_end))
             except Exception:
                 cleanup_errors.append("SESSION_CLOSE_UNKNOWN")
             session_observer = None
@@ -1187,6 +1295,19 @@ def parent_run(value, raw, pin, facts, run_dir):
             close_session_registry()
         except Exception:
             cleanup_errors.append("SESSION_REGISTRY_CLOSE_UNKNOWN")
+        if primary is not None:
+            try:
+                from .md08_f5n_r4g_machine import SESSION_KERNEL, wait_kernel_backend
+                kernel = SESSION_KERNEL.get() or {}
+                for pid, binding in list(kernel.items()):
+                    if binding.get("closed") is not True:
+                        try:
+                            wait_kernel_backend(pid, lambda: min(1.0, check._remaining(
+                                manager.mono_end, manager.wall_end)))
+                        except Exception:
+                            cleanup_errors.append("SESSION_PIDFD_UNKNOWN")
+            except Exception:
+                cleanup_errors.append("SESSION_PIDFD_UNKNOWN")
         if supervision is not None:
             PARENT_SUPERVISION.reset(supervision)
         if checker_channel is not None:
@@ -1211,9 +1332,12 @@ def parent_run(value, raw, pin, facts, run_dir):
         raise primary
     require(digest is not None and review is not None and document is not None and bound is not None
             and handoff_bind is not None, "R4G_R12_READBACK")
-    from .md08_f5n_r4g_machine import bind_session_handoff
+    from .md08_f5n_r4g_machine import (bind_session_handoff, publish_session_final,
+                                       SESSION_FINAL)
+    require(SESSION_FINAL.get() is not None, "R4G_R12_SESSION_UNKNOWN")
     bind_session_handoff(value, handoff_bind[0], handoff_bind[1])
     parent_final_sessions(value, review, run_dir, final_wall, final_mono)
+    publish_session_final(value)
     identity = v.RUN_LOCK.get()
     require(identity is not None, "R4G_R12_LOCK_IDENTITY")
     v.verify_run_lock(run_dir, identity)

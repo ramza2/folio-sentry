@@ -69,16 +69,30 @@ def local_admin(manifest, raw_manifest, manifest_pin, namespace_facts, end, wall
     import psycopg
     remaining=guard()
     require(remaining>=2,"R4G_LAB_CONNECT_WINDOW")
-    with psycopg.connect(host=str(v.SOCKET.parent),port=55432,user="folio",dbname="folio",
-        passfile="/dev/null",connect_timeout=min(3,int(remaining)),
-        autocommit=True,options=d.startup_options(guard,cap=initial)+
-        " -c default_transaction_read_only=on") as raw:
-        seen=identity(raw,manifest,guard)
-        require(raw.execute("SHOW transaction_read_only").fetchone()==
-                ("on",),"R4G_LAB_READONLY")
-        guard()
-        yield raw,seen,guard,initial
-        guard()
+    seen=None
+    try:
+        with psycopg.connect(host=str(v.SOCKET.parent),port=55432,user="folio",dbname="folio",
+            passfile="/dev/null",connect_timeout=min(3,int(remaining)),
+            autocommit=True,options=d.startup_options(guard,cap=initial)+
+            " -c default_transaction_read_only=on") as raw:
+            seen=identity(raw,manifest,guard)
+            require(raw.execute("SHOW transaction_read_only").fetchone()==
+                    ("on",),"R4G_LAB_READONLY")
+            from .md08_f5n_r4g_machine import bind_kernel_backend
+            row=raw.execute(check.PEER_SQL,(seen["pid"],)).fetchone()
+            require(type(row) is tuple and len(row)==4 and type(row[0]) in (int,float),
+                    "R4G_R12_SESSION_UNKNOWN")
+            bind_kernel_backend({"role":"parent_admin","pid":seen["pid"],
+                                 "backend_start":float(row[0]),"cluster":seen["cluster"],
+                                 "generation":seen["generation"],"owner_process":__import__("os").getpid()},
+                                expected_ns=None if not namespace_facts else namespace_facts[0].get("pid"))
+            guard()
+            yield raw,seen,guard,initial
+            guard()
+    finally:
+        if seen is not None:
+            from .md08_f5n_r4g_machine import wait_kernel_backend
+            wait_kernel_backend(seen["pid"],lambda:check._remaining(end,wall_end))
 
 
 def observe_commit(monitor, manifest, intent, *, expected_generation, guard):
@@ -136,16 +150,30 @@ def write_admin(manifest,raw_manifest,manifest_pin,namespace_facts,run_dir,end,w
     import psycopg
     remain=left()
     require(remain>=2,"R4G_LAB_CONNECT_WINDOW")
-    with psycopg.connect(host=str(v.SOCKET.parent),port=55432,user="folio",dbname="folio",
-        passfile="/dev/null",connect_timeout=min(3,int(remain)),autocommit=True,
-        options=d.startup_options(left,cap=initial)) as raw:
-        if on_connected is not None:on_connected(check._driver_pid(raw))
-        actual=identity(raw,manifest,guard)
-        require(raw.execute("SHOW transaction_read_only").fetchone()==("off",),
-                "R4G_LAB_WRITE_SCOPE")
-        guard()
-        yield d.SQLBoundary(raw,left,guard,initial_timeout=initial),actual
-        guard()
+    actual=None
+    try:
+        with psycopg.connect(host=str(v.SOCKET.parent),port=55432,user="folio",dbname="folio",
+            passfile="/dev/null",connect_timeout=min(3,int(remain)),autocommit=True,
+            options=d.startup_options(left,cap=initial)) as raw:
+            if on_connected is not None:on_connected(check._driver_pid(raw))
+            actual=identity(raw,manifest,guard)
+            require(raw.execute("SHOW transaction_read_only").fetchone()==("off",),
+                    "R4G_LAB_WRITE_SCOPE")
+            from .md08_f5n_r4g_machine import bind_kernel_backend
+            row=raw.execute(check.PEER_SQL,(actual["pid"],)).fetchone()
+            require(type(row) is tuple and len(row)==4 and type(row[0]) in (int,float),
+                    "R4G_R12_SESSION_UNKNOWN")
+            bind_kernel_backend({"role":"acl","pid":actual["pid"],
+                                 "backend_start":float(row[0]),"cluster":actual["cluster"],
+                                 "generation":actual["generation"],"owner_process":__import__("os").getpid()},
+                                expected_ns=None if not namespace_facts else namespace_facts[0].get("pid"))
+            guard()
+            yield d.SQLBoundary(raw,left,guard,initial_timeout=initial),actual
+            guard()
+    finally:
+        if actual is not None:
+            from .md08_f5n_r4g_machine import wait_kernel_backend
+            wait_kernel_backend(actual["pid"],left)
 
 
 class ACLProgram:

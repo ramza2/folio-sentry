@@ -547,3 +547,29 @@ publication before cleanup. This follow-up keeps the same candidate branch.
 Focused tests live in `test_md08f5n_r4gr12_r2b.py`. Live `parent_run`
 success/inverse/uncertain still HOLD without isolated PG17, uid-0 ROOT,
 and independent launch/owner/peer/MD06 originals.
+
+## R12-R3 D01/D02 final session authority and pidfd closure (candidate, gate OFF)
+
+Independent review of `dd86cc6` reproduced post-close inventory deletion
+acceptance and last-observer absence gaps. This intermediate candidate
+keeps `LAB_EXECUTION_READY` and `LIVE_ENABLED` false.
+
+1. After `seal_session_records`, the parent freezes `SESSION_FINAL` memory
+   authority: handoff digest/nonce/signature/inode, records digest/signature/
+   inode, expected ACL/peer slot set with inodes, and observed closure
+   receipts. FD close does not drop this authority. Load after close
+   requires the records seal and rejects missing, extra, replaced, or
+   same-content inode-replaced slots. Simultaneous deletion of every slot
+   and the records seal is HOLD. `_close_fd` no longer ignores `OSError`.
+2. Each acquired backend is cross-bound in the same PID namespace:
+   `pg_stat_activity`/`backend_start`/cluster/generation plus `/proc` pid
+   start/parent/namespace, then `pidfd_open`. Exit is observed with
+   `poll(POLLIN)` only. Signals are forbidden. Namespace mismatch or
+   uncertain pidfd ownership/exit is HOLD. The last independent observer
+   proves its own exit with the already-held pidfd and does not reconnect.
+3. Admin, monitor, checker, witness, ACL, peer, parent admin, session
+   observer, final observer and confirm connections write a connect intent
+   before acquire and wait the owned pidfd after close.
+
+Focused tests live in `test_md08f5n_r4gr12_r3.py`. Continuous three-scenario
+`run_validation` success remains a separate D03 HOLD on this Cloud VM.
