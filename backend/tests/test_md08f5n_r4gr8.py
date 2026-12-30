@@ -194,6 +194,7 @@ class CompletionPublication(TestCase):
                 if fault=="inode":
                     new=root/"other";once(new,b"capture");os.replace(new,root/"capture.json")
             with patch.object(archive.trace,"_read_complete_archive",side_effect=actual), \
+                 patch("app.md08_f5n_r4g_machine.require_live_session_originals",return_value={"run":RUN}), \
                  patch.object(archive,"verify_precompletion",return_value={"run":RUN}), \
                  patch.object(archive,"_combine",return_value={}), \
                  patch.object(archive.trace,"_audit_validation_records",return_value={"run":RUN}), \

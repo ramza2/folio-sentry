@@ -57,7 +57,7 @@ def identity(raw, manifest, guard):
 
 
 @contextmanager
-def local_admin(manifest, raw_manifest, manifest_pin, namespace_facts, end, wall_end):
+def local_admin(manifest, raw_manifest, manifest_pin, namespace_facts, end, wall_end, *, acquire_role="parent_admin"):
     """The reviewed fixed socket is the sole DB transport. No password lookup."""
     from . import md08_f5n_r4g_validation as v
     def guard():
@@ -69,6 +69,8 @@ def local_admin(manifest, raw_manifest, manifest_pin, namespace_facts, end, wall
     import psycopg
     remaining=guard()
     require(remaining>=2,"R4G_LAB_CONNECT_WINDOW")
+    from .md08_f5n_r4g_coordinator import reserve_before_connect
+    reserve_before_connect(manifest, acquire_role, end, wall_end)
     seen=None
     try:
         with psycopg.connect(host=str(v.SOCKET.parent),port=55432,user="folio",dbname="folio",
@@ -150,6 +152,8 @@ def write_admin(manifest,raw_manifest,manifest_pin,namespace_facts,run_dir,end,w
     import psycopg
     remain=left()
     require(remain>=2,"R4G_LAB_CONNECT_WINDOW")
+    from .md08_f5n_r4g_coordinator import reserve_before_connect
+    reserve_before_connect(manifest, "acl", end, wall_end)
     actual=None
     try:
         with psycopg.connect(host=str(v.SOCKET.parent),port=55432,user="folio",dbname="folio",
@@ -398,7 +402,7 @@ def build(run_dir,socket,value,clock):
         checker=connect_lab_checker(bound,mono,wall)
         monitor=BoundedMonitorClient.connect_lab(value,material["review"],mono,wall)
         owner_client=Client(value,material["review"],mono,wall)
-        admin_cm=local_admin(value,raw,pin,facts,mono,wall)
+        admin_cm=local_admin(value,raw,pin,facts,mono,wall,acquire_role="admin")
         admin,seen,_,_=admin_cm.__enter__()
         entered=True
         require(seen["generation"]==material["review"]["sql_generation"],"R4G_LAB_SQL_GENERATION")

@@ -565,14 +565,15 @@ def _register_slot(msg, pid, ipc, *, expect_role):
     if expect_role in ("acl", "peer"):
         require(msg.get("phase") in ("forward", "inverse"), "R4G_R12_NESTED_IPC")
         _require_connect_intent(manifest, expect_role, msg["phase"], msg["backend_pid"])
+        owner = msg["pid"] if expect_role == "acl" else pid
         record = observe_backend_session(observer, manifest, review, msg["backend_pid"],
-                                         raw_parent_guard, role=expect_role, owner_process=pid)
+                                         raw_parent_guard, role=expect_role, owner_process=owner)
         append_owned_slot(manifest, record)
         binding = bind_kernel_backend(record)
         from .md08_f5n_r4g_machine import registry_active, SESSION_ACQUIRED
         if registry_active(manifest["run"]):
             intent_role = "acl" if expect_role == "acl" else msg.get("acquire_role", "peer")
-            intent = _match_acquire_intent(manifest, intent_role, pid)
+            intent = _match_acquire_intent(manifest, intent_role, owner)
             store = SESSION_ACQUIRED.get()
             if store is None or msg["backend_pid"] not in store["items"]:
                 record_parent_acquisition(manifest, record, binding, intent=intent, source="ipc")
@@ -603,12 +604,56 @@ def _close_slot(msg, pid, ipc, *, expect_role):
     _ack_nested(ipc, {"session_close_ack": msg["backend_pid"], "role": expect_role, "pid": pid})
 
 
-def _peer_pid(sock):
+def _socket_peercred_pid(sock):
     import struct
     creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
     pid, _uid, _gid = struct.unpack("3i", creds)
     require(type(pid) is int and pid > 0, "R4G_R12_SESSION_UNKNOWN")
     return pid
+
+
+def _owned_channel_child(sock):
+    """Socketpair SO_PEERCRED can report the pre-fork creator. Bind the live child."""
+    state = PARENT_SUPERVISION.get()
+    require(state is not None, "R4G_R12_SESSION_UNKNOWN")
+    owned = None
+    checker_channel = state.get("checker_channel")
+    checker = state.get("checker")
+    if checker_channel is not None and sock is checker_channel and checker is not None:
+        owned = checker.pid
+    runner_channel = state.get("runner_channel")
+    child = state.get("child")
+    if owned is None and runner_channel is not None and sock is runner_channel and child is not None:
+        owned = child.pid
+    manager = state.get("manager")
+    if owned is None and manager is not None:
+        for role, channel in getattr(manager, "_channels", {}).items():
+            if channel is sock:
+                owned = manager.children[role].pid
+                break
+        if owned is None and child is not None and getattr(child, "ipc", None) is sock:
+            owned = child.pid
+    require(type(owned) is int and owned > 0, "R4G_R12_SESSION_UNKNOWN")
+    identity = process_identity(owned)
+    require(identity["pid"] == owned, "R4G_R12_SESSION_UNKNOWN")
+    peercred = _socket_peercred_pid(sock)
+    require(peercred in (owned, os.getpid(), state.get("parent_pid")),
+            "R4G_R12_SESSION_UNKNOWN")
+    return owned
+
+
+def _confirm_reserve_owner(sock, msg, *, channel_pid=None):
+    owned = channel_pid if channel_pid is not None else _owned_channel_child(sock)
+    require(process_identity(owned)["pid"] == owned, "R4G_R12_SESSION_UNKNOWN")
+    claimed = msg["pid"]
+    if msg["role"] in FORWARDED_OWNER_ROLES:
+        from .md08_f5n_r4g_machine import proc_backend_facts
+        facts = proc_backend_facts(claimed)
+        require(claimed == owned or facts["parent"] == owned, "R4G_R12_SESSION_UNKNOWN")
+        require(process_identity(claimed)["pid"] == claimed, "R4G_R12_SESSION_UNKNOWN")
+        return claimed
+    require(claimed == owned, "R4G_R12_SESSION_UNKNOWN")
+    return owned
 
 
 def _reserve_frame(msg):
@@ -642,7 +687,9 @@ def _forward_nested_ipc(ipc, pid, guard):
     from .md08_f5n_independent import _DEADLINE_UPDATE, _PHASE_UPDATE
     state = PARENT_SUPERVISION.get()
     msg = _bounded_nested_recv(ipc, guard if guard is not None else raw_parent_guard)
-    require(type(msg) is dict and msg.get("pid") == pid, "R4G_R12_NESTED_IPC")
+    require(type(msg) is dict and (msg.get("pid") == pid or (
+        msg.get("role") == "acl" and type(msg.get("pid")) is int and msg["pid"] > 0)),
+            "R4G_R12_NESTED_IPC")
     if state is not None:
         seen = state.setdefault("frames", [])
         marker = encode(msg)
@@ -676,8 +723,9 @@ def _forward_nested_ipc(ipc, pid, guard):
         _close_slot(msg, pid, ipc, expect_role=role)
         return
     if _reserve_frame(msg):
-        require(msg["pid"] == pid, "R4G_R12_NESTED_IPC")
-        _handle_reserve(ipc, msg, pid)
+        require(process_identity(pid)["pid"] == pid, "R4G_R12_NESTED_IPC")
+        owner = _confirm_reserve_owner(ipc, msg, channel_pid=pid)
+        _handle_reserve(ipc, msg, owner)
         return
     require(False, "R4G_R12_NESTED_IPC")
 
@@ -692,9 +740,13 @@ def _forward_checker_ipc(channel, pid):
         require(marker not in seen, "R4G_R12_NESTED_DUPLICATE")
         seen.append(marker)
         require(state.get("closed") is not True, "R4G_R12_NESTED_LATE")
-    if set(msg) == {"session", "role", "backend_pid", "pid", "phase"}:
+    if set(msg) in ({"session", "role", "backend_pid", "pid", "phase"},
+                    {"session", "role", "backend_pid", "pid", "phase", "acquire_role"}):
         role = msg.get("role")
         require(role in ("peer",) + CHECKER_IPC_ACQUIRE, "R4G_R12_NESTED_IPC")
+        if "acquire_role" in msg:
+            require(msg.get("acquire_role") in ("peer", "backend", "md06", "backup", "relay", "comparison"),
+                    "R4G_R12_NESTED_IPC")
         _register_slot(msg, pid, channel, expect_role=role)
         return
     if set(msg) == {"session_close", "role", "backend_pid", "pid"}:
@@ -703,8 +755,9 @@ def _forward_checker_ipc(channel, pid):
         _close_slot(msg, pid, channel, expect_role=role)
         return
     if _reserve_frame(msg):
-        require(msg["pid"] == pid, "R4G_R12_NESTED_IPC")
-        _handle_reserve(channel, msg, pid)
+        require(process_identity(pid)["pid"] == pid, "R4G_R12_NESTED_IPC")
+        owner = _confirm_reserve_owner(channel, msg, channel_pid=pid)
+        _handle_reserve(channel, msg, owner)
         return
     require(False, "R4G_R12_NESTED_IPC")
 
@@ -755,10 +808,7 @@ def _supervised_recv_frame(sock):
         raw_parent_guard()
         sock.settimeout(None)
         if _reserve_frame(value):
-            peer = _peer_pid(sock)
-            owner = value["pid"] if value["role"] in FORWARDED_OWNER_ROLES else peer
-            if value["role"] not in FORWARDED_OWNER_ROLES:
-                require(value["pid"] == peer, "R4G_R12_SESSION_UNKNOWN")
+            owner = _confirm_reserve_owner(sock, value)
             _handle_reserve(sock, value, owner)
             continue
         return value
@@ -1305,12 +1355,14 @@ def _monitor_main(channel, manifest, end, wall_end):
 
 def _runner_main(channel, value, raw, pin, facts, run_dir):
     token = RUNNER_CHANNEL.set(channel)
+    acquire = ACQUIRE_CHANNEL.set(channel)
     try:
         from .md08_f5n_r4g_lifetime import owned
         with owned() as lifetime:
             digest = v._worker_owned(value, raw, pin, facts, run_dir, lifetime)
         d._send(channel, {"digest": digest}, lambda: 5)
     finally:
+        ACQUIRE_CHANNEL.reset(acquire)
         RUNNER_CHANNEL.reset(token)
 
 
@@ -1416,6 +1468,7 @@ def parent_run(value, raw, pin, facts, run_dir):
             def guard():
                 return parent_guard()
             supervision = PARENT_SUPERVISION.set({"manager": manager, "child": launched,
+                                                  "runner_channel": runner_ch,
                                                   "guard": guard, "raw": manager.guard,
                                                   "scope": None, "pumping": False,
                                                   "frames": [], "closed": False,
@@ -1454,7 +1507,13 @@ def parent_run(value, raw, pin, facts, run_dir):
                     admin, value, review, admin_seen["pid"], aguard, role="parent_admin",
                     owner_process=os.getpid())
                 register_observed_session(parent_admin_record)
-                bind_kernel_backend(parent_admin_record, expected_ns=expected_ns)
+                parent_admin_binding = bind_kernel_backend(parent_admin_record, expected_ns=expected_ns)
+                from .md08_f5n_r4g_machine import record_parent_acquisition, registry_active
+                if registry_active(value["run"]):
+                    record_parent_acquisition(
+                        value, parent_admin_record, parent_admin_binding,
+                        intent=_match_acquire_intent(value, "parent_admin", os.getpid()),
+                        source="parent")
                 peer_admin, peer_seen = acquire_owned_ro(
                     value, review, mono_end - d.REAP_SECONDS, wall_end - d.REAP_SECONDS,
                     "peer", expected_ns=expected_ns)
@@ -1523,7 +1582,12 @@ def parent_run(value, raw, pin, facts, run_dir):
                     admin, value, review, runner_sessions["admin"], aguard, role="admin",
                     owner_process=manager.children["runner"].pid)
                 register_observed_session(admin_record)
-                bind_kernel_backend(admin_record, expected_ns=expected_ns)
+                admin_binding = bind_kernel_backend(admin_record, expected_ns=expected_ns)
+                if registry_active(value["run"]):
+                    record_parent_acquisition(
+                        value, admin_record, admin_binding,
+                        intent=_match_acquire_intent(value, "admin", manager.children["runner"].pid),
+                        source="observe")
                 seal_session_inventory(value)
                 from .md08_f5n_r4g_machine import SESSION_SEAL
                 sealed_pin = SESSION_SEAL.get()
@@ -1650,7 +1714,12 @@ def parent_run(value, raw, pin, facts, run_dir):
     complete = encode({"purpose": v.PURPOSE, "run": value["run"],
                        "capture_sha": digest, "production_admission": "HOLD"})
     from .md08_f5n_r4g_archive import verify_precompletion
+    from .md08_f5n_r4g_machine import require_live_session_originals
     final_left = lambda: check._remaining(final_mono, final_wall)
+    require_live_session_originals(value["run"], {
+        "session-final.json": ops.read(observer / "session-final.json", limit=65536),
+        "session-originals.json": ops.read(observer / "session-originals.json", limit=65536),
+    })
     verify_precompletion(value["run"], run_dir, complete, review, document, bound, final_left)
     v.verify_run_lock(run_dir, identity)
     load_session_inventory(value)

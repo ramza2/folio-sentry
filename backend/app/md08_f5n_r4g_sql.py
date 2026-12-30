@@ -96,12 +96,15 @@ def report_nested_close(role, backend_pid):
 CHECKER_PARENT = __import__("contextvars").ContextVar("r4g_r12_checker_parent", default=None)
 
 
-def report_checker_session(role, backend_pid, *, phase):
+def report_checker_session(role, backend_pid, *, phase, acquire_role=None):
     sock = CHECKER_PARENT.get()
     if sock is None:
         return
-    d._send(sock, {"session": role, "role": role, "backend_pid": backend_pid,
-                   "pid": os.getpid(), "phase": phase}, _nested_left)
+    frame = {"session": role, "role": role, "backend_pid": backend_pid,
+             "pid": os.getpid(), "phase": phase}
+    if acquire_role is not None:
+        frame["acquire_role"] = acquire_role
+    d._send(sock, frame, _nested_left)
     ack = d._recv(sock, _nested_left)
     tx.require(ack == {"session_ack": backend_pid, "role": role, "pid": os.getpid()},
                "R4G_R12_SESSION_ACK")
@@ -373,6 +376,13 @@ def owned_acl_session(machine,phase,monitor):
     def child(channel):
         def connected(pid):
             ops.once(pid_path,encode({"run":machine.review_sha,"phase":phase,"pid":pid,"production_admission":"HOLD"}))
+        from .md08_f5n_r4g_coordinator import ACQUIRE_CHANNEL
+        token = ACQUIRE_CHANNEL.set(channel)
+        try:
+            _serve_acl(channel, connected)
+        finally:
+            ACQUIRE_CHANNEL.reset(token)
+    def _serve_acl(channel, connected):
         with lab.write_admin(machine.manifest,machine.raw_manifest,machine.manifest_pin,
              machine.namespace_facts,root,ends[1],ends[0],on_connected=connected) as (db,seen):
             from . import md08_f5n_r4g_fault as fault
@@ -382,6 +392,22 @@ def owned_acl_session(machine,phase,monitor):
                 verify_commit=lambda conn,program,guard:precommit(conn,phase,program,root,
                     machine.review,machine.review_sha,guard,machine.config_seal),record_fault=record_fault)
     channel,process=launch(child)
+    from .md08_f5n_r4g_machine import registry_active
+    run = machine.manifest.get("run") if type(machine.manifest) is dict else None
+    if type(run) is str and registry_active(run):
+        left = machine.require_budget
+        msg = d._recv(channel, left)
+        tx.require(type(msg) is dict and msg.get("session_reserve") == "acl"
+                   and msg.get("role") == "acl" and msg.get("pid") == process.pid,
+                   "R4G_R12_SESSION_UNKNOWN")
+        nested = NESTED_IPC.get()
+        tx.require(nested is not None, "R4G_R12_SESSION_UNKNOWN")
+        d._send(nested, msg, left)
+        ack = d._recv(nested, left)
+        tx.require(type(ack) is dict and ack.get("session_reserve_ack") == "acl"
+                   and ack.get("pid") == process.pid and type(ack.get("intent")) is str,
+                   "R4G_R12_SESSION_UNKNOWN")
+        d._send(channel, ack, left)
     # Ownership starts at fork return, not after session construction or
     # trace registration. A failed constructor has no usable Session.close.
     primary=None

@@ -322,6 +322,15 @@ def _worker_owned(value, raw, pin, facts, run_dir, lifetime):
         from .md08_f5n_r4g_coordinator import RUNNER_CHANNEL
         live_parent = LAB_EXECUTION_READY and _fixed_lab_provider(_load_provider(value))
         if RUNNER_CHANNEL.get() is None and not live_parent:
+            from .md08_f5n_r4g_machine import require_live_session_originals
+            observer=ROOT/("observer-"+value["run"])
+            originals={}
+            if observer.is_dir():
+                for name in ("session-final.json","session-originals.json"):
+                    path=observer/name
+                    if path.is_file():
+                        originals[name]=path.read_bytes()
+            require_live_session_originals(value["run"], originals)
             from .md08_f5n_r4g_archive import publish_verified_completion
             publish_verified_completion(value["run"],run_dir,complete,machine.review,document,bound,
                                  final_guard)

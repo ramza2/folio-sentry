@@ -164,6 +164,13 @@ def serve_phase_peer(channel,manifest,review,phase,role,end,wall_end):
     end=min(end,req["mono_end"]);wall_end=min(wall_end,req["expires"])
     original=ledger_intent(manifest,phase,role,req["sequence"],req["slot"])
     require(original[1][0]["begun"]<=time.time() and req["started"]<=time.time(),"R4G_R8_PEER_START")
+    from .md08_f5n_r4g_coordinator import reserve_before_connect
+    from .md08_f5n_r4g_machine import registry_active
+    if registry_active(manifest["run"]):
+        # Parent already reserved this role for the checker owner before dispatch.
+        from .md08_f5n_r4g_machine import load_connect_intents
+        require(any(item["role"] == role for _name, item in load_connect_intents(manifest["run"])),
+                "R4G_R12_SESSION_UNKNOWN")
     # Claim outside the scanned ledger directory; preserve on error.
     claim=v.ROOT/("peer-claim-"+manifest["run"]+"-"+phase+"-"+role+".json")
     left();ops.once(claim,encode({"request":ops.digest(encode(req)),"production_admission":"HOLD"}))
@@ -257,6 +264,18 @@ def inspect_peer(manifest,review,role,admin,monitor,end,wall_end,*,phase,started
     # Durable intent before dispatch. A missing PID is unresolved, not absent.
     slot=ledger.intent(role)
     req["slot"]=slot
+    from .md08_f5n_r4g_machine import registry_active
+    if registry_active(manifest["run"]):
+        from .md08_f5n_r4g_coordinator import _request_parent_reservation
+        from .md08_f5n_r4g_sql import CHECKER_PARENT
+        parent = CHECKER_PARENT.get()
+        require(parent is not None, "R4G_R12_SESSION_UNKNOWN")
+        left = remaining
+        d._send(parent, {"session_reserve": role, "role": role, "pid": os.getpid()}, left)
+        ack = d._recv(parent, left)
+        require(type(ack) is dict and ack.get("session_reserve_ack") == role
+                and ack.get("pid") == os.getpid() and type(ack.get("intent")) is str,
+                "R4G_R12_SESSION_UNKNOWN")
     with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as channel:
         channel.settimeout(remaining());channel.connect(str(path))
         require(process_identity(peer(channel,0))==row["process"],"R4G_LAB_PEER_IDENTITY")
@@ -278,7 +297,7 @@ def inspect_peer(manifest,review,role,admin,monitor,end,wall_end,*,phase,started
                 and check._query(admin,check.PEER_SQL,remaining,(pid,))==(born,user,address,ssl),
                 "R4G_LAB_PEER_OBSERVATION")
         from .md08_f5n_r4g_sql import report_checker_session, report_checker_close
-        report_checker_session("peer", pid, phase=phase)
+        report_checker_session("peer", pid, phase=phase, acquire_role=role)
         d._send(channel,{"observed":ops.digest(encode(received))},remaining)
         require(d._recv(channel,remaining)=={"closed":pid,"request":received["request"]},
                 "R4G_LAB_PEER_CLOSE")

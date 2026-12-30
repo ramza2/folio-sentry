@@ -193,9 +193,15 @@ class R12R3(TestCase):
             slot = ledger / ("role-inventory-acl-" + str(backend) + ".json")
             pin_path = ledger / ("role-inventory-acl-" + str(backend) + ".pin.json")
             original = slot.read_bytes()
-            slot.unlink()
-            slot.write_bytes(original)
-            os.chmod(slot, 0o600)
+            held = os.open(slot, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                slot.unlink()
+                slot.write_bytes(original)
+                os.chmod(slot, 0o600)
+                require_new = slot.stat().st_ino != os.fstat(held).st_ino
+                self.assertTrue(require_new)
+            finally:
+                os.close(held)
             with self.assertRaisesRegex(tx.Hold, "SESSION_SEAL_DRIFT|SESSION_UNKNOWN"):
                 machine.load_session_inventory(_manifest())
             slot.unlink()
@@ -457,10 +463,8 @@ class R12R3(TestCase):
         ledger = _ledger(root)
         with patch.object(v, "ROOT", root):
             machine.begin_session_acquisitions(RUN)
-            for seq in (0, 1):
-                ops.once(ledger / ("connect-intent-checker_work-" + str(seq) + ".json"), encode({
-                    "run": RUN, "role": "checker_work", "owner": os.getpid(), "seq": seq,
-                    "production_admission": "HOLD"}))
+            for _seq in (0, 1):
+                machine.reserve_connect_intent(_manifest(), "checker_work", os.getpid())
             self.assertEqual(coord._match_acquire_intent(_manifest(), "checker_work", os.getpid()),
                              "connect-intent-checker_work-0.json")
             machine.record_parent_acquisition(

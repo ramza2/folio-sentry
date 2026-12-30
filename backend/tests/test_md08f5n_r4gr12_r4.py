@@ -290,3 +290,136 @@ class R12R4(TestCase):
         source = Path(archive.__file__).read_text()
         self.assertIn("verify_session_originals", source)
         self.assertIn("session-originals.json", source)
+        self.assertIn("require_live_session_originals", source)
+
+    def test_live_completion_rejects_inactive_registry_and_standalone_final(self):
+        from app import md08_f5n_r4g_archive as archive
+        root = _private_dir()
+        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        ledger = root / ("observer-ledgers-" + RUN)
+        ledger.mkdir(mode=0o700)
+        observer = root / ("observer-" + RUN)
+        observer.mkdir(mode=0o700)
+        with patch.object(v, "ROOT", root):
+            with self.assertRaisesRegex(tx.Hold, "SESSION_UNKNOWN"):
+                machine.require_live_session_originals(RUN, {})
+            _root, ledger, observer, published = self._clean()
+            inventory = machine.publish_session_originals(_manifest(), observer)
+            originals = {
+                "session-final.json": (observer / "session-final.json").read_bytes(),
+                "session-originals.json": (observer / "session-originals.json").read_bytes(),
+            }
+            self.assertEqual(machine.require_live_session_originals(RUN, originals)["run"], RUN)
+            standalone = {"session-final.json": originals["session-final.json"]}
+            with self.assertRaisesRegex(tx.Hold, "SESSION_UNKNOWN|SESSION_SEAL_DRIFT"):
+                machine.require_live_session_originals(RUN, standalone)
+            (ledger / "session-registry.json").unlink()
+            with self.assertRaisesRegex(tx.Hold, "SESSION_UNKNOWN"):
+                machine.require_live_session_originals(RUN, originals)
+            source = Path(archive.__file__).read_text()
+            self.assertIn("require_live_session_originals", source)
+            prior = source.split("def verify_prior_archive", 1)[1]
+            self.assertIn("_sources", prior)
+            self.assertEqual(inventory["session_final_digest"], published["digest"])
+            source = Path(archive.__file__).read_text()
+            self.assertIn("require_live_session_originals", source)
+
+    def test_marker_without_session_originals_is_not_legacy(self):
+        root = _private_dir()
+        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        ledger = root / ("observer-ledgers-" + RUN)
+        ledger.mkdir(mode=0o700)
+        with patch.object(v, "ROOT", root):
+            machine.begin_session_acquisitions(RUN)
+            self.assertTrue((ledger / "session-registry.json").is_file())
+            self.assertFalse((ledger / "session-final.json").exists())
+            with self.assertRaisesRegex(tx.Hold, "SESSION_UNKNOWN"):
+                machine.verify_session_originals(RUN, {})
+            with self.assertRaisesRegex(tx.Hold, "SESSION_UNKNOWN"):
+                machine.require_live_session_originals(RUN, {})
+            (ledger / "session-registry.json").unlink()
+            with self.assertRaisesRegex(tx.Hold, "SESSION_UNKNOWN"):
+                machine.require_live_session_originals(RUN, {})
+
+    def test_unreserved_intent_cannot_approve_acquisition(self):
+        root = _private_dir()
+        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        ledger = root / ("observer-ledgers-" + RUN)
+        ledger.mkdir(mode=0o700)
+        with patch.object(v, "ROOT", root):
+            machine.begin_session_acquisitions(RUN)
+            ops.once(ledger / "connect-intent-checker_work-0.json", encode({
+                "run": RUN, "role": "checker_work", "owner": os.getpid(), "seq": 0,
+                "production_admission": "HOLD"}))
+            with self.assertRaisesRegex(tx.Hold, "SESSION_UNKNOWN"):
+                machine.claim_connect_intent(_manifest(), "checker_work", os.getpid())
+            ready_r, ready_w = os.pipe()
+            done_r, done_w = os.pipe()
+            child = os.fork()
+            if child == 0:
+                os.close(ready_r)
+                os.close(done_w)
+                os.read(done_r, 1)
+                try:
+                    claimed = machine.claim_connect_intent(
+                        _manifest(), "final_observer", os.getpid())
+                    os.write(ready_w, b"1" if claimed.name.startswith("connect-intent-final_observer-") else b"0")
+                except Exception:
+                    os.write(ready_w, b"E")
+                os._exit(0)
+            os.close(ready_w)
+            os.close(done_r)
+            machine.reserve_connect_intent(_manifest(), "final_observer", child)
+            os.write(done_w, b"1")
+            os.close(done_w)
+            os.waitpid(child, 0)
+            self.assertEqual(os.read(ready_r, 1), b"1")
+            os.close(ready_r)
+            with self.assertRaisesRegex(tx.Hold, "SESSION_UNKNOWN"):
+                machine.record_parent_acquisition(
+                    _manifest(),
+                    {"role": "checker_work", "pid": 77, "backend_start": BORN,
+                     "cluster": CLUSTER, "generation": GENERATION,
+                     "owner_process": os.getpid()},
+                    {"proc_start": "1", "proc_parent": os.getpid(),
+                     "postmaster_pid": os.getpid(), "postmaster_start": "1",
+                     "namespace": machine.current_pid_namespace()},
+                    intent="connect-intent-checker_work-0.json", source="ipc")
+
+    def test_socketpair_peercred_requires_live_child_and_channel(self):
+        import socket
+        left, right = socket.socketpair()
+        self.addCleanup(left.close)
+        self.addCleanup(right.close)
+        hold_r, hold_w = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            left.close()
+            os.close(hold_w)
+            os.read(hold_r, 1)
+            os._exit(0)
+        right.close()
+        os.close(hold_r)
+        try:
+            creds = left.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+            import struct
+            peer = struct.unpack("3i", creds)[0]
+            self.assertEqual(peer, os.getpid())
+            token = coord.PARENT_SUPERVISION.set({
+                "parent_pid": os.getpid(), "runner_channel": left,
+                "child": type("Child", (), {"pid": pid, "ipc": None})(),
+                "manager": None, "checker_channel": None, "checker": None})
+            try:
+                self.assertEqual(coord._owned_channel_child(left), pid)
+                self.assertEqual(coord._confirm_reserve_owner(
+                    left, {"session_reserve": "acl", "role": "checker_work", "pid": pid}), pid)
+                with self.assertRaisesRegex(tx.Hold, "SESSION_UNKNOWN"):
+                    coord._confirm_reserve_owner(
+                        left, {"session_reserve": "checker_work", "role": "checker_work",
+                               "pid": os.getpid()})
+            finally:
+                coord.PARENT_SUPERVISION.reset(token)
+        finally:
+            os.write(hold_w, b"x")
+            os.close(hold_w)
+            os.waitpid(pid, 0)

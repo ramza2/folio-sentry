@@ -13,6 +13,7 @@ import math
 import os
 import socket
 import stat
+import tempfile
 import time
 
 from . import md08_f5d_ops as ops, md08_f5n_deadline as d
@@ -51,7 +52,11 @@ DYNAMIC_ACQUIRE_ROLES = ("monitor", "witness", "peer", "checker_observer", "chec
                          "final_confirm", "parent_admin", "admin", "acl",
                          "backend", "md06", "backup", "relay", "comparison")
 REGISTRY_MARKER = "session-registry.json"
+SESSION_CONTRACT = "F5N_R4G_R12_SESSION_REGISTRY_V1"
+SESSION_MANIFEST = "session-manifest.json"
 ACQUIRE_INTENT_FIELDS = ("run", "role", "owner", "seq", "production_admission")
+RESERVE_INTENT_FIELDS = ("run", "role", "owner", "seq", "intent", "intent_digest",
+                         "production_admission")
 ACQUISITION_FIELDS = ("run", "role", "pid", "owner", "intent", "source", "backend_start",
                       "cluster", "generation", "proc_start", "proc_parent", "postmaster_pid",
                       "postmaster_start", "namespace", "production_admission")
@@ -259,9 +264,58 @@ def record_session_closure(receipt):
     return receipt
 
 
+def session_contract_value(run, *, phase):
+    require(ops.hex64(run) and phase in ("begin", "final"), "R4G_R12_SESSION_UNKNOWN")
+    return {"contract": SESSION_CONTRACT, "run": run, "phase": phase,
+            "production_admission": "HOLD"}
+
+
 def registry_active(run):
     require(ops.hex64(run), "R4G_R12_RUN")
     return os.path.lexists(session_ledger(run) / REGISTRY_MARKER)
+
+
+def require_session_contract(run, *, live=False):
+    """Live execution and prior completion require the versioned marker+manifest."""
+    root = session_ledger(run)
+    marker = root / REGISTRY_MARKER
+    manifest_path = root / SESSION_MANIFEST
+    require(os.path.lexists(marker) and os.path.lexists(manifest_path)
+            and marker.is_file() and not marker.is_symlink()
+            and manifest_path.is_file() and not manifest_path.is_symlink(),
+            "R4G_R12_SESSION_UNKNOWN")
+    raw = ops.read(marker, limit=65536)
+    manifest_raw = ops.read(manifest_path, limit=65536)
+    value = json.loads(raw)
+    manifest = json.loads(manifest_raw)
+    require(encode(value) == raw and value == session_contract_value(run, phase="begin")
+            and encode(manifest) == manifest_raw and type(manifest) is dict
+            and manifest.get("contract") == SESSION_CONTRACT
+            and manifest.get("run") == run
+            and manifest.get("marker_digest") == ops.digest(raw)
+            and manifest.get("production_admission") == "HOLD",
+            "R4G_R12_SESSION_UNKNOWN")
+    if live:
+        final = root / "session-final.json"
+        require(os.path.lexists(final) and final.is_file() and not final.is_symlink(),
+                "R4G_R12_SESSION_UNKNOWN")
+        final_raw = ops.read(final, limit=65536)
+        final_value = json.loads(final_raw)
+        require(encode(final_value) == final_raw
+                and final_value.get("contract") == SESSION_CONTRACT
+                and final_value.get("run") == run
+                and final_value.get("production_admission") == "HOLD",
+                "R4G_R12_SESSION_UNKNOWN")
+        require(manifest.get("session_final_digest") == ops.digest(final_raw)
+                and manifest.get("session_final_inode") == list(_inode(final)),
+                "R4G_R12_SESSION_SEAL_DRIFT")
+    durable = SESSION_DURABLE.get()
+    if durable is not None and durable.get("run") == run:
+        for name in (REGISTRY_MARKER, SESSION_MANIFEST):
+            pin = durable["pins"].get(name)
+            require(pin is not None, "R4G_R12_SESSION_UNKNOWN")
+            _revalidate_durable(pin)
+    return manifest
 
 
 def begin_session_acquisitions(run):
@@ -270,9 +324,18 @@ def begin_session_acquisitions(run):
     root = session_ledger(run)
     require(root.is_dir(), "R4G_R12_SESSION_UNKNOWN")
     marker = root / REGISTRY_MARKER
-    require(not os.path.lexists(marker), "R4G_R12_SESSION_REPLAY")
-    ops.once(marker, encode({"run": run, "production_admission": "HOLD"}))
-    SESSION_DURABLE.set({"run": run, "pins": {}, "reserved": {}})
+    manifest_path = root / SESSION_MANIFEST
+    require(not os.path.lexists(marker) and not os.path.lexists(manifest_path),
+            "R4G_R12_SESSION_REPLAY")
+    marker_raw = encode(session_contract_value(run, phase="begin"))
+    ops.once(marker, marker_raw)
+    manifest_raw = encode({"contract": SESSION_CONTRACT, "run": run,
+                           "marker_digest": ops.digest(marker_raw),
+                           "production_admission": "HOLD"})
+    ops.once(manifest_path, manifest_raw)
+    SESSION_DURABLE.set({"run": run, "owner_pid": os.getpid(), "pins": {
+        REGISTRY_MARKER: _pin_durable(marker),
+        SESSION_MANIFEST: _pin_durable(manifest_path)}, "reserved": {}})
     return SESSION_ACQUIRED.set({"run": run, "items": {}})
 
 
@@ -327,10 +390,50 @@ def reserve_connect_intent(manifest, role, owner):
     raw = encode({"run": manifest["run"], "role": role, "owner": owner, "seq": seq,
                   "production_admission": "HOLD"})
     ops.once(path, raw)
+    reserve_path = root / ("connect-reserve-" + role + "-" + str(seq) + ".json")
+    reserve_raw = encode({"run": manifest["run"], "role": role, "owner": owner, "seq": seq,
+                          "intent": path.name, "intent_digest": ops.digest(raw),
+                          "production_admission": "HOLD"})
+    ops.once(reserve_path, reserve_raw)
     durable["pins"][path.name] = _pin_durable(path)
-    durable["reserved"][path.name] = {"role": role, "owner": owner, "seq": seq, "used": False}
+    durable["pins"][reserve_path.name] = _pin_durable(reserve_path)
+    durable["reserved"][path.name] = {"role": role, "owner": owner, "seq": seq, "used": False,
+                                      "reserve": reserve_path.name}
     require(store["run"] == manifest["run"], "R4G_R12_SESSION_UNKNOWN")
     return path
+
+
+def _require_parent_reserve(run, intent_name, intent_value):
+    root = session_ledger(run)
+    reserve_name = ("connect-reserve-" + intent_value["role"] + "-"
+                    + str(intent_value["seq"]) + ".json")
+    reserve_path = root / reserve_name
+    require(reserve_path.is_file() and not reserve_path.is_symlink(), "R4G_R12_SESSION_UNKNOWN")
+    raw = ops.read(reserve_path, limit=65536)
+    value = json.loads(raw)
+    intent_path = root / intent_name
+    intent_raw = ops.read(intent_path, limit=65536)
+    require(encode(value) == raw and set(value) == set(RESERVE_INTENT_FIELDS)
+            and value["run"] == run and value["role"] == intent_value["role"]
+            and value["owner"] == intent_value["owner"] and value["seq"] == intent_value["seq"]
+            and value["intent"] == intent_name
+            and value["intent_digest"] == ops.digest(intent_raw)
+            and value["production_admission"] == "HOLD",
+            "R4G_R12_SESSION_UNKNOWN")
+    durable = SESSION_DURABLE.get()
+    # Forked children inherit the parent's ContextVar snapshot. Only the
+    # reserving parent process may demand the in-memory reservation map.
+    if (durable is not None and durable.get("run") == run
+            and durable.get("owner_pid") == os.getpid()):
+        reserved = durable["reserved"].get(intent_name)
+        require(reserved is not None and reserved.get("reserve") == reserve_name
+                and reserved.get("role") == intent_value["role"]
+                and reserved.get("owner") == intent_value["owner"],
+                "R4G_R12_SESSION_UNKNOWN")
+        pin = durable["pins"].get(reserve_name)
+        require(pin is not None, "R4G_R12_SESSION_UNKNOWN")
+        require(_revalidate_durable(pin) == raw, "R4G_R12_SESSION_SEAL_DRIFT")
+    return value
 
 
 def claim_connect_intent(manifest, role, owner):
@@ -350,6 +453,7 @@ def claim_connect_intent(manifest, role, owner):
                 "R4G_R12_SESSION_UNKNOWN")
         if value["owner"] != owner:
             continue
+        _require_parent_reserve(manifest["run"], path.name, value)
         taken = False
         for acquired in root.glob("acquisition-*.json"):
             item = json.loads(ops.read(acquired, limit=65536))
@@ -393,16 +497,20 @@ def record_parent_acquisition(manifest, record, binding, *, intent, source):
             and intent_value["owner"] == record["owner_process"]
             and intent_value["production_admission"] == "HOLD",
             "R4G_R12_SESSION_UNKNOWN")
+    require(registry_active(manifest["run"]), "R4G_R12_SESSION_UNKNOWN")
     durable = SESSION_DURABLE.get()
-    if durable is None:
-        SESSION_DURABLE.set({"run": manifest["run"], "pins": {}, "reserved": {}})
-        durable = SESSION_DURABLE.get()
-    require(durable["run"] == manifest["run"], "R4G_R12_SESSION_UNKNOWN")
+    require(durable is not None and durable["run"] == manifest["run"],
+            "R4G_R12_SESSION_UNKNOWN")
+    reserved = durable["reserved"].get(intent)
+    require(reserved is not None and reserved.get("used") is False
+            and reserved.get("role") == record["role"]
+            and reserved.get("owner") == record["owner_process"],
+            "R4G_R12_SESSION_UNKNOWN")
+    _require_parent_reserve(manifest["run"], intent, intent_value)
     if intent not in durable["pins"]:
-        durable["pins"][intent] = _pin_durable(intent_path)
-    else:
-        require(_revalidate_durable(durable["pins"][intent]) == intent_raw,
-                "R4G_R12_SESSION_SEAL_DRIFT")
+        require(False, "R4G_R12_SESSION_UNKNOWN")
+    require(_revalidate_durable(durable["pins"][intent]) == intent_raw,
+            "R4G_R12_SESSION_SEAL_DRIFT")
     path = root / ("acquisition-" + record["role"] + "-" + str(pid) + ".json")
     raw = encode({"run": manifest["run"], "role": record["role"], "pid": pid,
                   "owner": record["owner_process"], "intent": intent, "source": source,
@@ -445,6 +553,8 @@ def load_connect_intents(run):
                 and value["production_admission"] == "HOLD"
                 and path.name == "connect-intent-" + value["role"] + "-" + str(value["seq"]) + ".json",
                 "R4G_R12_SESSION_UNKNOWN")
+        if registry_active(run):
+            _require_parent_reserve(run, path.name, value)
         found.append((path.name, value))
     return found
 
@@ -466,13 +576,15 @@ def expected_session_pids(manifest):
 def _ledger_original_names(run):
     root = session_ledger(run)
     require(root.is_dir() and not root.is_symlink(), "R4G_R12_SESSION_UNKNOWN")
-    intents, acquisitions = [], []
+    intents, acquisitions, reserves = [], [], []
     for path in sorted(root.iterdir()):
         if path.name.startswith("connect-intent-") and path.name.endswith(".json"):
             intents.append(path.name)
         elif path.name.startswith("acquisition-") and path.name.endswith(".json"):
             acquisitions.append(path.name)
-    return intents, acquisitions
+        elif path.name.startswith("connect-reserve-") and path.name.endswith(".json"):
+            reserves.append(path.name)
+    return intents, acquisitions, reserves
 
 
 def require_complete_session_set(manifest):
@@ -483,14 +595,19 @@ def require_complete_session_set(manifest):
     durable = SESSION_DURABLE.get()
     require(durable is not None and durable["run"] == manifest["run"], "R4G_R12_SESSION_UNKNOWN")
     intents = load_connect_intents(manifest["run"])
-    intent_names, acquisition_names = _ledger_original_names(manifest["run"])
+    intent_names, acquisition_names, reserve_names = _ledger_original_names(manifest["run"])
     require(intent_names == [name for name, _intent in intents], "R4G_R12_SESSION_UNKNOWN")
+    expected_reserves = sorted(
+        "connect-reserve-" + intent["role"] + "-" + str(intent["seq"]) + ".json"
+        for _name, intent in intents)
+    require(reserve_names == expected_reserves, "R4G_R12_SESSION_UNKNOWN")
     matched = []
     for name, intent in intents:
         hits = [pid for pid, item in store["items"].items()
                 if item["intent"] == name and item["record"]["role"] == intent["role"]
                 and item["owner"] == intent["owner"]]
         require(len(hits) == 1, "R4G_R12_SESSION_UNKNOWN")
+        _require_parent_reserve(manifest["run"], name, intent)
         pin = durable["pins"].get(name)
         require(pin is not None, "R4G_R12_SESSION_UNKNOWN")
         raw = _revalidate_durable(pin)
@@ -599,7 +716,8 @@ def publish_session_final(manifest):
     closures = sorted(final["closures"], key=lambda item: item["pid"])
     require({item["pid"] for item in closures} == set(expected)
             and len(closures) == len(expected), "R4G_R12_SESSION_UNKNOWN")
-    value = {"run": manifest["run"], "handoff_digest": final["handoff_digest"],
+    value = {"contract": SESSION_CONTRACT, "run": manifest["run"],
+             "handoff_digest": final["handoff_digest"],
              "handoff_nonce": final["handoff_nonce"],
              "records_digest": final["records_digest"],
              "records_inode": list(final["records_inode"]),
@@ -613,6 +731,28 @@ def publish_session_final(manifest):
     durable = _durable(manifest["run"])
     durable["pins"][path.name] = _pin_durable(path)
     durable["final"] = {"digest": ops.digest(raw), "inode": list(_inode(path)), "path": str(path)}
+    manifest_path = root / SESSION_MANIFEST
+    require(manifest_path.is_file() and not manifest_path.is_symlink(), "R4G_R12_SESSION_UNKNOWN")
+    marker_raw = ops.read(root / REGISTRY_MARKER, limit=65536)
+    sealed = encode({"contract": SESSION_CONTRACT, "run": manifest["run"],
+                     "marker_digest": ops.digest(marker_raw),
+                     "session_final_digest": ops.digest(raw),
+                     "session_final_inode": list(_inode(path)),
+                     "production_admission": "HOLD"})
+    fd, tmp = tempfile.mkstemp(prefix=".session-manifest.", dir=str(root))
+    try:
+        os.write(fd, sealed)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, manifest_path)
+    ops.sync(root)
+    require(ops.read(manifest_path, limit=65536) == sealed, "R4G_R12_SESSION_SEAL_DRIFT")
+    old_pin = durable["pins"].get(SESSION_MANIFEST)
+    if old_pin is not None:
+        os.close(old_pin["fd"])
+    durable["pins"][SESSION_MANIFEST] = _pin_durable(manifest_path)
     return dict(durable["final"])
 
 
@@ -629,7 +769,7 @@ def session_original_inventory(manifest):
                        "nlink": durable["pins"][name]["nlink"]}
     final = root / "session-final.json"
     require(final.is_file() and "session-final.json" in files, "R4G_R12_SESSION_UNKNOWN")
-    return {"run": manifest["run"], "files": files,
+    return {"contract": SESSION_CONTRACT, "run": manifest["run"], "files": files,
             "session_final_digest": files["session-final.json"]["digest"],
             "session_final_inode": files["session-final.json"]["inode"],
             "production_admission": "HOLD"}
@@ -649,29 +789,42 @@ def publish_session_originals(manifest, observer):
     return inventory
 
 
+def require_live_session_originals(run, independent):
+    """Fixed entry, archive and completion never accept a registry-inactive run."""
+    require_session_contract(run, live=True)
+    inventory = verify_session_originals(run, independent)
+    require(inventory is not None, "R4G_R12_SESSION_UNKNOWN")
+    return inventory
+
+
 def verify_session_originals(run, independent):
     """Archive and completion accept session originals only with the ledger copies."""
     root = session_ledger(run)
     final = root / "session-final.json"
     present = type(independent) is dict and (
         "session-final.json" in independent or "session-originals.json" in independent)
+    marked = registry_active(run) or os.path.lexists(root / SESSION_MANIFEST)
     if not present and not os.path.lexists(final):
+        require(not marked, "R4G_R12_SESSION_UNKNOWN")
         return None
     require(present and os.path.lexists(final), "R4G_R12_SESSION_UNKNOWN")
+    require_session_contract(run, live=True)
     raw = ops.read(final, limit=65536)
     require(independent.get("session-final.json") == raw, "R4G_R12_SESSION_SEAL_DRIFT")
     inventory_raw = independent.get("session-originals.json")
     require(type(inventory_raw) is bytes, "R4G_R12_SESSION_UNKNOWN")
     inventory = json.loads(inventory_raw)
     require(encode(inventory) == inventory_raw and inventory.get("run") == run
+            and inventory.get("contract") == SESSION_CONTRACT
             and inventory.get("production_admission") == "HOLD"
             and inventory.get("session_final_digest") == ops.digest(raw)
             and inventory.get("session_final_inode") == list(_inode(final)),
             "R4G_R12_SESSION_SEAL_DRIFT")
     files = inventory.get("files")
     require(type(files) is dict and "session-final.json" in files, "R4G_R12_SESSION_UNKNOWN")
-    intent_names, acquisition_names = _ledger_original_names(run)
-    require(set(files) == set(intent_names) | set(acquisition_names) | {"session-final.json"},
+    intent_names, acquisition_names, reserve_names = _ledger_original_names(run)
+    require(set(files) == (set(intent_names) | set(acquisition_names) | set(reserve_names)
+                           | {"session-final.json", REGISTRY_MARKER, SESSION_MANIFEST}),
             "R4G_R12_SESSION_UNKNOWN")
     for name, item in files.items():
         path = root / name
@@ -697,6 +850,7 @@ def readback_session_final(manifest, published):
             "R4G_R12_SESSION_SEAL_DRIFT")
     value = json.loads(raw)
     require(encode(value) == raw and value.get("run") == manifest["run"]
+            and value.get("contract") == SESSION_CONTRACT
             and value.get("production_admission") == "HOLD",
             "R4G_R12_SESSION_SEAL_DRIFT")
     durable = _durable(manifest["run"])
@@ -1501,7 +1655,7 @@ class LabMachine:
         end = self.budget.phase_mono_end if self.budget is not None else time.monotonic() + 5
         wall = self.budget.phase_wall_end if self.budget is not None else time.time() + 5
         with lab.local_admin(self.manifest, self.raw_manifest, self.manifest_pin,
-                             self.namespace_facts, end, wall) as (db, seen, guard, _):
+                             self.namespace_facts, end, wall, acquire_role="admin") as (db, seen, guard, _):
             require(seen["generation"] == self.review["sql_generation"], "R4G_LAB_SQL_GENERATION")
             yield db
 

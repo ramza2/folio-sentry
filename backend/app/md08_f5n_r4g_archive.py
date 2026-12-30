@@ -47,6 +47,8 @@ def _sources(run,reviewed):
     independent,independent_pin=trace._read_complete_archive(v.ROOT/("observer-"+run),0)
     require(independent_pin==reviewed["independent_sha"] and not set(raw)&set(independent),
             "R4G_ARCHIVE_INDEPENDENT_PIN")
+    from .md08_f5n_r4g_machine import require_live_session_originals
+    require_live_session_originals(run, independent)
     return raw,_combine(run,reviewed,raw,independent),pin
 
 
@@ -136,6 +138,8 @@ def verify_precompletion(run,root,complete,review,document,bound,guard):
     require(not set(raw)&set(independent) and "validation-complete.json" not in raw
             and "validation-hold.json" not in raw and "validation-inventory.json" not in raw
             and any(name.startswith("sql-") for name in raw),"R4G_R7_PRECOMPLETE_SET")
+    from .md08_f5n_r4g_machine import require_live_session_originals
+    require_live_session_originals(run, independent)
     reviewed={"review":review,"document":document,"bound":bound}
     records=_combine(run,reviewed,{**raw,"validation-complete.json":complete},independent)
     guard()
@@ -161,6 +165,8 @@ def publish_verified_completion(run,root,complete,review,document,bound,guard):
     from .md08_f5n_ownership import read_record
     originals={name:read_record(root,name) for name in raw}
     require(all(originals[name][0]==data for name,data in raw.items()),"R4G_R8_COMPLETION_DRIFT")
+    from .md08_f5n_r4g_machine import require_live_session_originals
+    require_live_session_originals(run, independent)
     before=verify_precompletion(run,root,complete,review,document,bound,guard)
     require(trace._read_complete_archive(root,0)==(raw,pin) and
             trace._read_complete_archive(observer,0)==(independent,independent_pin),

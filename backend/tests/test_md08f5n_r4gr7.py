@@ -238,12 +238,14 @@ class Precompletion(TestCase):
     def test_failed_audit_not_promoted(self):
         raw={"sql-forward.pid.json":b"x"}
         with patch.object(trace,"_read_complete_archive",side_effect=[(raw,RUN),({"proof":b"y"},RUN)]), \
+             patch("app.md08_f5n_r4g_machine.require_live_session_originals",return_value={"run":RUN}), \
              patch.object(archive,"_combine",return_value={}),patch.object(trace,"_audit_validation_records",side_effect=tx.Hold("AUDIT_FAULT")):
             with self.assertRaisesRegex(tx.Hold,"AUDIT_FAULT"):
                 archive.verify_precompletion(RUN,v.ROOT/("run-"+RUN),b"x",REVIEW,{}, {},lambda:None)
     def test_after_audit_source_drift_holds(self):
         raw={"sql-forward.pid.json":b"x"};obs={"proof":b"y"}
         with patch.object(trace,"_read_complete_archive",side_effect=[(raw,RUN),(obs,RUN),({**raw,"changed":b"z"},RUN)]), \
+             patch("app.md08_f5n_r4g_machine.require_live_session_originals",return_value={"run":RUN}), \
              patch.object(archive,"_combine",return_value={}),patch.object(trace,"_audit_validation_records",return_value={"run":RUN}):
             with self.assertRaisesRegex(tx.Hold,"PRECOMPLETE_DRIFT"):
                 archive.verify_precompletion(RUN,v.ROOT/("run-"+RUN),b"x",REVIEW,{}, {},lambda:None)
