@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import secrets
 import shutil
 import socket
 import stat
@@ -44,13 +45,16 @@ INBOX = EVIDENCE / "f5n-r4h-independent-inputs"
 STAGE = Path("/run/f5n-r4h-stage")
 STAGE_HOLD = Path("/var/tmp/f5n-r4h-stage-hold")
 HOST_STAGE = TOOLS / "r4h-stage"
-# The reviewed #114 engine has a fixed private-TCP authentication conflict:
-# the seven-rule HBA requires SCRAM for folio from RFC1918 peers, whereas
-# serve_phase_peer supplies no credential and fixes passfile=/dev/null.
-# This is a source-contract HOLD, not a missing host package or review file.
-# Do not enable the staged gate or weaken HBA to bypass it.
+# R2 permits only the fixed Lab-only peer connector delta from #114.
+# Keep the actual-execution interlock until the remaining dynamic role
+# publication and full real provisioning are connected and independently reviewed.
 REAL_PROVISIONING_LINKED = False
 FIXED_PEER_AUTH_HOLD = "R4H_FIXED_PEER_SCRAM_CREDENTIAL_UNAVAILABLE"
+LAB_PEER_PATH = "backend/app/md08_f5n_r4g_lab_peer.py"
+LAB_PEER_BASE_BLOB = "59a251e991d5e67d78c6783f21471c923e9b5a73"
+LAB_PEER_R2_BLOB = "22f301325f33c2edfc670e85e37dc6482338aee7"
+BASELINE_HBA_SHA = "af0fdb739b67d1a552cd82c19311b813e753d4f651a61e6b563f48b55dca5e74"
+BASELINE_TLS_SHA = "69177b088bdccce6952e1ffacde80acb1c751bb2984e9219a08da19d44f96c4d"
 CANDIDATE_ROOT = HOME / ".foliosentry-archive/candidate-f5n-r4b-r5-c384d75e"
 DB_IMAGE = "sha256:526f86d93c6ea08fd3f1fe5605650cacc781b2c6013169a0ad8f42c7d3d84f32"
 BASELINE_CATALOG_SHA = "9f64b93daff604ce9499298bbb6d97a61f35b7858c27ee62e3994d44aa013330"
@@ -72,6 +76,11 @@ LAB_CONFIG = ENGINE_RUN / "config"
 LAB_PG = ENGINE_RUN / "pg"
 PRODUCTION_RUNTIME = Path("/opt/folio-sentry/f5n-db-runtime")
 PEER_NETNS = "f5n-r4h-peer"
+LAB_DB_NETNS = "f5n-r4h-db"
+LAB_OTHER_NETNS = "f5n-r4h-other"
+LAB_DB_IP = "10.88.0.1"
+LAB_RELAY_IP = "10.88.0.2"
+LAB_COMPARISON_IP = "10.88.0.3"
 TIMER_MARGIN = 600
 R7_FORWARD = 25
 R7_INVERSE = 25
@@ -130,6 +139,7 @@ INDEPENDENT_INPUTS = (
     "pg_hba.conf",
     "md08-tls.conf",
     "catalog-schema.sql",
+    "catalog-schema.sha256",
 )
 HEX64 = re.compile(r"[0-9a-f]{64}")
 OWNED = {"pids": [], "mounts": [], "paths": [], "netns": []}
@@ -346,7 +356,7 @@ def observe_uids():
 
 def observe_tools():
     holds = []
-    needed = ("unshare", "mount", "umount", "ip", "setpriv", "systemctl", "setfacl", "runuser")
+    needed = ("unshare", "nsenter", "mount", "umount", "ip", "setpriv", "systemctl", "setfacl", "runuser")
     facts = {}
     for name in needed:
         path = shutil.which(name)
@@ -733,8 +743,14 @@ def observe_independent_pins():
     return facts, holds
 
 
-def observe_merged_conflicts():
-    """Record merged-code constraints that cannot be satisfied by archive-only writes."""
+def observe_merged_conflicts(repo=None):
+    repo = default_repo() if repo is None else repo
+    try:
+        raw, _ = read_bytes(repo / LAB_PEER_PATH, 1048576, noatime=True)
+        blob = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+    except (Hold, OSError):
+        blob = None
+    fixed = blob == LAB_PEER_R2_BLOB
     return {
         "engine_root": str(ENGINE_ROOT),
         "engine_runtime": str(ENGINE_RUNTIME),
@@ -743,30 +759,19 @@ def observe_merged_conflicts():
         "forbidden_home": "/home/ramza",
         "catalog_baseline_rows": 189,
         "validation_catalog_scope": "ISOLATED_SYNTHETIC_INDEPENDENT_REVIEW",
-        "archive_independent": "/var/lib/folio-sentry/f5n-r4g-validation/independent-archives",
-        "notes": [
-            "Merged validation requires ROOT/RUNTIME/ANCHOR/SOCKET outside archive prefixes.",
-            "Host writes remain archive-only; isolated tmpfs overlays map staged copies.",
-            "FORBIDDEN includes /home/ramza, so the isolated mount namespace must hide it.",
-            "Baseline catalog observation must be 189 rows; a fresh initdb cluster is HOLD.",
-            "reviewed-closure and reviewed-archive-input cannot be fabricated.",
-            "Merged gates stay OFF; only a staged immutable copy may flip LAB_EXECUTION_READY.",
-            "Fixed #114 peers require distinct RFC1918 TCP addresses, but folio TCP matches the "
-            "seven-rule SCRAM HBA and the peer connector supplies no credential. No Launcher-only "
-            "provisioning can satisfy both reviewed contracts without changing authentication.",
-        ],
+        "archive_independent": str(ENGINE_ROOT / "independent-archives"),
         "fixed_peer_authentication": {
-            "status": "HOLD",
-            "code": FIXED_PEER_AUTH_HOLD,
+            "status": "CONNECTOR_SOURCE_PINNED_NOT_EXECUTED" if fixed else "HOLD",
+            "code": None if fixed else FIXED_PEER_AUTH_HOLD,
             "reviewed_commit": REVIEWED_MAIN,
+            "peer_blob": blob,
             "role": "folio",
             "required_peer_addresses": "DISTINCT_RFC1918",
             "hba_authentication": "scram-sha-256",
-            "peer_passfile": "/dev/null",
-            "peer_password_supplied": False,
+            "peer_secret_source": "ROOT_PRIVATE_RUN_SCOPED_LAB_ONLY",
             "actual_pg_connection_attempts": 0,
         },
-    }, [FIXED_PEER_AUTH_HOLD]
+    }, [] if fixed else [FIXED_PEER_AUTH_HOLD]
 
 
 def observe_launcher_source():
@@ -811,7 +816,11 @@ def observe_repo(repo):
                                capture_output=True, timeout=10)
             require(q.returncode == 0 and not q.stderr, "R4H_REVIEWED_SOURCE_GIT")
             return q.stdout
-        require(git("rev-parse", "HEAD").strip().decode() == REVIEWED_MAIN, "R4H_REVIEWED_SOURCE_COMMIT")
+        head = git("rev-parse", "HEAD").strip().decode()
+        require(re.fullmatch("[0-9a-f]{40}", head) is not None, "R4H_REVIEWED_SOURCE_COMMIT")
+        require(git("merge-base", head, REVIEWED_MAIN).strip().decode() == REVIEWED_MAIN,
+                "R4H_REVIEWED_SOURCE_COMMIT")
+        facts["candidate_commit"] = head
         files = {}
         for row in git("ls-tree", "-rz", REVIEWED_MAIN, "--", "backend/app").split(b"\0"):
             if not row:
@@ -825,8 +834,12 @@ def observe_repo(repo):
             require(q.resolve(strict=True) == q, "R4H_SOURCE_ALIAS")
             raw, info = read_bytes(q, 8 * 1024 * 1024, noatime=True, allow_empty=True)
             actual = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
-            require(actual == sha, "R4H_SOURCE_BLOB_DRIFT")
-            files[path] = sha
+            if path == LAB_PEER_PATH:
+                require(sha == LAB_PEER_BASE_BLOB and actual == LAB_PEER_R2_BLOB,
+                        "R4H_R2_PEER_BLOB_DRIFT")
+            else:
+                require(actual == sha, "R4H_SOURCE_BLOB_DRIFT")
+            files[path] = actual
         actual = {str(path.relative_to(resolved)) for path in (resolved / "backend/app").rglob("*")
                   if path.is_file() or path.is_symlink()}
         require(bool(files) and actual == set(files), "R4H_SOURCE_TREE_EXTRA")
@@ -855,7 +868,7 @@ def collect_preflight(repo):
         ("timers", observe_timers),
         ("candidate_venv", observe_candidate_venv),
         ("independent_pins", observe_independent_pins),
-        ("merged_conflicts", observe_merged_conflicts),
+        ("merged_conflicts", lambda: observe_merged_conflicts(repo)),
         ("launcher_source", observe_launcher_source),
     ):
         facts, extra = fn()
@@ -866,7 +879,9 @@ def collect_preflight(repo):
         if code not in unique:
             unique.append(code)
     if not REAL_PROVISIONING_LINKED:
-        unique.append("R4H_LIVE_PROVISIONING_LINK_NOT_IMPLEMENTED")
+        unique.extend(("R4H_LIVE_PROVISIONING_LINK_NOT_IMPLEMENTED",
+                       "R4H_DYNAMIC_REVIEW_ROLE_PUBLICATION_REQUIRED",
+                       "R4H_LAB_FRESH_LINKED_MD06_REQUIRED"))
     # No missing independent input or unresolved observation may enter preparation.
     provision_holds = list(unique)
     return {
@@ -1136,7 +1151,30 @@ def stage_host_inputs(repo):
         if source.is_file():
             shutil.copy2(source, etc_dst / name)
     if INBOX.is_dir():
-        shutil.copytree(INBOX, HOST_STAGE / "inbox", symlinks=False)
+        require(INBOX.resolve(strict=True)==INBOX,"R4H_INPUT_ALIAS")
+        dest=HOST_STAGE/"inbox"; dest.mkdir(mode=0o700)
+        for source in INBOX.iterdir():
+            if source.is_dir():
+                continue  # runtime tree comes only from the verified candidate
+            raw,info=read_bytes(source,2097152,noatime=True)
+            require(info.st_uid==0 and not info.st_mode&0o022,"R4H_INDEPENDENT_INPUT_OWNER")
+            write_once(dest/source.name,raw)
+    records=verify_candidate(CANDIDATE_ROOT,CANDIDATE_HISTORY)
+    shutil.copytree(CANDIDATE_ROOT/"venv",HOST_STAGE/"candidate-venv",symlinks=False)
+    verify_candidate(CANDIDATE_ROOT,CANDIDATE_HISTORY)
+    for name,item in records.items():
+        if item[1]=="file":
+            copied,_=read_bytes(HOST_STAGE/"candidate-venv"/name,64*1024*1024,allow_empty=True)
+            require(digest(copied)==item[2],"R4H_CANDIDATE_STAGE_DRIFT")
+    md06_files=HOST_STAGE/"md06";md06_files.mkdir(mode=0o700)
+    facts,holds=observe_md06_sources()
+    require(not holds,"R4H_MD06_SIX_SOURCE_INCOMPLETE")
+    for name in SIX_SOURCES:
+        parent=MD06_SHARED if name in SIX_SOURCES[-2:] else MD06_PROJECTION
+        raw,info=read_bytes(parent/name,65536,noatime=True)
+        require(info.st_uid==1000 and digest(raw)==facts["digests"][name],"R4H_MD06_SOURCE_DRIFT")
+        write_once(md06_files/name,raw)
+    require(observe_md06_sources()==(facts,[]),"R4H_MD06_SOURCE_DRIFT")
     return {"app": str(HOST_STAGE / "app"),
             "inbox": str(HOST_STAGE / "inbox") if (HOST_STAGE / "inbox").is_dir() else None}
 
@@ -1169,7 +1207,9 @@ def isolate_mounts():
     for path in (ENGINE_RUNTIME, ENGINE_ROOT, ENGINE_ANCHOR.parent, ENGINE_RUN,
                  LAB_DATA, LAB_CONFIG, LAB_PG):
         path.mkdir(mode=0o755 if path != ENGINE_RUN else 0o710, parents=True, exist_ok=True)
+    os.chmod(ENGINE_ROOT, 0o700)
     os.chmod(ENGINE_RUN, 0o710)
+    _mount(["-t","sysfs","-o","ro,nosuid,nodev,noexec","sysfs","/sys"],"/sys")
     try:
         os.setxattr(ENGINE_RUN, "system.posix_acl_access", ROOT_ACL)
     except OSError as exc:
@@ -1181,56 +1221,187 @@ def isolate_mounts():
 
 
 def isolate_network():
-    require(REAL_PROVISIONING_LINKED and OWNED_NS is not None and _namespaces() == OWNED_NS,
-            "R4H_NAMESPACE_NOT_ISOLATED")
-    require(_run(["ip", "link", "set", "lo", "up"]).returncode == 0, "R4H_LOOPBACK")
-    names = set(os.listdir("/sys/class/net"))
-    require(names == {"lo"}, "R4H_NETWORK_NOT_LOOPBACK")
-    added = _run(["ip", "netns", "add", PEER_NETNS])
-    require(added.returncode == 0, "R4H_PEER_NETNS")
-    OWNED["netns"].append((PEER_NETNS, _path_identity(Path("/run/netns") / PEER_NETNS)))
-    peer_lo = _run(["ip", "netns", "exec", PEER_NETNS, "ip", "link", "set", "lo", "up"])
-    require(peer_lo.returncode == 0, "R4H_PEER_LOOPBACK")
-    runner_net = os.readlink("/proc/self/ns/net")
-    peer_net = _run(["ip", "netns", "exec", PEER_NETNS, "readlink", "/proc/self/ns/net"])
-    require(peer_net.returncode == 0 and peer_net.stdout.strip() != runner_net, "R4H_PEER_NET_SAME")
-    return {"runner_net": runner_net, "peer_net": peer_net.stdout.strip(), "ifaces": sorted(names)}
+    """Runner stays loopback-only. DB and two distinct peers use private
+    point-to-point /32 veth routes in *other* owned network namespaces.
+    No host bridge, published port, NAT, uplink or default route.
+    """
+    _isolated_lab_guard()
+    def ip(*args):
+        result=_run(["ip",*args])
+        require(result.returncode==0,"R4H_LAB_NETWORK")
+        return result.stdout
+    ip("link","set","lo","up")
+    require(set(os.listdir("/sys/class/net"))=={"lo"},"R4H_NETWORK_NOT_LOOPBACK")
+    for name in (LAB_DB_NETNS,PEER_NETNS,LAB_OTHER_NETNS):
+        require(not lexists(Path("/run/netns")/name),"R4H_PEER_NETNS_EXISTS")
+        ip("netns","add",name)
+        OWNED["netns"].append((name,_path_identity(Path("/run/netns")/name)))
+        ip("-n",name,"link","set","lo","up")
+    ip("-n",LAB_DB_NETNS,"address","add",LAB_DB_IP+"/32","dev","lo")
+    for i,(name,address) in enumerate(((PEER_NETNS,LAB_RELAY_IP),
+                                        (LAB_OTHER_NETNS,LAB_COMPARISON_IP))):
+        left,right="r4hdb"+str(i),"r4hpeer"+str(i)
+        ip("link","add",left,"type","veth","peer","name",right)
+        ip("link","set",left,"netns",LAB_DB_NETNS)
+        ip("link","set",right,"netns",name)
+        ip("-n",LAB_DB_NETNS,"link","set",left,"up")
+        ip("-n",name,"address","add",address+"/32","dev",right)
+        ip("-n",name,"link","set",right,"up")
+        ip("-n",LAB_DB_NETNS,"route","add",address+"/32","dev",left,"src",LAB_DB_IP)
+        ip("-n",name,"route","add",LAB_DB_IP+"/32","dev",right,"src",address)
+    require(set(os.listdir("/sys/class/net"))=={"lo"},"R4H_NETWORK_NOT_LOOPBACK")
+    identities={"runner":os.readlink("/proc/self/ns/net")}
+    for key,name,expected_ifaces in (
+            ("db",LAB_DB_NETNS,{"lo","r4hdb0","r4hdb1"}),
+            ("relay",PEER_NETNS,{"lo","r4hpeer0"}),
+            ("comparison",LAB_OTHER_NETNS,{"lo","r4hpeer1"})):
+        q=_run(["nsenter","--net=/run/netns/"+name,"readlink","/proc/self/ns/net"])
+        require(q.returncode==0 and re.fullmatch(r"net:\[[0-9]+\]",q.stdout.strip()) is not None,
+                "R4H_PEER_NETNS")
+        identities[key]=q.stdout.strip()
+        interfaces=json.loads(ip("-n",name,"-j","link","show"))
+        require({x["ifname"] for x in interfaces}==expected_ifaces,"R4H_LAB_NETWORK_IFACES")
+        for family in ("-4","-6"):
+            require(not any(r.get("dst")=="default" for r in
+                            json.loads(ip("-n",name,family,"-j","route","show","table","all"))),
+                    "R4H_LAB_DEFAULT_ROUTE")
+    require(len(set(identities.values()))==4,"R4H_PEER_NET_SAME")
+    return identities
+
+
+def _isolated_lab_guard():
+    require(REAL_PROVISIONING_LINKED and OWNED_NS is not None and _namespaces() == OWNED_NS
+            and os.getpid() == 1 and os.geteuid() == 0
+            and not lexists(HOME) and not lexists(Path("/run/docker.sock"))
+            and not lexists(PRODUCTION_RUNTIME), "R4H_NAMESPACE_NOT_ISOLATED")
+
+
+def lab_psql(pg, database, sql, *, timeout=10):
+    """Fixed isolated socket; never inherit credentials, endpoint or psqlrc."""
+    _isolated_lab_guard()
+    require(database in ("postgres", "folio") and type(sql) is bytes
+            and 0 < len(sql) <= 2097152, "R4H_LAB_SQL_SCOPE")
+    return subprocess.run(
+        [str(pg["psql"]), "-X", "-w", "-qAt", "-v", "ON_ERROR_STOP=1",
+         "-h", str(LAB_PG), "-p", "55432", "-U", "folio", "-d", database],
+        input=sql, check=False, capture_output=True, timeout=timeout,
+        env={"PATH": "/usr/bin:/bin", "LC_ALL": "C", "PGPASSFILE": "/nonexistent/r4h-passfile"})
+
+
+def _lab_exclusive_bytes(path, raw, uid=0, gid=0, mode=0o600):
+    _isolated_lab_guard()
+    require(path.is_absolute() and path.parent.resolve(strict=True)==path.parent
+            and (ENGINE_RUN in path.parents or ENGINE_ROOT in path.parents),
+            "R4H_LAB_FILE_SCOPE")
+    fd=os.open(path, os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC, mode)
+    try:
+        os.fchown(fd, uid, gid)
+        os.fchmod(fd, mode)
+        require(os.write(fd,raw)==len(raw),"R4H_LAB_FILE_SHORT")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _baseline_config_bytes():
+    hba, _ = read_bytes(STAGE / "inbox/pg_hba.conf", 8192)
+    tls, _ = read_bytes(STAGE / "inbox/md08-tls.conf", 8192)
+    require(digest(hba) == BASELINE_HBA_SHA and digest(tls) == BASELINE_TLS_SHA
+            and tls == b"ssl = off\n", "R4H_LAB_BASELINE_CONFIG_PIN")
+    return hba,tls
 
 
 def start_dedicated_pg17(pg):
+    _isolated_lab_guard()
     postgres = Path(pg["postgres"])
     initdb = Path(pg["initdb"])
     require(postgres.is_file() and initdb.is_file(), "R4H_PG17_BINARIES_MISSING")
     require(not lexists(LAB_DATA / "PG_VERSION"), "R4H_PGDATA_EXISTS")
     uid70 = pwd.getpwuid(70)
-    for path in (LAB_DATA, LAB_CONFIG, LAB_PG):
+    require(uid70.pw_gid == 70, "R4H_LAB_PG_GID")
+    hba,tls=_baseline_config_bytes()
+    # Dedicated socket is the only route used by the cap-zero engine.
+    # The DB net namespace (not the runner's) carries the private peer routes.
+    for path in (LAB_DATA, LAB_PG):
         os.chown(path, 70, uid70.pw_gid)
         os.chmod(path, 0o700)
-    init = subprocess.run(
-        ["setpriv", "--reuid=70", "--regid=" + str(uid70.pw_gid), "--clear-groups", "--no-new-privs",
-         str(initdb), "-D", str(LAB_DATA), "--auth=trust", "--username=folio",
+    # Config owner UID1000; PostgreSQL UID70 has read/traverse only.
+    os.chown(LAB_CONFIG, 1000, 1000)
+    os.chmod(LAB_CONFIG, 0o750)
+    def split_acl(directory):
+        undef=0xffffffff
+        access=5 if directory else 4
+        return struct.pack("<I",2)+b"".join(struct.pack("<HHI",*e) for e in (
+            (1,7 if directory else 6,undef),(2,access,70),(4,0,undef),
+            (16,access,undef),(32,0,undef)))
+    os.setxattr(LAB_CONFIG,"system.posix_acl_access",split_acl(True))
+    config=("data_directory = '%s'\nhba_file = '%s'\n"
+            "port = 55432\nunix_socket_directories = '%s'\n"
+            "unix_socket_permissions = 0770\nlisten_addresses = '10.88.0.1'\n"
+            "password_encryption = 'scram-sha-256'\nlog_statement = 'none'\n"
+            "include = 'md08-tls.conf'\n") % (LAB_DATA,LAB_CONFIG/"pg_hba.conf",LAB_PG)
+    for name,raw in (("pg_hba.conf",hba),("md08-tls.conf",tls),
+                     ("postgresql.conf",config.encode())):
+        path=LAB_CONFIG/name
+        _lab_exclusive_bytes(path,raw,1000,1000,0o640)
+        os.setxattr(path,"system.posix_acl_access",split_acl(False))
+        require(os.getxattr(path,"system.posix_acl_access")==split_acl(False),
+                "R4H_LAB_CONFIG_ACL")
+    # UID1000 only needs to stat the socket; no directory write.
+    os.setxattr(LAB_PG,"system.posix_acl_access",struct.pack("<I",2)+b"".join(
+        struct.pack("<HHI",*e) for e in ((1,7,0xffffffff),(2,1,0),(2,1,1000),
+        (4,0,0xffffffff),(16,1,0xffffffff),(32,0,0xffffffff))))
+    # SCRAM for all generated host HBA rows; the actual server is started
+    # against the seven pinned baseline rows, not initdb's HBA.
+    drop=["setpriv","--reuid=70","--regid="+str(uid70.pw_gid),"--clear-groups","--no-new-privs"]
+    init = subprocess.run(drop+[str(initdb), "-D", str(LAB_DATA),
+         "--auth-local=trust", "--auth-host=scram-sha-256", "--username=folio",
          "--encoding=UTF8", "--no-locale"],
-        check=False, capture_output=True, text=True, timeout=60,
-    )
+        check=False, capture_output=True, timeout=60,
+        env={"PATH":"/usr/bin:/bin","LC_ALL":"C"})
     require(init.returncode == 0, "R4H_INITDB_FAILED")
+    require(lexists(Path("/run/netns")/LAB_DB_NETNS),"R4H_LAB_DB_NETNS")
     proc = subprocess.Popen(
-        ["setpriv", "--reuid=70", "--regid=" + str(uid70.pw_gid), "--clear-groups", "--no-new-privs",
-         str(postgres), "-D", str(LAB_DATA), "-k", str(LAB_PG), "-p", "55432",
-         "-c", "listen_addresses=", "-c", "unix_socket_permissions=0700"],
+        ["nsenter","--net=/run/netns/"+LAB_DB_NETNS,*drop,str(postgres),
+         "-D",str(LAB_DATA),"-c","config_file="+str(LAB_CONFIG/"postgresql.conf")],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
+        env={"PATH":"/usr/bin:/bin","LC_ALL":"C"})
     OWNED["pids"].append(proc)
-    deadline = time.time() + 15
-    while time.time() < deadline:
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
         if ENGINE_SOCKET.exists():
             info = ENGINE_SOCKET.lstat()
             require(stat.S_ISSOCK(info.st_mode) and info.st_uid == 70, "R4H_PG_SOCKET")
-            return proc.pid
+            ready=lab_psql(pg,"postgres",b"SELECT 1;")
+            require(ready.returncode==0 and ready.stdout.strip()==b"1", "R4H_PG_READY")
+            create=lab_psql(pg,"postgres",b"CREATE DATABASE folio OWNER folio;")
+            require(create.returncode==0 and not create.stderr,"R4H_LAB_DATABASE_CREATE")
+            return proc
         if proc.poll() is not None:
             raise Hold("R4H_PG_START_FAILED")
         time.sleep(0.1)
     raise Hold("R4H_PG_START_TIMEOUT")
 
+
+def provision_peer_scram(pg, run):
+    """Generate only this isolated cluster's synthetic folio password.
+    No production KIS token/approval, command-line or environment secret.
+    Store in tmpfs, excluded from durable archive; the engine uses its fixed path.
+    """
+    _isolated_lab_guard()
+    require(type(run) is str and HEX64.fullmatch(run) is not None,"R4H_RUN_ID")
+    path=ENGINE_ROOT/("peer-scram-"+run+".secret")
+    require(not lexists(path),"R4H_LAB_SCRAM_REPLAY")
+    password=secrets.token_hex(32)
+    sql=("SET password_encryption='scram-sha-256'; "
+         "ALTER ROLE folio PASSWORD '"+password+"';").encode()
+    result=lab_psql(pg,"folio",sql)
+    require(result.returncode==0 and not result.stderr,"R4H_LAB_SCRAM_SET")
+    proof=lab_psql(pg,"folio",b"SELECT rolpassword LIKE 'SCRAM-SHA-256$%' FROM pg_authid WHERE rolname='folio';")
+    require(proof.returncode==0 and not proof.stderr and proof.stdout.strip()==b"t",
+            "R4H_LAB_SCRAM_FORMAT")
+    _lab_exclusive_bytes(path,password.encode()+b"\n")
+    return _path_identity(path)
 
 
 def baseline_catalog(rows):
@@ -1250,32 +1421,49 @@ def observe_lab_catalog(pg):
            "SET LOCAL search_path=pg_catalog,pg_temp; "
            "SELECT coalesce(json_agg(json_build_array(kind,name,material) "
            "ORDER BY kind COLLATE \"C\",name COLLATE \"C\",material COLLATE \"C\"),'[]'::json) FROM ("
-           + CATALOG_SQL + ") reviewed; ROLLBACK;")
-    completed = subprocess.run(
-        [str(pg["psql"]), "-X", "-w", "-qAt", "-v", "ON_ERROR_STOP=1",
-         "-h", str(LAB_PG), "-p", "55432", "-U", "folio", "-d", "folio", "-c", sql],
-        check=False, capture_output=True, text=True, timeout=10,
-        env={"PATH": "/usr/bin:/bin", "LC_ALL": "C", "PGPASSFILE": "/nonexistent/r4h-passfile"},
-    )
-    require(completed.returncode == 0 and not completed.stderr and
-            len(completed.stdout.encode()) <= 2097152, "R4H_CATALOG_UNREADABLE")
+           + CATALOG_SQL + ") reviewed; ROLLBACK;").encode()
+    completed=lab_psql(pg,"folio",sql)
+    require(completed.returncode==0 and not completed.stderr and
+            len(completed.stdout)<=2097152,"R4H_CATALOG_UNREADABLE")
     return baseline_catalog(json.loads(completed.stdout))
 
 
 def apply_independent_schema(pg):
+    _isolated_lab_guard()
     schema = STAGE / "inbox" / "catalog-schema.sql"
-    if not schema.is_file():
-        raise Hold("R4H_CATALOG_SCHEMA_NOT_PROVISIONED")
-    raw, info = read_bytes(schema, 2_097_152)
-    require(info.st_uid in (0, 1000), "R4H_CATALOG_SCHEMA_OWNER")
-    completed = subprocess.run(
-        [str(pg["psql"]), "-h", str(LAB_PG), "-p", "55432", "-U", "folio", "-d", "folio",
-         "-v", "ON_ERROR_STOP=1", "-f", str(schema)],
-        check=False, capture_output=True, text=True, timeout=30,
-        env={**os.environ, "PGPASSFILE": "/dev/null"},
-    )
-    require(completed.returncode == 0, "R4H_CATALOG_SCHEMA_APPLY")
+    raw, info = read_bytes(schema, 2097152)
+    pin, pin_info = read_bytes(schema.with_suffix(".sha256"),65)
+    require(info.st_uid==0 and pin_info.st_uid==0 and
+            not info.st_mode&0o022 and not pin_info.st_mode&0o022
+            and pin==digest(raw).encode()+b"\n", "R4H_CATALOG_SCHEMA_PIN")
+    # This is an independently reviewed SQL-only restore. Never execute
+    # psql shell/include meta-commands from a schema artifact.
+    require(not any(line.lstrip().startswith(b"\\") for line in raw.splitlines()),
+            "R4H_CATALOG_SCHEMA_META")
+    completed=lab_psql(pg,"folio",raw,timeout=30)
+    require(completed.returncode==0 and not completed.stderr,"R4H_CATALOG_SCHEMA_APPLY")
     return digest(raw)
+
+
+def stage_lab_md06():
+    _isolated_lab_guard()
+    staged=STAGE/"md06"
+    projection=ENGINE_RUN/"md06-projection"
+    source=ENGINE_RUN/"md06-source"
+    shared=ENGINE_RUN/"md06-shared"
+    locks=ENGINE_RUN/"md06-locks"
+    for path in (projection,source,shared,locks):
+        path.mkdir(mode=0o700)
+    for name in SIX_SOURCES:
+        raw,info=read_bytes(staged/name,65536)
+        require(info.st_uid==0 and not info.st_mode&0o022,"R4H_MD06_STAGE_FILE")
+        dest=shared if name in SIX_SOURCES[-2:] else projection
+        _lab_exclusive_bytes(dest/name,raw)
+        if name in SIX_SOURCES[:3]:
+            _lab_exclusive_bytes(source/name,raw)
+    for path in (locks/"md08c4b-launcher.lock",shared/"md06-collector.lock"):
+        _lab_exclusive_bytes(path,b"")
+    return {name:digest(read_bytes(staged/name,65536)[0]) for name in SIX_SOURCES}
 
 
 def stage_lab_runtime(repo):
@@ -1284,16 +1472,12 @@ def stage_lab_runtime(repo):
     source_app = STAGE / "app"
     require(source_app.is_dir(), "R4H_LAB_SOURCE_MISSING")
     runtime_app = ENGINE_RUNTIME / "app"
-    if runtime_app.exists():
-        shutil.rmtree(runtime_app)
+    require(not lexists(runtime_app), "R4H_RUNTIME_APP_EXISTS")
     shutil.copytree(source_app, runtime_app, symlinks=False)
-    inbox = STAGE / "inbox"
-    tree = inbox / "runtime-tree"
-    venv_src = tree / "venv" if (tree / "venv").is_dir() else inbox / "candidate-venv"
+    venv_src = STAGE / "candidate-venv"
     require(venv_src.is_dir(), "R4H_CANDIDATE_VENV_MISSING")
     venv_dst = ENGINE_RUNTIME / "venv"
-    if venv_dst.exists():
-        shutil.rmtree(venv_dst)
+    require(not lexists(venv_dst), "R4H_RUNTIME_VENV_EXISTS")
     shutil.copytree(venv_src, venv_dst, symlinks=False)
     validation = runtime_app / "md08_f5n_r4g_validation.py"
     text = validation.read_text(encoding="utf-8")
@@ -1332,47 +1516,179 @@ def independent_engine_ready(preflight, catalog):
 
 
 def copy_independent_inputs():
-    inbox = STAGE / "inbox"
-    require(inbox.is_dir(), "R4H_INDEPENDENT_INPUTS_MISSING")
-    for name in ("review.json", "review.sha256"):
-        require(lexists(inbox / name), "R4H_INDEPENDENT_INPUTS_INCOMPLETE")
-    shutil.copy2(inbox / "review.json", ENGINE_ROOT / "review.json")
-    shutil.copy2(inbox / "review.sha256", ENGINE_ANCHOR)
-    for path in inbox.iterdir():
-        if path.name.startswith(("launch-review-", "owner-process-", "peer-",
-                                 "initial-state-", "timer-facts-", "catalog-evidence-",
-                                 "reviewed-")):
-            target_root = ENGINE_RUN if path.name.startswith("owner-") else ENGINE_ROOT
-            shutil.copy2(path, target_root / path.name)
-    for name in ("pg_hba.conf", "md08-tls.conf"):
-        require(lexists(inbox / name), "R4H_LAB_HBA_TLS_NOT_PROVISIONED")
-        shutil.copy2(inbox / name, LAB_CONFIG / name)
-    os.chmod(ENGINE_ROOT / "review.json", 0o444)
-    os.chmod(ENGINE_ANCHOR, 0o444)
+    """Legacy static review copies are never launch/closure authority.
+    A live per-scenario root publisher must bind actual IDs instead.
+    """
+    raise Hold("R4H_DYNAMIC_REVIEW_ROLE_PUBLICATION_REQUIRED")
+
+
+def _engine_modules():
+    """Load only from the already mounted root-owned immutable Lab runtime."""
+    _isolated_lab_guard()
+    require(bool(os.statvfs(ENGINE_RUNTIME).f_flag & os.ST_RDONLY),"R4H_RUNTIME_RO")
+    sys.path.insert(0,str(ENGINE_RUNTIME))
+    from app import md08_f5n_r4g_validation as v, md08_f5n_r4g_archive as archive
+    from app import md08_f5n_r4g_trace as trace, md08_f5n_r4g_lab as lab
+    from app import md08_f5n_r4g_coordinator as coordinator
+    from app import md08_f5n_r4g_machine as machine
+    from app.md08_f5n_authority import process_identity
+    require(all(Path(m.__file__).resolve().is_relative_to(ENGINE_RUNTIME)
+                for m in (v,archive,trace,lab,coordinator,machine))
+            and v.LAB_EXECUTION_READY and not v.d.LIVE_ENABLED
+            and not v.ops.ENABLED and not v.tx.TRANSITION_ENABLED,"R4H_LAB_ENGINE_SOURCE")
+    return v,archive,trace,lab,coordinator,machine,process_identity
+
+
+def _fixed_engine_cmd(code,*args):
+    return ["setpriv","--regid=70","--clear-groups","--no-new-privs",
+            "--bounding-set=-all","--inh-caps=-all","--ambient-caps=-all",
+            str(ENGINE_RUNTIME/"venv/bin/python"),"-I","-B","-c",
+            "import sys; sys.path.insert(0, '/opt/folio-sentry/f5n-r4g-validation'); "+code,*args]
+
+
+def _reap_owned_process(proc,timeout=3):
+    """Only the exact Popen child; never kill a PID taken from a journal."""
+    try:
+        return proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=2)
+        raise Hold("R4H_PROCESS_TIMEOUT")
 
 
 def invoke_existing_engine(scenario):
-    python = ENGINE_RUNTIME / "venv/bin/python"
-    require(python.is_file(), "R4H_LAB_PYTHON_MISSING")
-    env = {
-        "PATH": "/usr/bin:/bin",
-        "PYTHONDONTWRITEBYTECODE": "1",
-    }
-    completed = subprocess.run(
-        ["setpriv", "--no-new-privs", "--bounding-set=-all", "--inh-caps=-all",
-         "--ambient-caps=-all", str(python), "-I", "-B", "-c",
-         "import sys; sys.path.insert(0, '/opt/folio-sentry/f5n-r4g-validation'); "
-          "from app.md08_f5n_r4g_validation import run_validation; print(run_validation())"],
-        check=False, capture_output=True, text=True, timeout=R7_TOTAL + 5, env=env,
-    )
-    return {
-        "scenario": scenario,
-        "returncode": completed.returncode,
-        "stdout_sha256": digest((completed.stdout or "").encode()),
-        "stderr_sha256": digest((completed.stderr or "").encode()),
-        "production_admission": "HOLD",
-    }
+    """Bind dynamic launch authority to the actual new cap-zero engine parent.
+    The child blocks on an inherited one-byte pipe before invoking #114.
+    """
+    v,_,_,_,coordinator,_,process_identity=_engine_modules()
+    manifest_raw=v._read(v.MANIFEST,65536)
+    manifest=json.loads(manifest_raw)
+    require(manifest_raw==encode(manifest) and manifest["scenario"]==scenario,
+            "R4H_SCENARIO_MANIFEST_MISMATCH")
+    from app.md08_f5n_r4g_handoff import PURPOSE as HANDOFF_PURPOSE
+    require(v.validate_manifest(manifest,time.time())==manifest,"R4H_MANIFEST")
+    raw_fd,release_fd=os.pipe2(os.O_CLOEXEC)
+    proc=None
+    try:
+        code=("import os; "
+              "release=os.read(int(sys.argv[1]),1); os.close(int(sys.argv[1])); "
+              "release==b'R' or sys.exit(2); "
+              "from app.md08_f5n_r4g_validation import run_validation; "
+              "import json; print(json.dumps(run_validation(),sort_keys=True,separators=(',',':')))")
+        proc=subprocess.Popen(_fixed_engine_cmd(code,str(raw_fd)),pass_fds=(raw_fd,),
+                              stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                              env={"PATH":"/usr/bin:/bin"})
+        OWNED["pids"].append(proc)
+        os.close(raw_fd);raw_fd=-1
+        identity=process_identity(proc.pid)
+        require(proc.poll() is None and proc.pid!=os.getpid(),"R4H_ENGINE_START")
+        launch={"purpose":HANDOFF_PURPOSE,"run":manifest["run"],
+                "manifest_sha":digest(manifest_raw),"parent":identity,
+                "initial_state_sha":manifest["initial_state_sha"],"production_admission":"HOLD"}
+        coordinator._publish_validation_control(v.ROOT/("launch-review-"+manifest["run"]+".json"),encode(launch))
+        require(process_identity(proc.pid)==identity and proc.poll() is None,"R4H_ENGINE_PARENT_DRIFT")
+        require(os.write(release_fd,b"R")==1,"R4H_ENGINE_RELEASE")
+        os.close(release_fd);release_fd=-1
+        try:
+            out,err=proc.communicate(timeout=R7_TOTAL+2)
+        except subprocess.TimeoutExpired as exc:
+            try:
+                _reap_owned_process(proc,0)
+            except (Hold, OSError, subprocess.SubprocessError) as cleanup:
+                raise Hold("R4H_ENGINE_TIMEOUT_CLEANUP_HOLD") from cleanup
+            raise Hold("R4H_ENGINE_TIMEOUT") from exc
+        require(proc.returncode==0 and not err and len(out)<=65536,"R4H_ENGINE_HOLD")
+        parsed=json.loads(out)
+        require(parsed=={"scope":"ISOLATED_VALIDATION_CANDIDATE_ONLY",
+                         "capture_sha":parsed.get("capture_sha"),"production_admission":"HOLD"}
+                and type(parsed["capture_sha"]) is str and HEX64.fullmatch(parsed["capture_sha"]) is not None,
+                "R4H_ENGINE_RESULT")
+        return proc,parsed
+    finally:
+        if raw_fd>=0:os.close(raw_fd)
+        if release_fd>=0:os.close(release_fd)
+        if proc is not None and proc.poll() is None:
+            # Outer namespace cleanup owns this exact child and records its
+            # outcome separately from the original launch/validation error.
+            # Do not replace a primary failure with a second exception.
+            if sys.exc_info()[0] is None:
+                _reap_owned_process(proc,0)
 
+
+def publish_independent_closure(pg,run,postmaster,processes,result):
+    """After actual child wait and a separate local-socket PG query, re-read
+    the #114 originals, independently audit with its existing verifier,
+    publish the reviewed archive, then use the existing prior-run gate.
+    No synthesized monitor/peer/session records and no credential archival.
+    """
+    _isolated_lab_guard()
+    require(type(run) is str and HEX64.fullmatch(run) is not None,"R4H_RUN_ID")
+    require(postmaster in OWNED["pids"] and postmaster.poll() is None
+            and bool(processes) and postmaster not in processes
+            and len({p.pid for p in processes})==len(processes)
+            and set(processes)==set(OWNED["pids"])-{postmaster},
+            "R4H_CLOSURE_PROCESS_OWNERSHIP")
+    for proc in processes:
+        require(_reap_owned_process(proc)==0 and proc.poll()==0
+                and not Path("/proc",str(proc.pid)).exists(),"R4H_CLOSURE_PROCESS_REMAINS")
+    v,archive,trace,lab,coordinator,machine,_identity=_engine_modules()
+    root=v.ROOT/("run-"+run);observer=v.ROOT/("observer-"+run)
+    raw,source_sha=trace._read_complete_archive(root,0)
+    independent,independent_sha=trace._read_complete_archive(observer,0)
+    require("validation-hold.json" not in raw and "validation-complete.json" in raw
+            and not set(raw)&set(independent),"R4H_CLOSURE_ORIGINAL_SET")
+    manifest=json.loads(raw["validation-manifest.json"])
+    require(manifest["run"]==run and raw["validation-manifest.json"]==v._read(v.MANIFEST,65536)
+            and json.loads(raw["validation-complete.json"])=={
+                "purpose":v.PURPOSE,"run":run,"capture_sha":result["capture_sha"],
+                "production_admission":"HOLD"}
+            and result["capture_sha"]==digest(raw["validation-capture.json"]),"R4H_CLOSURE_RUN")
+    # Actual post-run observation, no role backend may remain. Use the
+    # separately scoped admin connection and exclude only its own backend.
+    query=b"""SELECT json_build_array(system_identifier::text,
+        (SELECT count(*) FROM pg_stat_activity WHERE backend_type='client backend'
+         AND pid<>pg_backend_pid())) FROM pg_control_system();"""
+    observed=lab_psql(pg,"folio",query)
+    require(observed.returncode==0 and not observed.stderr
+            and json.loads(observed.stdout)==[manifest["cluster"],0]
+            and postmaster.poll() is None,"R4H_CLOSURE_SESSION_REMAINS")
+    initial=json.loads(raw["validation-initial-state.json"])
+    require(raw["validation-initial-state.json"]==v._read(v.ROOT/("initial-state-"+run+".json"),65536),
+            "R4H_CLOSURE_INITIAL")
+    refresh_raw=raw["validation-md06-refresh.json"];refresh=json.loads(refresh_raw)
+    review={**initial["review_template"],"projection":refresh["after"]}
+    document={**initial["document_template"],"projection":refresh["after"],
+              "md06_generation":refresh["generation"],"md06_observation":refresh["observed"],
+              "md06_refresh_receipt":digest(refresh_raw)}
+    lab.verify_initial_binding(manifest,initial,review,document)
+    bound=trace.validation_binding(review,document,raw["validation-refresh-proof.json"])
+    require(machine.verify_session_originals(run,independent) is not None,"R4H_CLOSURE_SESSION_ORIGINALS")
+    material={"purpose":archive.PURPOSE,"run":run,"source_sha":source_sha,
+              "independent_sha":independent_sha,"review":review,"document":document,
+              "bound":bound,"production_admission":"HOLD"}
+    # This audit uses independent originals, not worker-created review/closure.
+    combined=archive._combine(run,material,raw,independent)
+    archive.require_r7_records(combined)
+    checked=trace._audit_validation_records(combined,source_sha,review=review,document=document,bound=bound)
+    require(checked["run"]==run and trace._read_complete_archive(root,0)==(raw,source_sha)
+            and trace._read_complete_archive(observer,0)==(independent,independent_sha),
+            "R4H_CLOSURE_SOURCE_DRIFT")
+    coordinator._publish_validation_control(v.ROOT/("reviewed-archive-input-"+run+".json"),encode(material))
+    published=archive.publish_validation_archive(run)
+    require(published["run"]==run and published["source_sha"]==source_sha
+            and published["production_admission"]=="HOLD","R4H_CLOSURE_ARCHIVE")
+    closure={"purpose":"F5N_R4G_INDEPENDENT_CLOSURE_V1","run":run,
+             "complete_sha":digest(raw["validation-complete.json"]),"archive_sha":published["archive_sha"],
+             "worker_reaped":True,"owned_sessions_absent":True,"production_admission":"HOLD"}
+    archive.verify_prior_archive(run,published["archive_sha"],raw["validation-complete.json"],
+                                raw["validation-capture.json"],raw["validation-reservation.json"])
+    coordinator._publish_validation_control(v.ROOT/("reviewed-closure-"+run+".json"),encode(closure))
+    v._prior_complete(root)
+    return closure
 
 
 def prior_closure_present(run):
@@ -1383,7 +1699,7 @@ def prior_closure_present(run):
                "from app import md08_f5n_r4g_validation as v; "
                "v._prior_complete(v.ROOT / ('run-' + sys.argv[1]))")
     result = subprocess.run(
-        ["setpriv", "--no-new-privs", "--bounding-set=-all", "--inh-caps=-all",
+        ["setpriv", "--regid=70", "--clear-groups", "--no-new-privs", "--bounding-set=-all", "--inh-caps=-all",
          "--ambient-caps=-all", str(ENGINE_RUNTIME / "venv/bin/python"),
          "-I", "-B", "-c", command, run], check=False, capture_output=True,
         timeout=10, env={"PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1"})
@@ -1412,55 +1728,14 @@ def provision_and_execute(repo, preflight, host_namespaces, attempted):
         "socket_uid": ENGINE_SOCKET.lstat().st_uid,
         "uids": {str(uid): pwd.getpwuid(uid).pw_name for uid in UIDS},
     }
-    schema_applied = False
-    try:
-        apply_independent_schema(pg)
-        schema_applied = True
-    except Hold as exc:
-        observations["schema_hold"] = exc.args[0]
-    catalog = observe_lab_catalog(pg)
-    observations["catalog"] = catalog
-    observations["schema_applied"] = schema_applied
-    missing = independent_engine_ready(preflight, catalog)
-    if missing:
-        raise Hold("R4H_INDEPENDENT_PROVISION_INCOMPLETE")
-    copy_independent_inputs()
+    observations["schema_sha"]=apply_independent_schema(pg)
+    observations["catalog"]=observe_lab_catalog(pg)
+    observations["md06_digests"]=stage_lab_md06()
     stage_lab_runtime(repo)
-    drop = subprocess.run(
-        ["setpriv", "--no-new-privs", "--bounding-set=-all", "--inh-caps=-all",
-         "--ambient-caps=-all", sys.executable, "-I", "-B",
-         str(STAGE / "md08f5n_r4h_minipc_launcher.py"),
-         "--caps-dropped-observe"],
-        check=False, capture_output=True, text=True, timeout=10,
-    )
-    require(drop.returncode == 0, "R4H_CAP_DROP")
-    for scenario in SCENARIOS:
-        review = json.loads((ENGINE_ROOT / "review.json").read_text(encoding="utf-8"))
-        require(review.get("scenario") == scenario, "R4H_SCENARIO_MANIFEST_MISMATCH")
-        record = {"scenario": scenario, "status": "ATTEMPTED_NO_RESULT"}
-        attempted.append(record)
-        result = invoke_existing_engine(scenario)
-        record.update(result)
-        if result["returncode"] != 0:
-            raise Hold("R4H_SCENARIO_HOLD")
-        run = review.get("run")
-        require(type(run) is str and HEX64.fullmatch(run) is not None, "R4H_RUN_ID")
-        if scenario != SCENARIOS[-1]:
-            require(prior_closure_present(run), "R4H_INDEPENDENT_CLOSURE_NOT_PREISSUED")
-            # Next review has to bind a fresh cluster baseline, live roles
-            # and source generation. A pre-copied review is not authority.
-            raise Hold("R4H_NEXT_DYNAMIC_REVIEW_NOT_CONNECTED")
-    return {
-        "purpose": PURPOSE,
-        "mode": "execute",
-        "status": "HOLD",
-        "code": "R4H_ENGINE_RETURNED_WITHOUT_INDEPENDENT_ARCHIVE_REVIEW",
-        "observations": observations,
-        "scenarios_attempted": attempted,
-        "production_admission": "HOLD",
-        "automatic_retry": False,
-        "actual_pass_claimed": False,
-    }
+    # The dynamic role/manifest publisher must create all per-scenario
+    # authority and observe live owner/peer processes. No pre-issued
+    # independent review is accepted as a replacement.
+    raise Hold("R4H_DYNAMIC_REVIEW_ROLE_PUBLICATION_REQUIRED")
 
 
 

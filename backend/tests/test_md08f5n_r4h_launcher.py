@@ -349,7 +349,7 @@ class FixedPeerAuthenticationContract(unittest.TestCase):
                 with self.subTest(phase=phase, address=address):
                     self.assertEqual(first_method(config, address), b"scram-sha-256")
 
-    def test_fixed_peer_connector_disallows_password_sources_and_launcher_holds(self):
+    def test_fixed_peer_connector_uses_only_run_scoped_password_and_launcher_holds(self):
         peer_source = (APP / "md08_f5n_r4g_lab_peer.py").read_text()
         tree = ast.parse(peer_source)
         function = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
@@ -362,7 +362,7 @@ class FixedPeerAuthenticationContract(unittest.TestCase):
         self.assertEqual(call.args, [])
         kwargs = {kw.arg: kw.value for kw in call.keywords}
         self.assertNotIn(None, kwargs)  # no hidden **kwargs credential source
-        self.assertNotIn("password", kwargs)
+        self.assertEqual(ast.unparse(kwargs["password"]), "password")
         self.assertNotIn("service", kwargs)
         self.assertEqual(ast.literal_eval(kwargs["passfile"]), "/dev/null")
         self.assertEqual(ast.literal_eval(kwargs["user"]), "folio")
@@ -372,10 +372,155 @@ class FixedPeerAuthenticationContract(unittest.TestCase):
         self.assertIn('not any(k.startswith("PG") for k in os.environ)',
                       ast.get_source_segment(peer_source, runtime))
         module = load()
-        facts, holds = module.observe_merged_conflicts()
-        self.assertEqual(holds, ["R4H_FIXED_PEER_SCRAM_CREDENTIAL_UNAVAILABLE"])
+        facts, holds = module.observe_merged_conflicts(ROOT)
+        self.assertEqual(holds, [])
+        self.assertEqual(facts["fixed_peer_authentication"]["status"],
+                         "CONNECTOR_SOURCE_PINNED_NOT_EXECUTED")
         self.assertFalse(module.REAL_PROVISIONING_LINKED)
         self.assertEqual(facts["fixed_peer_authentication"]["actual_pg_connection_attempts"], 0)
+
+
+class RunScopedLabScram(unittest.TestCase):
+    def setUp(self):
+        from app import md08_f5n_r4g_lab_peer as peer
+        from app import md08_f5n_r4g_validation as validation
+        self.peer, self.validation = peer, validation
+        self.run = {"run": "a"*64}
+        self.review = {"approval": None, "db_ip": "10.88.0.1"}
+        self.row = {"address": "10.88.0.2"}
+
+    def test_unix_socket_still_has_no_password(self):
+        with patch.object(self.validation, "LAB_EXECUTION_READY", True), \
+                patch.object(self.peer.os, "geteuid", return_value=0):
+            self.assertIsNone(self.peer._lab_scram_password(
+                self.run, "backend", {"address": None}, self.review))
+
+    def test_disabled_lab_production_approval_and_public_address_fail_closed(self):
+        for enabled, approval, address in (
+                (False, None, "10.88.0.2"),
+                (True, "a"*64, "10.88.0.2"),
+                (True, None, "1.1.1.1")):
+            with self.subTest(enabled=enabled, approval=approval, address=address), \
+                    patch.object(self.validation, "LAB_EXECUTION_READY", enabled), \
+                    patch.object(self.peer.os, "geteuid", return_value=0):
+                with self.assertRaises(Exception):
+                    self.peer._lab_scram_password(self.run, "relay", {"address": address},
+                                        {**self.review, "approval": approval})
+
+    def test_exact_run_file_owner_mode_format_and_identity(self):
+        import stat
+        from contextlib import ExitStack
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); root.chmod(0o700)
+            path=root/("peer-scram-"+self.run["run"]+".secret")
+            path.write_bytes(b"b"*64+b"\n");path.chmod(0o600)
+            real_lstat=Path.lstat
+            # Simulate UID0 only; retain all actual inode/type/mode checks.
+            def lstat(p):
+                st=real_lstat(p)
+                names=("st_dev","st_ino","st_mode","st_nlink","st_size",
+                       "st_uid","st_gid","st_mtime_ns","st_ctime_ns")
+                return SimpleNamespace(**{n:0 if n=="st_uid" else getattr(st,n) for n in names})
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(self.validation,"LAB_EXECUTION_READY",True))
+                stack.enter_context(patch.object(self.validation,"ROOT",root))
+                stack.enter_context(patch.object(self.peer.os,"geteuid",return_value=0))
+                stack.enter_context(patch.object(Path,"lstat",lstat))
+                stack.enter_context(patch.object(self.validation,"_read",side_effect=lambda p,c:p.read_bytes()))
+                self.assertEqual(self.peer._lab_scram_password(
+                    self.run,"relay",self.row,self.review),"b"*64)
+                with self.assertRaises(Exception):
+                    self.peer._lab_scram_password({"run":"c"*64},"relay",self.row,self.review)
+                path.chmod(0o644)
+                with self.assertRaises(Exception):
+                    self.peer._lab_scram_password(self.run,"relay",self.row,self.review)
+                path.chmod(0o600);path.write_bytes(b"Z"*64+b"\n")
+                with self.assertRaises(Exception):
+                    self.peer._lab_scram_password(self.run,"relay",self.row,self.review)
+                path.unlink();path.symlink_to("/dev/null")
+                with self.assertRaises(Exception):
+                    self.peer._lab_scram_password(self.run,"relay",self.row,self.review)
+
+    def test_synthetic_credential_sql_stdin_only_and_exclusive_file(self):
+        m=load()
+        completed=SimpleNamespace(returncode=0,stderr=b"",stdout=b"t\n")
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(m,"ENGINE_ROOT",Path(tmp)), \
+                patch.object(m,"_isolated_lab_guard"), \
+                patch.object(m,"lab_psql",return_value=completed) as sql, \
+                patch.object(m,"_lab_exclusive_bytes") as write, \
+                patch.object(m,"_path_identity",return_value=(1,2)):
+            self.assertEqual(m.provision_peer_scram({},self.run["run"]),(1,2))
+            self.assertEqual(sql.call_count,2)
+            secret=write.call_args.args[1]
+            self.assertRegex(secret,rb"^[a-f0-9]{64}\n$")
+            self.assertIn(secret.strip(),sql.call_args_list[0].args[2])
+            self.assertNotIn(secret.strip(),sql.call_args_list[1].args[2])
+            self.assertEqual(write.call_args.args[0].name,"peer-scram-"+self.run["run"]+".secret")
+            self.assertNotIn(secret.strip(),repr(write.call_args.kwargs).encode())
+
+    def test_scram_set_failure_never_publishes_file(self):
+        m=load()
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(m,"ENGINE_ROOT",Path(tmp)), \
+                patch.object(m,"_isolated_lab_guard"), \
+                patch.object(m,"lab_psql",return_value=SimpleNamespace(
+                    returncode=1,stderr=b"failure",stdout=b"")) as sql, \
+                patch.object(m,"_lab_exclusive_bytes") as write:
+            with self.assertRaisesRegex(m.Hold,"R4H_LAB_SCRAM_SET"):
+                m.provision_peer_scram({},self.run["run"])
+            sql.assert_called_once()
+            write.assert_not_called()
+
+    def test_fixed_peer_delta_pin_and_other_source_drift_hold(self):
+        m=load()
+        self.assertEqual(m.observe_merged_conflicts(ROOT)[1],[])
+        with tempfile.TemporaryDirectory() as tmp:
+            peer=Path(tmp)/m.LAB_PEER_PATH
+            peer.parent.mkdir(parents=True);peer.write_text("changed")
+            self.assertEqual(m.observe_merged_conflicts(Path(tmp))[1],[m.FIXED_PEER_AUTH_HOLD])
+
+
+class LabR2LinkBoundary(unittest.TestCase):
+    def test_no_engine_archive_if_owned_process_missing(self):
+        from unittest.mock import Mock
+        m=load()
+        postmaster=Mock();postmaster.pid=10;postmaster.poll.return_value=None
+        engine=Mock();engine.pid=11
+        owner=Mock();owner.pid=12
+        with patch.object(m,"_isolated_lab_guard"), \
+                patch.object(m,"OWNED",{"pids":[postmaster,engine,owner]}), \
+                patch.object(m,"_engine_modules") as modules:
+            with self.assertRaisesRegex(m.Hold,"R4H_CLOSURE_PROCESS_OWNERSHIP"):
+                m.publish_independent_closure({},"a"*64,postmaster,[engine],{})
+            modules.assert_not_called()
+
+    def test_failed_child_exit_cannot_publish_archive(self):
+        from unittest.mock import Mock
+        m=load()
+        postmaster=Mock();postmaster.pid=10;postmaster.poll.return_value=None
+        engine=Mock();engine.pid=11;engine.wait.return_value=1
+        with patch.object(m,"_isolated_lab_guard"), \
+                patch.object(m,"OWNED",{"pids":[postmaster,engine]}), \
+                patch.object(m,"_engine_modules") as modules:
+            with self.assertRaisesRegex(m.Hold,"R4H_CLOSURE_PROCESS_REMAINS"):
+                m.publish_independent_closure({},"a"*64,postmaster,[engine],{})
+            modules.assert_not_called()
+
+    def test_unverified_hba_or_tls_cannot_start_lab(self):
+        m=load()
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);(root/"inbox").mkdir()
+            (root/"inbox"/"pg_hba.conf").write_bytes(b"host all all all trust\n")
+            (root/"inbox"/"md08-tls.conf").write_bytes(b"ssl = off\n")
+            with patch.object(m,"STAGE",root):
+                with self.assertRaisesRegex(m.Hold,"R4H_LAB_BASELINE_CONFIG_PIN"):
+                    m._baseline_config_bytes()
+
+    def test_static_review_cannot_be_used_as_live_authority(self):
+        m=load()
+        with self.assertRaisesRegex(m.Hold,"R4H_DYNAMIC_REVIEW_ROLE_PUBLICATION_REQUIRED"):
+            m.copy_independent_inputs()
 
 if __name__ == "__main__":
     unittest.main()

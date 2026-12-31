@@ -3,7 +3,8 @@
 A peer process already in its reviewed network context can report only the
 fixed self-identity query of an actual read-only PG connection. The root
 checker still has to corroborate the address and PID through pg_stat_activity.
-No synthetic address, reconnect or credentials accepted by this protocol.
+No synthetic address, reconnect or caller-supplied credentials accepted.
+Private TCP uses only a newly provisioned, run-scoped Lab SCRAM secret.
 """
 import json
 import math
@@ -139,6 +140,38 @@ def _peer_runtime(manifest,role,reviewed):
             "R4G_R8_PEER_NAMESPACE")
 
 
+def _lab_scram_password(manifest, role, row, review):
+    """Fixed root-only Lab credential; never an IPC input or PG environment.
+    The caller has already verified the live manifest, peer identity, durable
+    one-shot claim and remaining deadline. Unix socket roles retain trust.
+    """
+    from . import md08_f5n_r4g_validation as v
+    require(v.LAB_EXECUTION_READY and not d.LIVE_ENABLED and not ops.ENABLED
+            and not v.tx.TRANSITION_ENABLED and os.geteuid()==0
+            and review["approval"] is None and role in ROLES
+            and ops.hex64(manifest["run"]), "R4G_LAB_PEER_SCRAM_SCOPE")
+    if row["address"] is None:
+        return None
+    private_address(row["address"])
+    private_address(review["db_ip"])
+    path=v.ROOT/("peer-scram-"+manifest["run"]+".secret")
+    root=v.ROOT.lstat()
+    require(v.ROOT.resolve(strict=True)==v.ROOT and root.st_uid==0
+            and root.st_mode==stat.S_IFDIR|0o700, "R4G_LAB_PEER_SCRAM_ROOT")
+    try:
+        first=path.lstat()
+        require(first.st_mode==stat.S_IFREG|0o600 and first.st_uid==0
+                and first.st_nlink==1 and first.st_size==65, "R4G_LAB_PEER_SCRAM_FILE")
+        raw=v._read(path,65)
+        last=path.lstat()
+        from .md08_f5n_prearm import _sig
+        require(_sig(first)==_sig(last) and len(raw)==65 and raw[-1:]==b"\n"
+                and ops.hex64(raw[:-1].decode("ascii")), "R4G_LAB_PEER_SCRAM_FILE")
+        return raw[:-1].decode("ascii")
+    except (OSError, UnicodeError):
+        require(False,"R4G_LAB_PEER_SCRAM_FILE")
+
+
 def serve_phase_peer(channel,manifest,review,phase,role,end,wall_end):
     """Fixed one-shot actual connection only after a durable original intent.
     Requires independently provisioned phase role + network; no reconnect.
@@ -178,9 +211,11 @@ def serve_phase_peer(channel,manifest,review,phase,role,end,wall_end):
     import psycopg
     remain=left();require(remain>=2,"R4G_R8_PEER_CONNECT_WINDOW")
     host=str(v.SOCKET.parent) if row["address"] is None else private_address(review["db_ip"])
-    # No host port, production endpoint, credentials or arbitrary query.
+    # No host port, production endpoint, caller credentials or arbitrary query.
+    password=_lab_scram_password(manifest,role,row,review)
+    remain=left();require(remain>=2,"R4G_R8_PEER_CONNECT_WINDOW")
     with psycopg.connect(host=host,port=55432,user="folio",dbname="folio",passfile="/dev/null",
-            sslmode="disable",connect_timeout=min(3,int(remain)),autocommit=True,
+            password=password,sslmode="disable",connect_timeout=min(3,int(remain)),autocommit=True,
             options=d.startup_options(left,cap=d.dispatch_timeout(left))+" -c default_transaction_read_only=on") as db:
         pid=check._driver_pid(db)
         require(ledger_intent(manifest,phase,role,req["sequence"],req["slot"])==original,"R4G_R8_PEER_LEDGER_DRIFT")

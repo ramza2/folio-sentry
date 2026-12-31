@@ -43,3 +43,51 @@
 ## 실행 제한
 
 이 Draft는 실제 인수검사에 사용하지 않는다. 운영 전환, KIS, 신규 토큰, 운영 승인 발급·소비, MD08 활성화, 이미지 pull/build, 자동 재시도, 기존 증적 삭제/덮어쓰기는 금지한다. 실제 격리 PG17 실행 없이 테스트한다. `PRODUCTION_ADMISSION=HOLD` 유지.
+
+## R2 — 승인된 Lab 전용 SCRAM delta 및 연결부 개발 (Draft / HOLD)
+
+#114 기준에서 유일하게 변경된 엔진 파일은 `md08_f5n_r4g_lab_peer.py` 이다.
+기존 blob `59a251e991d5e67d78c6783f21471c923e9b5a73`, 신규 blob
+`22f301325f33c2edfc670e85e37dc6482338aee7` 을 구분하고, 나머지 app 파일은
+기준 commit의 blob과 동일해야 한다. 실제 gate는 변경하지 않는다.
+
+- TCP peer는 기존 역할/manifest/namespace/일회성 ledger claim 확인 이후에만
+  별도 Lab PG의 신규 합성 SCRAM 자격을 fixed root/run 경로에서 읽는다.
+  UID0, 0600, 단일 링크, 65바이트의 정확한 형식 및 안정 inode가 필수다.
+  Unix socket peer는 비밀번호를 사용하지 않는다. 운영 자격/PG 환경/서비스 설정,
+  HBA trust 완화, 재접속은 허용하지 않는다.
+- Launcher에 고정 PG17 local socket·PGDATA, 별도 DB/두 peer /32 네트워크,
+  기존 7개 HBA/TLS 바이트 pin, split UID ACL, 합성 자격 SQL stdin 발급 및
+  읽기 전용 SCRAM 형식 확인, pinned venv·MD06 staged source 준비 코드를 보완했다.
+  이미지 pull/build 및 운영 DB 자격 접근은 없다. host PG17 binary 경로만 대상으로
+  하며 pinned Docker 이미지에서 host namespace를 연결하는 경로는 미완료다.
+- 고정 엔진의 실제 cap-zero launcher PID 결합, 기존 Archive/closure auditor 재사용,
+  실제 자식 exit와 local PG 남은 세션 검증 이후에만 독립 증적 발행을 시도하도록
+  개발했다. 이 보조 함수들은 아직 실제 scenario pipeline에 연결되지 않았다.
+  불완전한 정적 review 복사로 독립 증적을 발행하지 않는다.
+
+집중 오프라인 검사: Launcher 33/33 PASS (기존 23개, 추가 10개;
+비밀번호 없음 검사 1건은 승인된 Lab-only 계약으로 갱신). 관련 #114 peer
+회귀 검사 R4G-R5 39/39, R4G-R8 20/20 PASS. 총 92개 검사 PASS.
+테스트는 로컬에서만 수행했으며 실제 PG17/Docker/TCP는 실행하지 않았다.
+기존 142개와 합성 세 시나리오 SUCCESS는 이전 증적으로 유지하며 이번 변경으로
+실제 PG17 SUCCESS 또는 실제 시간 실측으로 승격하지 않는다.
+
+독립 소스 검토에서 발견된 남은 완료조건:
+
+1. 실제 PG17 host binary 여부 및 기존 이미지 전용 구성 경로, 독립적으로 승인된
+   schema 원본과 정확한 189개 catalog 복원. 현재 read-only MiniPC 증적으로
+   host binary 및 필요한 schema artifact를 확인할 수 없다.
+2. #114의 refresh.prepared()가 publication 전에 기존 linked snapshot의
+   신선도를 검증한다. 보존된 MD06 6개 파일은 시각 연결이 일치해도
+   MiniPC 사전검증에서 약 179594초 경과. 별도 Lab 복사본의 fresh linked
+   publication과 실제 host timer facts의 최신 결합이 아직 미완료다.
+   운영 MD06을 수정하거나 stale 검사 완화하지 않는다.
+3. 실제 per-scenario manifest, 초기 catalog/loaded generation, 별도 UID1000
+   owner 및 distinct TCP/local peer process template 발행, 세 시나리오 순차
+   초기 상태 복구와 archive 지속 보존·전체 프로세스 회수 연결이 미완료다.
+
+따라서 R2는 연결부의 중간 Draft다. `REAL_PROVISIONING_LINKED=False` 와
+`R4H_LIVE_PROVISIONING_LINK_NOT_IMPLEMENTED` 유지. 실제 실행·병합 준비 PASS
+아니다. 기존 운영/증적 미변경, KIS·토큰·운영 승인 발급/소비 없음,
+격리 실행 없음, production admission HOLD.
