@@ -2,6 +2,7 @@
 from datetime import datetime, timezone
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import socket
@@ -59,6 +60,30 @@ class HandoffTests(TestCase):
         with self.assertRaises(tx.Hold):
             d.verify_phase_record(record,{"wall_end":1060,"monotonic_end":110},{},12,"forward",
                                   now=1005,mono=55)
+
+    def test_forward_float_boundary_preserves_strict_common_cap(self):
+        # Crossing a binary exponent boundary can round the two equivalent
+        # deadline expressions differently. Both clock domains must agree.
+        cases = (
+            ("monotonic", 1800000000., 8153.045066252865, "phase_mono_end"),
+            ("wall", 1073741791.6293269, 1000., "phase_wall_end"),
+        )
+        reserve = d.INVERSE_SECONDS + d.FINAL_SECONDS + d.HANDOFF_SECONDS
+        for name,wall,mono,key in cases:
+            with self.subTest(clock=name):
+                b = d.Deadline.reserve(wall+60,mono+60,wall,wall=wall,monotonic=mono)
+                self.assertEqual((b.wall_end,b.monotonic_end),(wall+55,mono+55))
+                common = {"wall_end":b.wall_end,"monotonic_end":b.monotonic_end}
+                now, tick = wall+.001, mono+.001
+                with patch.object(d.time,"time",return_value=now),patch.object(d.time,"monotonic",return_value=tick):
+                    record = d.phase_record(b,{},12)
+                self.assertGreater(d.verify_phase_record(record,common,{},12,"forward",now=now,mono=tick),0)
+                self.assertLessEqual(record["phase_wall_end"],min(wall+d.FORWARD_SECONDS-d.HANDOFF_SECONDS,b.wall_end-reserve))
+                self.assertLessEqual(record["phase_mono_end"],min(mono+d.FORWARD_SECONDS-d.HANDOFF_SECONDS,b.monotonic_end-reserve))
+                cap = common["wall_end" if name == "wall" else "monotonic_end"]-reserve
+                extended = {**record,key:math.nextafter(cap,math.inf)}
+                with self.assertRaisesRegex(tx.Hold,"DB_R2_PHASE_EXTENSION"):
+                    d.verify_phase_record(extended,common,{},12,"forward",now=now,mono=tick)
 
     def test_reaped_nonzero_exit_not_unreaped(self):
         session=d.Session(Mock(),Mock(),lambda:1.)
