@@ -1,66 +1,33 @@
-# MD08C5-F5N-R4-H — MiniPC 격리 PG17 3시나리오 준비 launcher (Draft / HOLD)
+# MD08C5-F5N-R4-H-R1 — MiniPC 격리 PG17 Launcher 연결부 (Draft / HOLD)
 
-기준 main `1281d1484024dd8b324ebe2c478b29e3a0d594cf` (PR #114). 운영 Git `b7cc604858cf3bbff35167f1a553be01a1399e83` 및 `/home/ramza/folio-sentry` 는 읽기 전용으로만 관측한다.
+기준 main `1281d1484024dd8b324ebe2c478b29e3a0d594cf` (PR #114). 운영 Git `b7cc604858cf3bbff35167f1a553be01a1399e83` 및 `/home/ramza/folio-sentry` 는 변경하지 않는다. #114 엔진의 소스, 검증 조건, 4개 merged gate는 변경하지 않는다.
 
-이 문서는 **준비 코드**다. Cloud/CI는 실제 PG17, Docker, KIS, 토큰, 운영 승인을 실행하지 않는다. 실제 MiniPC 실행 PASS를 주장하지 않는다.
+**실제 격리 실행 준비 완료가 아니다.** R1은 잘못된 기존 증적/경로 연결과 fail-open 결함을 수정한 Draft 중간 결과다. `REAL_PROVISIONING_LINKED=False` 는 실제 역할/독립 증적 발행 경로가 완성되지 않았음을 나타낸다. 이 값은 실행 인자나 환경 변수로 변경할 수 없으며, 임의로 변경해서 실행하지 않는다. `--confirm` 및 내부 child 진입점도 HOLD이다. 아래의 root 준비 코드 및 엔진 호출 보완은 미실행 개발 코드이며 실환경 검증이 아니다.
 
-## 범위
+## 변경 사항
 
-- 단일 PuTTY launcher: `backend/scripts/md08f5n_r4h_minipc_launcher.py`
-- 기본 동작은 읽기 전용 preflight
-- `--confirm F5N_R4H_MINIPC_ISOLATED_PREPARE_AND_EXECUTE` 일 때만 준비+실행을 시도
-- MiniPC root에서 provision blocker가 없으면 격리 namespace에서 tmpfs overlay, loopback runner, private peer netns, UID 70 PG17 전용 소켓을 실제로 준비한다
-- 기존 고정 엔진 `run_validation` / `parent_run` / MD06 refresh / ACL·TLS·HBA / Monitor·Witness / independent archive 를 그대로 사용
-- 독립 입력함 `evidence/f5n-r4h-independent-inputs` 가 없으면 엔진을 호출하지 않고 HOLD
-- merged 4 gate (`LAB_EXECUTION_READY`, `LIVE_ENABLED`, `ENABLED`, `TRANSITION_ENABLED`) 는 OFF 유지
-- 신규 host 쓰기는 `/home/ramza/.foliosentry-archive/tools` 및 `/home/ramza/.foliosentry-archive/evidence` 만 허용
+- 실제 R4F 후보 venv 위치 및 1,732개 파일·779개 pyc를 포함한 기존 manifest 방식 사용. 설치·재컴파일 없음. root immutable runtime pin과 역사적 후보 manifest pin을 구분.
+- MD06 source, projection, shared의 정확한 6개 경로 및 3개 원본 바이트 대조.
+- 기존 PostgreSQL 이미지의 고정 ID를 읽기 전용으로 확인할 수 있게 보완. 이미지 존재는 PG17 Lab 실행 가능 판정이 아님.
+- 실제 PG17 189개 baseline catalog의 원본 digest `9f64b93daff604ce9499298bbb6d97a61f35b7858c27ee62e3994d44aa013330` 완전 일치 조건. 행 수만 같으면 HOLD.
+- 수집 KR/US 및 백업 timer의 대상 서비스, queued jobs, active/waiting, 600초 margin 재검사. 기존 3개 운영 lock을 생성·수정 없이 독점 획득하도록 연결. 현재 실제 진입은 차단.
+- 최초 HOLD에 예약/준비 생성 금지, 기존 stage 덮어쓰기·삭제 금지, 고정 신규 실행 슬롯, 실제 시도 기록을 보존, cleanup 결과를 최초 오류와 구분.
+- `-I` Python에 무효인 PYTHONPATH 의존 제거, RO bind remount 실패 차단, 다음 시나리오에서 #114 `_prior_complete` 검증 재사용. 미검증 사전 발행 closure/다음 review 단순 복사로 진행하지 않음.
 
-재사용 pin (재실행·재측정 아님):
+## 기존 증적
 
-- 후보 venv tree `38c386f68923f01e5361595fa2b91cee76ea6aa5d0eaec99cb9003e901134009`
-- R4F-R2 journal `eb1d0c72d83f1c21d9e284116265f246c51d327e356dcef0c58d52b9c473c4be`
-- 600초 timer margin, R7 25/25/5/전체 60초
+- 142개 집중 PASS, 3개 합성 시나리오 SUCCESS: 기존 증적으로 재사용. 실제 PG17 전환 시간으로 승격하지 않음.
+- 신규 Launcher 기존 9개 및 추가 12개 오프라인 검사: 21/21 PASS (ChatGPT 개발 환경, 실제 MiniPC 미실행).
+- 기존 후보 venv tree `38c386f68923f01e5361595fa2b91cee76ea6aa5d0eaec99cb9003e901134009`.
+- R4F-R2 journal `eb1d0c72d83f1c21d9e284116265f246c51d327e356dcef0c58d52b9c473c4be`.
+- 600초 안전조건, R7 forward/inverse/final/total 25/25/5/60초 계약 유지.
 
-## MiniPC 실행 (ChatGPT 검토 후 사용자만)
+## 잔여 필수 연결부 (실행 및 병합 전)
 
-읽기 전용:
+1. **D01:** 기존 Docker PG17 이미지와 host Python/UID70·1000, 공유 PID/마운트 및 분리 네트워크를 연결하는 실제 Lab provisioning 미완료. host PG17 binaries가 없으면 이미지가 있어도 HOLD.
+2. **D02:** 실제 cluster/initial-state/launch authority/UID1000 owner 및 distinct peer, timer/MD06/catalog의 독립 관측에서 실행 시점 root 검토 원본을 발행하는 고정 경로 미완료. 실행 후 independent archive review/closure 발행과 다음 시나리오 초기 상태 복구·신규 세대 결합 미완료. R7 runner가 자체 발행한 증적을 독립 pin으로 대체하지 않는다.
+3. **D03:** 현재 오프라인 연결부 보완만 확인됨. 실제 namespace/PID 생성·격리 종료·잔여 리소스 회수·호스트 재검증 및 실행별 전체 시간 실측 미검증.
 
-운영 Git `/home/ramza/folio-sentry` 는 `--repo` 로 쓰지 않는다. 검토된 소스 복사본을 archive 아래에 둔다.
+## 실행 제한
 
-```bash
-python3 -I -B /home/ramza/.foliosentry-archive/tools/md08f5n_r4h_minipc_launcher.py \
-  --preflight-only --repo /home/ramza/.foliosentry-archive/tools/reviewed-src
-```
-
-검토 후 준비+실행 시도 (root, host `ramzaminiserver`):
-
-```bash
-sudo python3 -I -B /home/ramza/.foliosentry-archive/tools/md08f5n_r4h_minipc_launcher.py \
-  --repo /home/ramza/.foliosentry-archive/tools/reviewed-src \
-  --confirm F5N_R4H_MINIPC_ISOLATED_PREPARE_AND_EXECUTE
-```
-
-실패/불확정 시 정지하고 소유 lab 자원만 정리한다. 자동 재시도 없음. 독립 archive/closure pin 없이 다음 시나리오로 넘어가지 않는다.
-
-## 남은 HOLD / merged 충돌
-
-launcher는 아래를 관측하지 못하면 실행을 시작하지 않는다. 신뢰 원본을 임의 생성하지 않는다.
-
-| 코드 | 파일/제약 |
-|---|---|
-| `R4H_NOT_MINIPC_HOST` | host `ramzaminiserver` 아님 |
-| `R4H_ENGINE_PATH_ALREADY_PRESENT` | merged 경로 `/var/lib/folio-sentry/f5n-r4g-validation`, `/opt/folio-sentry/f5n-r4g-validation`, `/etc/folio-sentry/f5n-r4g-validation.sha256`, `/run/f5n-r4g-validation` 가 이미 있으면 변경하지 않음 |
-| archive prefix vs merged paths | `md08_f5n_r4g_validation.py` ROOT/RUNTIME/ANCHOR/SOCKET 는 archive 밖. host 쓰기는 archive만, 격리 mount bind만 허용 |
-| `/home/ramza` FORBIDDEN | `md08_f5n_r4g_validation.py` `FORBIDDEN` 에 `/home/ramza` 포함. 격리 mnt ns에서 숨겨야 함 |
-| `R4H_PG17_BINARIES_MISSING` | Docker pull/build 금지. host PG17 `postgres`/`initdb`/`psql` 필요 |
-| `R4H_CATALOG_BASELINE_ROWS` | `md08_f5n_r4g_checker.py` baseline `len(rows)==189`. fresh initdb는 HOLD |
-| `R4H_INSTALLED_CATALOG_PIN_MISSING` | installed catalog pin 독립 원본 없음 |
-| `R4H_CANDIDATE_VENV_PIN_UNVERIFIED` | 기존 후보 venv tree pin 재확인 전 HOLD |
-| `R4H_INDEPENDENT_INPUTS_MISSING` | `evidence/f5n-r4h-independent-inputs` 독립 원본 없음. launcher가 review/launch/owner/peer/HBA/TLS/catalog schema를 만들지 않음 |
-| `R4H_INDEPENDENT_PROVISION_INCOMPLETE` | 격리 관측 후에도 189행 catalog·pin·review가 부족하면 엔진 호출 전 HOLD |
-| `R4H_INDEPENDENT_CLOSURE_NOT_PREISSUED` | 다음 시나리오 전에 `reviewed-closure-*` 가 독립 발행되어야 함 (`md08_f5n_r4g_archive.py`, `md08_f5n_r4g_validation.py` `_prior_complete`) |
-| `R4H_TIMER_MARGIN` | 실제 `systemctl --user` 관측 후 600초 미만이면 HOLD |
-| `R4H_R2_JOURNAL_*` | R2 journal pin 재읽기 실패 시 HOLD |
-| `R4H_MD06_*` | live MD06 6원본 독립 재읽기 실패 시 HOLD |
-
-`LAB_EXECUTION_READY=False` 인 merged 코드에서는 `run_validation` 이 `R4G_VALIDATION_CONCRETE_PATH_NOT_READY` 로 닫힌다. lab 전용 immutable 복사본에서만, 독립 관측이 모두 끝난 뒤 gate를 켤 수 있다. 이 Draft는 그 복사본을 운영 경로에 설치하지 않는다.
+이 Draft는 실제 인수검사에 사용하지 않는다. 운영 전환, KIS, 신규 토큰, 운영 승인 발급·소비, MD08 활성화, 이미지 pull/build, 자동 재시도, 기존 증적 삭제/덮어쓰기는 금지한다. 실제 격리 PG17 실행 없이 테스트한다. `PRODUCTION_ADMISSION=HOLD` 유지.
