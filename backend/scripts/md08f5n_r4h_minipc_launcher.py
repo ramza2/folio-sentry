@@ -44,10 +44,13 @@ INBOX = EVIDENCE / "f5n-r4h-independent-inputs"
 STAGE = Path("/run/f5n-r4h-stage")
 STAGE_HOLD = Path("/var/tmp/f5n-r4h-stage-hold")
 HOST_STAGE = TOOLS / "r4h-stage"
-# This draft fixes the connection boundary, but does not have an independent
-# live Lab provisioning authority. Never enter the prior incomplete root path.
-# Removing this hold requires a reviewed implementation, not a CLI flag.
+# The reviewed #114 engine has a fixed private-TCP authentication conflict:
+# the seven-rule HBA requires SCRAM for folio from RFC1918 peers, whereas
+# serve_phase_peer supplies no credential and fixes passfile=/dev/null.
+# This is a source-contract HOLD, not a missing host package or review file.
+# Do not enable the staged gate or weaken HBA to bypass it.
 REAL_PROVISIONING_LINKED = False
+FIXED_PEER_AUTH_HOLD = "R4H_FIXED_PEER_SCRAM_CREDENTIAL_UNAVAILABLE"
 CANDIDATE_ROOT = HOME / ".foliosentry-archive/candidate-f5n-r4b-r5-c384d75e"
 DB_IMAGE = "sha256:526f86d93c6ea08fd3f1fe5605650cacc781b2c6013169a0ad8f42c7d3d84f32"
 BASELINE_CATALOG_SHA = "9f64b93daff604ce9499298bbb6d97a61f35b7858c27ee62e3994d44aa013330"
@@ -748,8 +751,22 @@ def observe_merged_conflicts():
             "Baseline catalog observation must be 189 rows; a fresh initdb cluster is HOLD.",
             "reviewed-closure and reviewed-archive-input cannot be fabricated.",
             "Merged gates stay OFF; only a staged immutable copy may flip LAB_EXECUTION_READY.",
+            "Fixed #114 peers require distinct RFC1918 TCP addresses, but folio TCP matches the "
+            "seven-rule SCRAM HBA and the peer connector supplies no credential. No Launcher-only "
+            "provisioning can satisfy both reviewed contracts without changing authentication.",
         ],
-    }, []
+        "fixed_peer_authentication": {
+            "status": "HOLD",
+            "code": FIXED_PEER_AUTH_HOLD,
+            "reviewed_commit": REVIEWED_MAIN,
+            "role": "folio",
+            "required_peer_addresses": "DISTINCT_RFC1918",
+            "hba_authentication": "scram-sha-256",
+            "peer_passfile": "/dev/null",
+            "peer_password_supplied": False,
+            "actual_pg_connection_attempts": 0,
+        },
+    }, [FIXED_PEER_AUTH_HOLD]
 
 
 def observe_launcher_source():
