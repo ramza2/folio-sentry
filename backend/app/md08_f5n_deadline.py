@@ -62,8 +62,13 @@ class Deadline(safety.TimeBudget):
                 "DB_R2_FINAL_WINDOW")
         # Existing external deadlines are never extended. Deliberately reserve
         # exactly 55s; extra freshness cannot be borrowed by the forward path.
-        return cls(wall+need, mono+need, "forward",
-                   wall+FORWARD_SECONDS-HANDOFF_SECONDS, mono+FORWARD_SECONDS-HANDOFF_SECONDS)
+        # Match the verifier's common-deadline cap exactly, even when
+        # equivalent floating-point expressions round differently.
+        reserved_wall, reserved_mono = wall+need, mono+need
+        reserve = FINAL_SECONDS+HANDOFF_SECONDS+INVERSE_SECONDS
+        return cls(reserved_wall, reserved_mono, "forward",
+                   min(wall+FORWARD_SECONDS-HANDOFF_SECONDS, reserved_wall-reserve),
+                   min(mono+FORWARD_SECONDS-HANDOFF_SECONDS, reserved_mono-reserve))
 
     def remaining(self, *, wall=None, monotonic=None):
         wall = time.time() if wall is None else wall
