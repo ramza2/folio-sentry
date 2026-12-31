@@ -20,6 +20,9 @@ import json
 import os
 from pathlib import Path
 import pwd
+import posixpath
+import resource
+import tarfile
 import re
 import secrets
 import select
@@ -101,10 +104,15 @@ SCENARIOS = (
 NAMESPACES = ("mnt", "net", "pid", "user")
 UIDS = (0, 70, 1000)
 OPERATOR_UID = 1000
-PG_BIN_CANDIDATES = (
-    Path("/usr/lib/postgresql/17/bin"),
-    Path("/usr/lib/postgresql/17/bin/postgres").parent,
-)
+PG_BIN_CANDIDATES = (Path("/usr/lib/postgresql/17/bin"),)
+PG_PROGRAMS = ("postgres", "initdb", "psql", "pg_restore")
+PG_IMAGE_BIN = "/usr/local/bin"
+PG_IMAGE_ROOT = Path("/run/f5n-r4h-pg17-rootfs")
+PG_IMAGE_TAR = "pg17-image.tar"
+PG_IMAGE_LIMIT = 512 * 1024 * 1024
+PG_IMAGE_TMPFS = {"/var/lib/postgresql/data": "rw,nosuid,nodev,noexec,size=8m,uid=70,gid=70,mode=0700"}
+PG_IMAGE_LABEL = "org.foliosentry.f5n-r4h-image-export"
+PG_DOCKER = ("/usr/bin/docker", "--host", "unix:///var/run/docker.sock")
 TIMER_UNITS = (
     "foliosentry-collect-kr.timer",
     "foliosentry-collect-us.timer",
@@ -376,44 +384,74 @@ def observe_tools():
     return facts, holds
 
 
+def pg17_versions(prefix_for):
+    """No server start: all four tools must report the same PG17 release."""
+    versions = {}
+    for name in PG_PROGRAMS:
+        q = subprocess.run([*prefix_for(name), "--version"], env=readonly_env(),
+                           check=False, capture_output=True, text=True, timeout=5)
+        match = re.fullmatch(r"[^\n]*\(PostgreSQL\) (17(?:\.[0-9]+)?)(?: [^\n]+)?\n?", q.stdout)
+        require(q.returncode == 0 and not q.stderr and match is not None,
+                "R4H_PG17_VERSION")
+        versions[name] = match.group(1)
+    require(len(set(versions.values())) == 1, "R4H_PG17_VERSION_MISMATCH")
+    return versions
+
+
+def inspect_pg17_image():
+    # Inspect only the local immutable image ID, never an image tag or pull.
+    q = subprocess.run([*PG_DOCKER, "image", "inspect", "--format",
+                        "{{json .}}", DB_IMAGE], env=readonly_env(), check=False,
+                       capture_output=True, text=True, timeout=5)
+    require(q.returncode == 0 and not q.stderr and len(q.stdout) <= 2*1048576,
+            "R4H_R4A_IMAGE_UNAVAILABLE")
+    try:
+        obj = json.loads(q.stdout)
+        cfg = obj["Config"]
+        require(type(obj) is dict and type(cfg) is dict and {"Id","Os","Architecture","Size"}<=set(obj)
+                and isinstance(cfg.get("Volumes") or {},dict)
+                and isinstance(cfg.get("Labels") or {},dict),"R4H_R4A_IMAGE_SCOPE")
+    except (ValueError, KeyError, TypeError) as exc:
+        raise Hold("R4H_R4A_IMAGE_SCOPE") from exc
+    architecture = {"x86_64": "amd64", "aarch64": "arm64"}.get(os.uname().machine)
+    require(obj["Id"] == DB_IMAGE and obj["Os"] == "linux" and architecture is not None
+            and obj["Architecture"] == architecture
+            and set(cfg.get("Volumes") or {}) <= set(PG_IMAGE_TMPFS)
+            and type(obj["Size"]) is int and 0 < obj["Size"] <= PG_IMAGE_LIMIT
+            and not any(k.startswith("com.docker.compose.") for k in (cfg.get("Labels") or {})),
+            "R4H_R4A_IMAGE_SCOPE")
+    return {"id": obj["Id"], "os": obj["Os"], "architecture": obj["Architecture"],
+            "volumes": sorted(cfg.get("Volumes") or {}), "size_bytes": obj["Size"]}
+
+
 def observe_pg17():
-    holds = []
-    facts = {"bin": None, "postgres": None, "initdb": None, "psql": None,
-             "pinned_local_image": DB_IMAGE, "local_image_present": False}
+    """Read-only inventory; candidate selection is not a real Lab PASS."""
+    facts = {"bin": None, **{name: None for name in PG_PROGRAMS},
+             "pinned_local_image": DB_IMAGE, "local_image_present": False,
+             "source": None, "native_versions": None, "image": None,
+             "actual_execution_verified": False}
     if hostname() == HOST:
         try:
-            q = subprocess.run(["/usr/bin/docker", "--host", "unix:///var/run/docker.sock",
-                                "image", "inspect", "--format", "{{.Id}}", DB_IMAGE],
-                               env=readonly_env(), check=False, capture_output=True, text=True, timeout=5)
-            facts["local_image_present"] = q.returncode == 0 and q.stdout.strip() == DB_IMAGE
-        except (OSError, subprocess.SubprocessError):
+            facts["image"] = inspect_pg17_image()
+            facts["local_image_present"] = True
+        except (Hold, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
             pass
     for directory in PG_BIN_CANDIDATES:
-        postgres = directory / "postgres"
-        initdb = directory / "initdb"
-        psql = directory / "psql"
-        pg_restore = directory / "pg_restore"
-        if postgres.is_file() and initdb.is_file() and psql.is_file() and pg_restore.is_file():
-            try:
-                q = subprocess.run([str(postgres), "--version"], env=readonly_env(),
-                                   check=False, capture_output=True, text=True, timeout=5)
-                if q.returncode != 0 or not re.search(r"PostgreSQL\) 17(?:\.|$)", q.stdout):
-                    continue
-            except (OSError, subprocess.SubprocessError):
-                continue
-            facts.update({
-                "bin": str(directory),
-                "postgres": str(postgres),
-                "initdb": str(initdb),
-                "psql": str(psql),
-                "pg_restore": str(pg_restore),
-            })
-            break
-    if facts["postgres"] is None:
-        holds.append("R4H_PG17_BINARIES_MISSING")
-        if facts["local_image_present"]:
-            holds.append("R4H_DOCKER_PG17_NAMESPACE_LINK_NOT_IMPLEMENTED")
-    return facts, holds
+        paths = {name: directory/name for name in PG_PROGRAMS}
+        if not all(path.is_file() and os.access(path, os.X_OK) for path in paths.values()):
+            continue
+        try:
+            versions = pg17_versions(lambda name: [str(paths[name])])
+        except (Hold, OSError, subprocess.SubprocessError):
+            continue
+        facts.update(bin=str(directory), **{name: str(path) for name,path in paths.items()},
+                     source="native", native_versions=versions)
+        return facts, []
+    if facts["local_image_present"]:
+        facts.update(bin=PG_IMAGE_BIN, **{name: PG_IMAGE_BIN+"/"+name for name in PG_PROGRAMS},
+                     source="r4a_image")
+        return facts, []
+    return facts, ["R4H_PG17_BINARIES_MISSING", "R4H_R4A_IMAGE_UNAVAILABLE"]
 
 
 def observe_engine_paths():
@@ -1220,13 +1258,290 @@ def remove_host_stage():
     OWNED_STAGE=None
 
 
-def isolate_mounts():
+def _image_export_scope():
+    # The stopped image helper can only be created by the already gated,
+    # separately owned child, before hiding the Docker socket. No image pull
+    # or container start; no host/production volume is ever mounted.
+    require(REAL_PROVISIONING_LINKED and hostname()==HOST and os.getpid()==1
+            and os.geteuid()==0 and OWNED_NS is not None and _namespaces()==OWNED_NS
+            and os.environ.get("FOLIOSENTRY_R4H_ISOLATED")=="1"
+            and OWNED_STAGE is not None and _path_identity(HOST_STAGE)==OWNED_STAGE
+            and HOST_STAGE.resolve(strict=True)==HOST_STAGE, "R4H_IMAGE_EXPORT_SCOPE")
+
+
+def _image_docker(args, *, timeout=10, stdout=subprocess.PIPE, preexec_fn=None):
+    _image_export_scope()
+    return subprocess.run([*PG_DOCKER, *args], env=readonly_env(), check=False,
+                          stdout=stdout, stderr=subprocess.PIPE, timeout=timeout,
+                          preexec_fn=preexec_fn)
+
+
+def _image_helper_identity(cid, name, nonce):
+    require(re.fullmatch("[0-9a-f]{64}",cid) is not None,"R4H_IMAGE_HELPER_CID")
+    q=_image_docker(["container","inspect",cid])
+    require(q.returncode==0 and not q.stderr and len(q.stdout)<=1048576,
+            "R4H_IMAGE_HELPER_INSPECT")
+    items=json.loads(q.stdout)
+    require(type(items) is list and len(items)==1,"R4H_IMAGE_HELPER_INSPECT")
+    row=items[0]; h=row["HostConfig"]; cfg=row["Config"]; st=row["State"]
+    labels=cfg.get("Labels") or {}
+    require(row["Id"]==cid and row["Name"]=="/"+name and row["Image"]==DB_IMAGE
+            and cfg["Image"]==DB_IMAGE and labels.get(PG_IMAGE_LABEL)==nonce
+            and not any(k.startswith("com.docker.compose.") for k in labels)
+            and cfg["User"]=="70:70" and cfg["Entrypoint"]==["/bin/false"]
+            and st["Status"]=="created" and st["Running"] is False and st["Pid"]==0
+            and row["RestartCount"]==0 and h["NetworkMode"]=="none"
+            and h["ReadonlyRootfs"] is True and h["Privileged"] is False
+            and h.get("CapDrop")==["ALL"] and not h.get("CapAdd")
+            and h.get("SecurityOpt") in (["no-new-privileges"],["no-new-privileges=true"])
+            and h.get("Tmpfs")==PG_IMAGE_TMPFS and not h.get("Binds") and not h.get("Mounts")
+            and not h.get("VolumesFrom") and not h.get("Devices") and not h.get("DeviceRequests")
+            and h.get("PidMode") in (None,"") and h.get("IpcMode") in ("private","",None)
+            and h.get("UTSMode") in ("",None) and not h.get("PortBindings")
+            and not h.get("PublishAllPorts") and h["RestartPolicy"]["Name"] in ("","no")
+            and h["Memory"]==768*1048576 and h["PidsLimit"]==80 and h["NanoCpus"]==1000000000
+            and all(m.get("Type")=="tmpfs" and m.get("Destination") in PG_IMAGE_TMPFS
+                    for m in row.get("Mounts",[]))
+            and set(row["NetworkSettings"].get("Networks") or {}) <= {"none"}
+            and not any(n.get("IPAddress") or n.get("GlobalIPv6Address")
+                        for n in (row["NetworkSettings"].get("Networks") or {}).values()),
+            "R4H_IMAGE_HELPER_IDENTITY")
+    return row
+
+
+def export_pg17_image(pg):
+    """Reuse exactly the R4-A image. Export one never-started helper to a
+    capped private temporary archive, then remove only the verified helper.
+    No docker exec/run/start, no mounted PGDATA, no tag or image deletion.
+    """
+    _image_export_scope()
+    require(pg.get("source")=="r4a_image" and inspect_pg17_image()==pg["image"],
+            "R4H_R4A_IMAGE_DRIFT")
+    require(shutil.disk_usage(HOST_STAGE).free>=PG_IMAGE_LIMIT+64*1048576,
+            "R4H_IMAGE_EXPORT_DISK")
+    target=HOST_STAGE/PG_IMAGE_TAR
+    require(not lexists(target),"R4H_IMAGE_EXPORT_REPLAY")
+    nonce=secrets.token_hex(16)
+    name="foliosentry-f5n-r4h-export-"+nonce
+    cmd=["create","--pull=never","--name",name,"--label",PG_IMAGE_LABEL+"="+nonce,
+         "--network","none","--read-only","--user","70:70","--cap-drop","ALL",
+         "--security-opt","no-new-privileges","--restart","no","--memory","768m",
+         "--pids-limit","80","--cpus","1","--log-driver","local","--log-opt","max-size=1m",
+         "--log-opt","max-file=1","--log-opt","compress=false",
+         "--tmpfs","/var/lib/postgresql/data:"+PG_IMAGE_TMPFS["/var/lib/postgresql/data"],
+         "--entrypoint","/bin/false",DB_IMAGE]
+    # Use the existing one-shot evidence directory, not a separate store.
+    # The nonce is durable before daemon contact, including ambiguous creates.
+    write_once(RESERVATION/"pg17-export-intent.json",encode({
+        "name":name,"label":PG_IMAGE_LABEL,"nonce":nonce,"image":DB_IMAGE,
+        "container_start_allowed":False,"automatic_retry":False})+b"\n")
+    cid=None
+    try:
+        q=_image_docker(cmd,timeout=20)
+        require(q.returncode==0 and not q.stderr,"R4H_IMAGE_HELPER_CREATE")
+        cid=q.stdout.decode("ascii").strip()
+        _image_helper_identity(cid,name,nonce)
+        fd=os.open(target,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
+        try:
+            # Limit only the Docker CLI child; bounded output on disk even if
+            # the image's filesystem or tar size differs from inspect.Size.
+            def bound():
+                resource.setrlimit(resource.RLIMIT_FSIZE,(PG_IMAGE_LIMIT,PG_IMAGE_LIMIT))
+            q=_image_docker(["export",cid],timeout=45,stdout=fd,preexec_fn=bound)
+            require(q.returncode==0 and not q.stderr and 0<os.fstat(fd).st_size<=PG_IMAGE_LIMIT,
+                    "R4H_IMAGE_EXPORT")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        _image_helper_identity(cid,name,nonce)
+        require(inspect_pg17_image()==pg["image"],"R4H_R4A_IMAGE_DRIFT")
+    except (Hold,OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError) as exc:
+        # Preserve the initial failure even if limited cleanup also fails.
+        code=str(exc) if isinstance(exc,Hold) else type(exc).__name__
+        write_once(RESERVATION/"pg17-export-hold.json",encode({
+            "name":name,"cid":cid,"code":code,"automatic_retry":False})+b"\n")
+        raise Hold(code) from exc
+    finally:
+        # Ambiguous create response is discoverable only by this newly
+        # generated exact name; never remove an existing/unverified container.
+        if cid is None or re.fullmatch("[0-9a-f]{64}",cid) is None:
+            q=_image_docker(["container","ls","-aq","--no-trunc","--filter","name=^/"+name+"$"])
+            require(q.returncode==0 and not q.stderr,"R4H_IMAGE_HELPER_DISCOVERY")
+            matches=q.stdout.decode("ascii").splitlines()
+            require(len(matches)<=1,"R4H_IMAGE_HELPER_DISCOVERY")
+            cid=matches[0] if matches else None
+        if cid is not None:
+            _image_helper_identity(cid,name,nonce)
+            q=_image_docker(["container","rm",cid])
+            require(q.returncode==0 and not q.stderr and q.stdout.decode("ascii").strip()==cid,
+                    "R4H_IMAGE_HELPER_CLEANUP")
+            q=_image_docker(["container","ls","-aq","--no-trunc","--filter","name=^/"+name+"$"])
+            require(q.returncode==0 and not q.stderr and not q.stdout.strip(),
+                    "R4H_IMAGE_HELPER_REMAINS")
+        write_once(RESERVATION/"pg17-export-cleanup.json",encode({
+            "name":name,"cid":cid,"label":PG_IMAGE_LABEL,"nonce":nonce,
+            "image":DB_IMAGE,"container_absent":True,"started":False})+b"\n")
+
+
+def _extract_image_archive(archive, root):
+    require(root.resolve(strict=True)==root and root.is_dir() and not any(root.iterdir()),
+            "R4H_IMAGE_ROOT_EMPTY")
+    count=size=0
+    seen=set()
+    def image_filter(member,dest):
+        nonlocal count,size
+        count+=1
+        raw=member.name
+        path=posixpath.normpath(raw)
+        require(count<=50000 and not raw.startswith("/") and ".." not in raw.split("/")
+                and path not in seen and "\x00" not in raw
+                and (member.isdir() or member.isreg() or member.issym() or member.islnk())
+                and not member.issparse(),"R4H_IMAGE_TAR_MEMBER")
+        seen.add(path)
+        size+=member.size
+        require(0<=member.size and size<=PG_IMAGE_LIMIT,"R4H_IMAGE_TAR_SIZE")
+        if member.issym() and member.linkname.startswith("/"):
+            target=member.linkname.lstrip("/")
+            require(".." not in target.split("/"),"R4H_IMAGE_TAR_LINK")
+            member=member.replace(linkname=posixpath.relpath(target or ".",posixpath.dirname(path) or "."))
+        # data_filter refuses all paths/links resolving outside root and
+        # strips owner/setuid/capability metadata. No custom extraction.
+        filtered=tarfile.data_filter(member,dest)
+        # data_filter leaves directory modes unspecified. The archive is
+        # extracted under umask 077; explicitly allow read/traverse by UID70.
+        return filtered.replace(mode=0o755) if filtered.isdir() else filtered
+    archive.errorlevel=2
+    archive.extractall(root,filter=image_filter)
+
+
+def extract_pg17_rootfs(source, root):
+    """Standard safe tar extraction of the fixed image, into fresh private
+    tmpfs. Image absolute symlinks are translated to equivalent in-root
+    relative links; reject escaping links, devices, sparse and oversized data.
+    """
+    require(root.resolve(strict=True)==root and root.is_dir() and not any(root.iterdir()),
+            "R4H_IMAGE_ROOT_EMPTY")
+    fd=os.open(source,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+    try:
+        st=os.fstat(fd)
+        require(stat.S_ISREG(st.st_mode) and st.st_uid==0 and st.st_nlink==1
+                and stat.S_IMODE(st.st_mode)==0o600 and 0<st.st_size<=PG_IMAGE_LIMIT,
+                "R4H_IMAGE_EXPORT_FILE")
+        try:
+            with os.fdopen(os.dup(fd),"rb") as stream, tarfile.open(fileobj=stream,mode="r:") as archive:
+                _extract_image_archive(archive,root)
+        except tarfile.TarError as exc:
+            raise Hold("R4H_IMAGE_TAR_INVALID") from exc
+        require(_journal_signature(st)==_journal_signature(os.fstat(fd))==
+                _journal_signature(source.lstat()),"R4H_IMAGE_EXPORT_DRIFT")
+    finally:
+        os.close(fd)
+
+
+def _rootfs_target(path, *, directory=True):
+    target=PG_IMAGE_ROOT/str(path).lstrip("/")
+    require(target.parent.resolve(strict=False)==target.parent
+            and not target.is_symlink(),"R4H_IMAGE_MOUNT_ALIAS")
+    if directory:
+        target.mkdir(mode=0o755,parents=True,exist_ok=True)
+        require(target.is_dir(),"R4H_IMAGE_MOUNT_TARGET")
+    else:
+        if not lexists(target):
+            target.touch(mode=0o600,exist_ok=False)
+        require(target.is_file() and not target.is_symlink(),"R4H_IMAGE_MOUNT_TARGET")
+    require(target.resolve(strict=True)==target,"R4H_IMAGE_MOUNT_ALIAS")
+    return target
+
+
+# Executed only inside the already owned user/pid/mount namespace. Drop
+# bounding and effective/permitted/inheritable capabilities before exec.
+# Root clients retain UID0 only to read root-owned TOC, GID70 for PG socket.
+_IMAGE_EXEC = r"""
+import ctypes, os, sys
+libc=ctypes.CDLL(None,use_errno=True)
+last=int(open('/proc/sys/kernel/cap_last_cap').read())
+root,uid,program=sys.argv[1:4]; uid=int(uid)
+if uid not in (0,70) or not 0<=last<=63: raise RuntimeError('R4H_CHROOT_UID')
+os.chroot(root); os.chdir('/')
+for cap in range(last+1):
+    if libc.prctl(24,cap,0,0,0)!=0: raise RuntimeError('R4H_CHROOT_CAPBSET')
+if libc.prctl(38,1,0,0,0)!=0: raise RuntimeError('R4H_CHROOT_NNP')
+os.setgroups([]); os.setresgid(70,70,70); os.setresuid(uid,uid,uid)
+class Header(ctypes.Structure):
+    _fields_=[('version',ctypes.c_uint32),('pid',ctypes.c_int)]
+class Data(ctypes.Structure):
+    _fields_=[('effective',ctypes.c_uint32),('permitted',ctypes.c_uint32),('inheritable',ctypes.c_uint32)]
+if libc.capset(ctypes.byref(Header(0x20080522,0)),(Data*2)())!=0: raise RuntimeError('R4H_CHROOT_CAPSET')
+os.execve(program,[program,*sys.argv[4:]],{'PATH':'/usr/local/bin:/usr/bin:/bin','LC_ALL':'C','HOME':'/nonexistent','PGPASSFILE':'/nonexistent/r4h-passfile'})
+"""
+
+
+def pg_command(pg, name, *, server=False):
+    _isolated_lab_guard()
+    require(name in PG_PROGRAMS and type(server) is bool
+            and server==(name in ("postgres","initdb")),"R4H_PG_COMMAND")
+    if pg.get("source")=="r4a_image":
+        require(pg[name]==PG_IMAGE_BIN+"/"+name and PG_IMAGE_ROOT.is_dir()
+                and bool(os.statvfs(PG_IMAGE_ROOT).f_flag & os.ST_RDONLY),
+                "R4H_IMAGE_RUNTIME_RO")
+        return [sys.executable,"-I","-B","-c",_IMAGE_EXEC,str(PG_IMAGE_ROOT),
+                "70" if server else "0",pg[name]]
+    require(pg.get("source")=="native" and Path(pg[name])==Path(pg["bin"])/name
+            and Path(pg["bin"]) in PG_BIN_CANDIDATES and Path(pg[name]).is_file(),
+            "R4H_PG17_BINARIES_MISSING")
+    return (["setpriv","--reuid=70","--regid=70","--clear-groups","--no-new-privs"]
+            if server else [])+[pg[name]]
+
+
+def attach_pg17_image(pg):
+    _isolated_lab_guard()
+    require(pg.get("source")=="r4a_image" and PG_IMAGE_ROOT.resolve(strict=True)==PG_IMAGE_ROOT
+            and PG_IMAGE_ROOT.is_dir() and PG_IMAGE_ROOT.lstat().st_uid==0
+            and (str(PG_IMAGE_ROOT),_mount_identity(PG_IMAGE_ROOT)) in OWNED["mounts"],"R4H_IMAGE_RUNTIME")
+    for name in PG_PROGRAMS:
+        binary=PG_IMAGE_ROOT/(PG_IMAGE_BIN+"/"+name).lstrip("/")
+        require(binary.resolve(strict=True).is_relative_to(PG_IMAGE_ROOT)
+                and binary.is_file() and os.access(binary,os.X_OK),"R4H_IMAGE_PG17_BINARY")
+    # Bind only the new Lab work directory and dedicated cert directory.
+    # ENGINE_RUN is re-used for all three clean clusters, so its binding
+    # remains valid after each data/config/socket child directory is reset.
+    for path in (ENGINE_RUN,Path("/run/md08-tls")):
+        require(path.resolve(strict=True)==path and path.is_dir(),"R4H_IMAGE_LAB_BIND")
+        target=_rootfs_target(path)
+        require(not any(target.iterdir()),"R4H_IMAGE_MOUNT_TARGET")
+        _mount(["--bind",str(path),str(target)],target)
+        require(_path_identity(path)==_path_identity(target),"R4H_IMAGE_LAB_BIND")
+    # No host /dev tree or /proc bind. Only PostgreSQL's standard character
+    # devices and a private bounded shm filesystem are made available.
+    for name,major,minor in (("null",1,3),("zero",1,5),("random",1,8),("urandom",1,9)):
+        path=Path("/dev")/name
+        st=path.lstat()
+        require(stat.S_ISCHR(st.st_mode) and (os.major(st.st_rdev),os.minor(st.st_rdev))==(major,minor),
+                "R4H_IMAGE_DEVICE")
+        target=_rootfs_target(path,directory=False)
+        _mount(["--bind",str(path),str(target)],target)
+        require(stat.S_ISCHR(target.lstat().st_mode) and target.lstat().st_rdev==st.st_rdev,
+                "R4H_IMAGE_DEVICE_BIND")
+    target=_rootfs_target(Path("/dev/shm"))
+    _mount(["-t","tmpfs","-o","mode=1777,nosuid,nodev,noexec,size=64m","tmpfs",str(target)],target)
+    require(_run(["mount","-o","remount,ro,nosuid,nodev",str(PG_IMAGE_ROOT)]).returncode==0
+            and bool(os.statvfs(PG_IMAGE_ROOT).f_flag & os.ST_RDONLY),"R4H_IMAGE_RUNTIME_RO")
+    versions=pg17_versions(lambda name:pg_command(pg,name,server=name in ("postgres","initdb")))
+    return versions
+
+
+def isolate_mounts(pg):
     require(REAL_PROVISIONING_LINKED and OWNED_NS is not None and _namespaces() == OWNED_NS,
             "R4H_NAMESPACE_NOT_ISOLATED")
     require(_run(["mount", "--make-rprivate", "/"]).returncode == 0, "R4H_MOUNT_PRIVATE")
     for parent in (Path("/opt"), Path("/var/lib"), Path("/etc"), Path("/run"), Path("/home")):
         require(parent.is_dir(), "R4H_OVERLAY_PARENT_MISSING")
-    require(HOST_STAGE.is_dir(), "R4H_STAGE_MISSING")
+    require(HOST_STAGE.is_dir() and HOST_STAGE.resolve(strict=True)==HOST_STAGE
+            and OWNED_STAGE is not None and _path_identity(HOST_STAGE)==OWNED_STAGE
+            and HOST_STAGE.lstat().st_uid==0 and stat.S_IMODE(HOST_STAGE.lstat().st_mode)==0o700,
+            "R4H_STAGE_MISSING")
+    require(lexists(HOST_STAGE/PG_IMAGE_TAR)==(pg.get("source")=="r4a_image"),
+            "R4H_PG17_SOURCE_DRIFT")
     _mount(["-t", "tmpfs", "-o", "mode=0755,uid=0,gid=0", "tmpfs", "/opt"], "/opt")
     _mount(["-t", "tmpfs", "-o", "mode=0755,uid=0,gid=0", "tmpfs", "/var/lib"], "/var/lib")
     _mount(["-t", "tmpfs", "-o", "mode=0755,uid=0,gid=0", "tmpfs", "/etc"], "/etc")
@@ -1245,6 +1560,13 @@ def isolate_mounts():
     _mount(["-t", "tmpfs", "-o", "mode=0755,uid=0,gid=0", "tmpfs", "/run"], "/run")
     STAGE.mkdir(mode=0o700)
     for child in HOST_STAGE.iterdir():
+        if child.name==PG_IMAGE_TAR:
+            require(not lexists(PG_IMAGE_ROOT),"R4H_IMAGE_ROOT_REPLAY")
+            PG_IMAGE_ROOT.mkdir(mode=0o755)
+            _mount(["-t","tmpfs","-o","mode=0755,uid=0,gid=0,nosuid,nodev,size=512m",
+                    "tmpfs",str(PG_IMAGE_ROOT)],PG_IMAGE_ROOT)
+            extract_pg17_rootfs(child,PG_IMAGE_ROOT)
+            continue
         target = STAGE / child.name
         if child.is_dir():
             shutil.copytree(child, target, symlinks=False)
@@ -1330,7 +1652,7 @@ def lab_psql(pg, database, sql, *, timeout=10):
     require(database in ("postgres", "folio") and type(sql) is bytes
             and 0 < len(sql) <= 8*1048576, "R4H_LAB_SQL_SCOPE")
     return subprocess.run(
-        [str(pg["psql"]), "-X", "-w", "-qAt", "-v", "ON_ERROR_STOP=1",
+        [*pg_command(pg,"psql"), "-X", "-w", "-qAt", "-v", "ON_ERROR_STOP=1",
          "-h", str(LAB_PG), "-p", "55432", "-U", "folio", "-d", database],
         input=sql, check=False, capture_output=True, timeout=timeout,
         env={"PATH": "/usr/bin:/bin", "LC_ALL": "C", "PGPASSFILE": "/nonexistent/r4h-passfile"})
@@ -1361,9 +1683,8 @@ def _baseline_config_bytes():
 
 def start_dedicated_pg17(pg, baseline=None):
     _isolated_lab_guard()
-    postgres = Path(pg["postgres"])
-    initdb = Path(pg["initdb"])
-    require(postgres.is_file() and initdb.is_file(), "R4H_PG17_BINARIES_MISSING")
+    postgres=pg_command(pg,"postgres",server=True)
+    initdb=pg_command(pg,"initdb",server=True)
     require(not lexists(LAB_DATA / "PG_VERSION"), "R4H_PGDATA_EXISTS")
     uid70 = pwd.getpwuid(70)
     require(uid70.pw_gid == 70, "R4H_LAB_PG_GID")
@@ -1388,6 +1709,7 @@ def start_dedicated_pg17(pg, baseline=None):
             "port = 55432\nunix_socket_directories = '%s'\n"
             "unix_socket_permissions = 0770\nlisten_addresses = '10.88.0.1'\n"
             "password_encryption = 'scram-sha-256'\nlog_statement = 'none'\n"
+            "shared_buffers = '32MB'\nmax_connections = 12\nlogging_collector = off\n"
             "include = 'md08-tls.conf'\n") % (LAB_DATA,LAB_CONFIG/"pg_hba.conf",LAB_PG)
     for name,raw in (("pg_hba.conf",hba),("md08-tls.conf",tls),
                      ("postgresql.conf",config.encode())):
@@ -1402,8 +1724,7 @@ def start_dedicated_pg17(pg, baseline=None):
         (4,0,0xffffffff),(16,1,0xffffffff),(32,0,0xffffffff))))
     # SCRAM for all generated host HBA rows; the actual server is started
     # against the seven pinned baseline rows, not initdb's HBA.
-    drop=["setpriv","--reuid=70","--regid="+str(uid70.pw_gid),"--clear-groups","--no-new-privs"]
-    init = subprocess.run(drop+[str(initdb), "-D", str(LAB_DATA),
+    init = subprocess.run(initdb+["-D", str(LAB_DATA),
          "--auth-local=trust", "--auth-host=scram-sha-256", "--username=folio",
          "--encoding=UTF8", "--no-locale"],
         check=False, capture_output=True, timeout=60,
@@ -1411,7 +1732,7 @@ def start_dedicated_pg17(pg, baseline=None):
     require(init.returncode == 0, "R4H_INITDB_FAILED")
     require(lexists(Path("/run/netns")/LAB_DB_NETNS),"R4H_LAB_DB_NETNS")
     proc = subprocess.Popen(
-        ["nsenter","--net=/run/netns/"+LAB_DB_NETNS,*drop,str(postgres),
+        ["nsenter","--net=/run/netns/"+LAB_DB_NETNS,*postgres,
          "-D",str(LAB_DATA),"-c","config_file="+str(LAB_CONFIG/"postgresql.conf")],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         env={"PATH":"/usr/bin:/bin","LC_ALL":"C"})
@@ -1693,7 +2014,7 @@ def restore_command(pg, database, archive, *options):
     _isolated_lab_guard()
     require(database in ("postgres","folio") and archive.startswith(b"PGDMP")
             and 100<len(archive)<=4194304,"R4H_SCHEMA_ARCHIVE")
-    command=[pg["pg_restore"],"--exit-on-error","--no-password","--host",str(LAB_PG),
+    command=[*pg_command(pg,"pg_restore"),"--exit-on-error","--no-password","--host",str(LAB_PG),
              "--port","55432","--username","folio","--dbname",database,*options]
     result=subprocess.run(command,input=archive,check=False,capture_output=True,timeout=30,
                           env={"PATH":"/usr/bin:/bin","LC_ALL":"C","PGPASSFILE":"/nonexistent/r4h-passfile"})
@@ -1732,7 +2053,7 @@ def apply_rehearsal_schema(pg, archive, expected):
     baseline_catalog(expected["rows"])
     require(type(archive) is bytes and archive.startswith(b"PGDMP") and 100<len(archive)<=4194304,
             "R4H_SCHEMA_ARCHIVE")
-    listed=subprocess.run([pg["pg_restore"],"--list","--create"],input=archive,
+    listed=subprocess.run([*pg_command(pg,"pg_restore"),"--list","--create"],input=archive,
                           check=False,capture_output=True,timeout=15,
                           env={"PATH":"/usr/bin:/bin","LC_ALL":"C"})
     require(listed.returncode==0 and not listed.stderr,"R4H_SCHEMA_TOC")
@@ -2580,18 +2901,29 @@ def provision_and_execute(repo, preflight, host_namespaces, attempted, exports=N
     OWNED_NS = current
     archive,expected,baseline=capture_rehearsal_inputs()
     stage_host_inputs(repo)
-    isolate_mounts()
-    network = isolate_network()
     pg = preflight["observations"]["pg17"]
+    if pg.get("source")=="r4a_image":
+        export_pg17_image(pg)
+    isolate_mounts(pg)
+    network = isolate_network()
     observations={"namespaces":current,"host_namespaces":host_namespaces,"network":network}
     observations["md06_digests"]=stage_lab_md06()
     stage_lab_runtime(repo)
     cert=stage_lab_certificate()
+    if pg.get("source")=="r4a_image":
+        observations["pg17_image_versions"]=attach_pg17_image(pg)
+    elif pg.get("source")=="native":
+        require(pg17_versions(lambda name:pg_command(pg,name,server=name in ("postgres","initdb")))
+                ==pg["native_versions"],"R4H_PG17_VERSION_DRIFT")
+    else:
+        raise Hold("R4H_PG17_SOURCE_UNAVAILABLE")
+    observations["pg17_source"]=pg["source"]
     results=[]
     exports=[] if exports is None else exports
     for scenario in SCENARIOS:
         # Each uses a fresh cluster; forward success cannot leak installed ACL
         # into the next scenario. Exact prior closure checked before reset.
+        request_fresh_host_timers()
         attempted.append(scenario)
         postmaster=start_dedicated_pg17(pg,baseline)
         owned_dirs={path:_path_identity(path) for path in (LAB_DATA,LAB_CONFIG,LAB_PG)}

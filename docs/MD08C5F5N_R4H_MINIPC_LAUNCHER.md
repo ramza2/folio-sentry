@@ -124,3 +124,57 @@ PG17이 없으면 Docker-image-to-isolated-namespace 연결은 여전히 미완�
 `REAL_PROVISIONING_LINKED=False` 및 기존 merged gate OFF를 유지한다.
 물리 실행 및 병합 준비 완료가 아니다. 운영 DB 변경, 실제 KIS/토큰/운영 승인,
 MD08 활성화, 이미지 pull/build, 이전 증적 변경·삭제는 수행하지 않았다.
+
+## R2 PG17 runtime connection — 2026-12-31 (Draft / HOLD)
+
+Previous Head `4c08951ff3618af23182e2b67bb4295441bcc55d` CI run
+`52880677257` SUCCESS; previous 102 PASS evidence and all prior HOLD records
+remain unchanged. This update changes only the Launcher, its focused tests, and
+this record. #114 engine (including the already approved Peer SCRAM delta) is
+unchanged.
+
+The R4-A rehearsal used the fixed image
+`sha256:526f86d93c6ea08fd3f1fe5605650cacc781b2c6013169a0ad8f42c7d3d84f32`
+with UID/GID 70, read-only root, private tmpfs, no network, no host mounts,
+no capabilities, and an exactly owned container. Its archived PASS is reused;
+the prior container was cleaned up, not a reusable live PG instance.
+
+- Preflight remains read-only. Select native PG17 only if postgres, initdb,
+  psql and pg_restore are all executable and report the same 17.x release.
+  Otherwise select the pinned local image only if exact ID, Linux architecture,
+  volume scope and bounded image size match. No image tag, pull, build or
+  automatic retry. A selected source does not mean actual execution verified.
+- In a future separately approved and gated run only, the image connector
+  creates one uniquely labelled, never-started, network-none/read-only
+  export helper; its entrypoint is /bin/false. Export is capped at 512 MiB in
+  the new private stage, and the exact helper is rechecked/removed before
+  PostgreSQL starts. Intent/failure/cleanup receipts use the existing once
+  reservation; no prior journal is rewritten. No production PGDATA binds.
+- Extract the fixed exported rootfs in one bounded private tmpfs using the
+  standard tar data filter, disallow escaping paths/special files and clear
+  privileged file metadata. Only new Lab work/cert directories and four
+  specific standard devices plus private shm are mapped. Read-only image
+  root, exact PG program names, chroot, no-new-privileges and dropped
+  capabilities; PostgreSQL remains a directly owned UID70/GID70 process in
+  the existing #114 Lab PID/mount/network arrangement. Root local clients
+  retain UID0/GID70 only for the root-owned TOC and Lab socket. R4-A's
+  shared_buffer/max_connection settings are reused.
+- Reuse the same image rootfs across three fresh clusters. Native/ image
+  execution both use the existing schema restore, independent archive,
+  ownership/reap and timer contracts. Check current 600s margin before
+  each start and preserve the existing 25/25/5/60s execution deadlines.
+
+Focused Launcher **52/52 PASS** (previous 43 + 9 added, fixtures/mocks only).
+Previous unchanged peer 59 PASS reused; total 111 PASS evidence. No PG17,
+Docker container creation/export, chroot, namespace creation, or actual
+database scenario was run in this development environment. Current native
+PG17 availability and local image metadata require the operator's read-only
+MiniPC output; historical image evidence is not a current observation.
+The export/chroot filesystem compatibility, actual UID/network/mount
+behavior and end-to-end timing are not yet physically verified. The
+export helper's Docker memory/CPU/PID bounds are not a claim that the
+subsequent directly supervised PostgreSQL processes have the same cgroup.
+They must remain within the reviewed Lab resource boundary at actual
+acceptance. **REAL_PROVISIONING_LINKED=False; all four merged gates OFF.
+No actual execution or merge readiness claimed.** No operating change,
+KIS, token/operational approval, activation or old evidence mutation.

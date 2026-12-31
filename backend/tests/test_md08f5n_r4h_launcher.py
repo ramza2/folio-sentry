@@ -268,14 +268,20 @@ class LauncherR1Connections(unittest.TestCase):
 
     def test_local_image_check_is_inspect_only_and_not_pg_ready(self):
         m = self.m
-        q = SimpleNamespace(returncode=0, stdout=m.DB_IMAGE+"\n", stderr="")
+        q = SimpleNamespace(returncode=0, stdout=json.dumps({
+            "Id":m.DB_IMAGE,"Os":"linux","Architecture":"amd64","Size":100000000,
+            "Config":{"Volumes":{"/var/lib/postgresql/data":{}}}}), stderr="")
         with patch.object(m, "hostname", return_value=m.HOST), patch.object(m, "PG_BIN_CANDIDATES", ()), \
+             patch.object(m.os,"uname",return_value=SimpleNamespace(machine="x86_64")), \
              patch.object(m.subprocess, "run", return_value=q) as call:
             facts, holds = m.observe_pg17()
         self.assertTrue(facts["local_image_present"])
-        self.assertIn("R4H_DOCKER_PG17_NAMESPACE_LINK_NOT_IMPLEMENTED", holds)
+        self.assertEqual(facts["source"],"r4a_image")
+        self.assertFalse(facts["actual_execution_verified"])
+        self.assertEqual(holds,[])
+        self.assertFalse(m.REAL_PROVISIONING_LINKED)
         self.assertEqual(call.call_count, 1)
-        self.assertEqual(call.call_args.args[0][-4:], ["inspect", "--format", "{{.Id}}", m.DB_IMAGE])
+        self.assertEqual(call.call_args.args[0][-4:], ["inspect", "--format", "{{json .}}", m.DB_IMAGE])
 
     def test_lock_contention_does_not_create_or_mutate_locks(self):
         m = self.m
@@ -636,7 +642,7 @@ class LauncherRehearsalConnections(unittest.TestCase):
             self.assertFalse(t.is_alive());self.assertEqual(errors,[])
             self.assertEqual(retained,["a"*64])
 
-    def run_fake_pipeline(self,failure=None):
+    def run_fake_pipeline(self,failure=None,source="native"):
         # OS/DB boundaries mocked; use actual launcher sequencing, no fake PASS
         # in production code and no real PG17, Docker or namespaces.
         from contextlib import ExitStack
@@ -655,8 +661,11 @@ class LauncherRehearsalConnections(unittest.TestCase):
         def retire(pg,postmaster,run,dirs):seen.append("retire:"+run)
         replacements={"REAL_PROVISIONING_LINKED":True,"_namespaces":lambda:local,"install_identity_maps":lambda:None,
             "capture_rehearsal_inputs":lambda:(b"archive",{},(b"hba",b"tls")),
-            "stage_host_inputs":lambda repo:None,"isolate_mounts":lambda:None,"isolate_network":lambda:{},
+             "stage_host_inputs":lambda repo:None,"isolate_mounts":lambda pg:None,"isolate_network":lambda:{},
+            "export_pg17_image":lambda pg:seen.append("image-export"),
+            "attach_pg17_image":lambda pg:(seen.append("image-attach") or {}),
             "stage_lab_md06":lambda:{},"stage_lab_runtime":lambda repo:None,"stage_lab_certificate":lambda:"pin",
+            "pg17_versions":lambda prefix:{}, "request_fresh_host_timers":lambda:{},
             "start_dedicated_pg17":start,"_path_identity":lambda path:("owned",),"apply_rehearsal_schema":restore,
             "execute_lab_scenario":execute,"relay_archive_to_host":relay,"retire_scenario":retire}
         with ExitStack() as stack:
@@ -665,9 +674,9 @@ class LauncherRehearsalConnections(unittest.TestCase):
             stack.enter_context(patch.dict(m.os.environ,{"FOLIOSENTRY_R4H_ISOLATED":"1"}))
             if failure:
                 with self.assertRaisesRegex(m.Hold,"INJECTED_ENGINE_HOLD"):
-                    m.provision_and_execute(ROOT,{"observations":{"pg17":{}}},host,attempts,exports)
+                    m.provision_and_execute(ROOT,{"observations":{"pg17":{"source":source,"native_versions":{}}}},host,attempts,exports)
             else:
-                result=m.provision_and_execute(ROOT,{"observations":{"pg17":{}}},host,attempts,exports)
+                result=m.provision_and_execute(ROOT,{"observations":{"pg17":{"source":source,"native_versions":{}}}},host,attempts,exports)
                 self.assertEqual(result["status"],"PASS")
         return seen,attempts,exports
 
@@ -686,7 +695,164 @@ class LauncherRehearsalConnections(unittest.TestCase):
         self.assertEqual(exports,[m.SCENARIOS[0]])
         self.assertNotIn(m.SCENARIOS[2],seen)
 
+    def test_three_scenarios_reuse_one_image_runtime(self):
+        seen,attempts,exports=self.run_fake_pipeline(source="r4a_image")
+        self.assertEqual(seen[:2],["image-export","image-attach"])
+        self.assertEqual(seen.count("image-export"),1)
+        self.assertEqual(seen.count("image-attach"),1)
+        self.assertEqual(attempts,list(self.m.SCENARIOS))
+        self.assertEqual(exports,list(self.m.SCENARIOS))
+
+
+
+class LauncherPG17Image(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.m=load()
+
+    def image(self, **delta):
+        return {"Id":self.m.DB_IMAGE,"Os":"linux","Architecture":"amd64",
+                "Size":100000000,"Config":{"Volumes":{"/var/lib/postgresql/data":{}}},**delta}
+
+    def test_image_metadata_rejects_wrong_id_architecture_and_volume(self):
+        m=self.m
+        for delta in ({"Id":"sha256:"+"0"*64},{"Architecture":"arm64"},
+                      {"Config":{"Volumes":{"/home/ramza":{}}}},
+                      {"Size":m.PG_IMAGE_LIMIT+1}):
+            with self.subTest(delta=delta),patch.object(m.os,"uname",return_value=SimpleNamespace(machine="x86_64")),                  patch.object(m.subprocess,"run",return_value=SimpleNamespace(
+                    returncode=0,stderr="",stdout=json.dumps(self.image(**delta)))),                  self.assertRaises(m.Hold):
+                m.inspect_pg17_image()
+
+    def test_native_priority_all_four_same_release_without_docker_start(self):
+        m=self.m
+        with tempfile.TemporaryDirectory() as t:
+            base=Path(t)
+            for name in m.PG_PROGRAMS:
+                (base/name).write_text("fixture");(base/name).chmod(0o755)
+            def run(args,**kw):
+                self.assertEqual(args[-1],"--version")
+                return SimpleNamespace(returncode=0,stderr="",stdout=f"{Path(args[0]).name} (PostgreSQL) 17.7\n")
+            with patch.object(m,"hostname",return_value=m.HOST),                  patch.object(m,"PG_BIN_CANDIDATES",(base,)),                  patch.object(m,"inspect_pg17_image",return_value={"id":m.DB_IMAGE}),                  patch.object(m.subprocess,"run",side_effect=run) as call:
+                facts,holds=m.observe_pg17()
+            self.assertEqual(facts["source"],"native")
+            self.assertEqual(set(facts["native_versions"].values()),{"17.7"})
+            self.assertEqual(call.call_count,4);self.assertEqual(holds,[])
+            self.assertFalse(facts["actual_execution_verified"])
+
+    def test_native_mixed_patch_release_refused(self):
+        m=self.m
+        def run(args,**kw):
+            return SimpleNamespace(returncode=0,stderr="",stdout=(
+                args[0]+" (PostgreSQL) "+("17.8" if args[0]=="psql" else "17.7")+"\n"))
+        with patch.object(m.subprocess,"run",side_effect=run),              self.assertRaisesRegex(m.Hold,"R4H_PG17_VERSION_MISMATCH"):
+            m.pg17_versions(lambda name:[name])
+
+    def test_fixed_image_command_server_and_client_uid_not_host_binary(self):
+        m=self.m
+        pg={"source":"r4a_image",**{name:m.PG_IMAGE_BIN+"/"+name for name in m.PG_PROGRAMS}}
+        with tempfile.TemporaryDirectory() as t,              patch.object(m,"PG_IMAGE_ROOT",Path(t)),patch.object(m,"_isolated_lab_guard"),              patch.object(m.os,"statvfs",return_value=SimpleNamespace(f_flag=os.ST_RDONLY)):
+            for name in m.PG_PROGRAMS:
+                server=name in ("postgres","initdb")
+                command=m.pg_command(pg,name,server=server)
+                self.assertEqual(command[-2:],["70" if server else "0",pg[name]])
+                self.assertEqual(command[:4],[sys.executable,"-I","-B","-c"])
+            with self.assertRaises(m.Hold):
+                m.pg_command({**pg,"postgres":"/usr/bin/evil"},"postgres",server=True)
+            with self.assertRaises(m.Hold):
+                m.pg_command(pg,"postgres",server=False)
+            with patch.object(m.os,"statvfs",return_value=SimpleNamespace(f_flag=0)),                  self.assertRaises(m.Hold):
+                m.pg_command(pg,"psql")
+
+    def make_tar(self,source,entry,kind="regular",link=""):
+        import tarfile
+        with tarfile.open(source,"w") as f:
+            item=tarfile.TarInfo(entry)
+            if kind=="regular":
+                raw=b"verified image fixture";item.size=len(raw);f.addfile(item,io.BytesIO(raw))
+            else:
+                item.type=tarfile.SYMTYPE if kind=="symlink" else tarfile.CHRTYPE
+                item.linkname=link;f.addfile(item)
+        source.chmod(0o600)
+
+    def test_rootfs_safe_extract_valid_and_escape_rejected(self):
+        import tarfile
+        m=self.m
+        with tempfile.TemporaryDirectory() as t:
+            t=Path(t);source=t/"image.tar";root=t/"root";root.mkdir()
+            self.make_tar(source,"usr/local/bin/postgres")
+            with tarfile.open(source) as archive:
+                m._extract_image_archive(archive,root)
+            self.assertEqual((root/"usr/local/bin/postgres").read_bytes(),b"verified image fixture")
+            for i,(entry,kind,link) in enumerate((("../outside","regular",""),("device","device",""),
+                                    ("escape","symlink","../../outside"))):
+                target=t/("rejected"+str(i));target.mkdir()
+                self.make_tar(source,entry,kind,link)
+                with tarfile.open(source) as archive,self.assertRaises((m.Hold,tarfile.TarError)):
+                    m._extract_image_archive(archive,target)
+            self.assertFalse((t/"outside").exists())
+
+    def test_export_never_starts_and_removes_only_verified_helper(self):
+        m=self.m;cid="c"*64;seen=[]
+        def fake(args,**kwargs):
+            seen.append(args)
+            if args[0]=="create":
+                self.assertIn("--pull=never",args)
+                self.assertEqual(args[-2:],["/bin/false",m.DB_IMAGE])
+                self.assertNotIn("--volume",args)
+                return SimpleNamespace(returncode=0,stdout=(cid+"\n").encode(),stderr=b"")
+            if args[0]=="export":
+                self.assertEqual(args,["export",cid])
+                os.write(kwargs["stdout"],b"fixture tar")
+                return SimpleNamespace(returncode=0,stderr=b"")
+            if args[:2]==["container","rm"]:
+                self.assertEqual(args,["container","rm",cid])
+                return SimpleNamespace(returncode=0,stdout=(cid+"\n").encode(),stderr=b"")
+            self.assertEqual(args[:2],["container","ls"])
+            return SimpleNamespace(returncode=0,stdout=b"",stderr=b"")
+        with tempfile.TemporaryDirectory() as t,patch.object(m,"HOST_STAGE",Path(t)), \
+             patch.object(m,"_image_export_scope"),patch.object(m,"write_once"),patch.object(m,"inspect_pg17_image",return_value={"id":m.DB_IMAGE}), \
+             patch.object(m,"_image_docker",side_effect=fake),patch.object(m,"_image_helper_identity",return_value={}) as identity:
+            m.export_pg17_image({"source":"r4a_image","image":{"id":m.DB_IMAGE}})
+            self.assertEqual((Path(t)/m.PG_IMAGE_TAR).read_bytes(),b"fixture tar")
+            self.assertEqual(identity.call_count,3)
+        self.assertEqual([r[0] for r in seen],["create","export","container","container"])
+
+    def test_owner_identity_rejects_running_foreign_or_volume(self):
+        import copy
+        m=self.m;cid="c"*64;nonce="n";name="own"
+        row={"Id":cid,"Name":"/"+name,"Image":m.DB_IMAGE,"RestartCount":0,
+             "Config":{"Image":m.DB_IMAGE,"Labels":{m.PG_IMAGE_LABEL:nonce},
+                       "User":"70:70","Entrypoint":["/bin/false"]},
+             "State":{"Status":"created","Running":False,"Pid":0},
+             "HostConfig":{"NetworkMode":"none","ReadonlyRootfs":True,"Privileged":False,
+                           "CapDrop":["ALL"],"SecurityOpt":["no-new-privileges"],"Tmpfs":m.PG_IMAGE_TMPFS,
+                           "Memory":768*1048576,"PidsLimit":80,"NanoCpus":1000000000,
+                           "RestartPolicy":{"Name":"no"}},
+             "Mounts":[],"NetworkSettings":{"Networks":{"none":{}}}}
+        def check(value):
+            with patch.object(m,"_image_docker",return_value=SimpleNamespace(
+                        returncode=0,stderr=b"",stdout=json.dumps([value]).encode())):
+                return m._image_helper_identity(cid,name,nonce)
+        self.assertEqual(check(row),row)
+        for field,key,value in (("State","Running",True),("Config","Labels",{m.PG_IMAGE_LABEL:"other"}),
+                                ("HostConfig","Mounts",[{"Type":"bind","Source":"/home/ramza"}])):
+            changed=copy.deepcopy(row);changed[field][key]=value
+            with self.subTest(field=field,key=key),self.assertRaisesRegex(m.Hold,"R4H_IMAGE_HELPER_IDENTITY"):
+                check(changed)
+
+
+    def test_unverified_helper_not_removed_or_exported(self):
+        m=self.m;cid="c"*64
+        q=SimpleNamespace(returncode=0,stdout=(cid+"\n").encode(),stderr=b"")
+        with tempfile.TemporaryDirectory() as t,patch.object(m,"HOST_STAGE",Path(t)), \
+             patch.object(m,"_image_export_scope"),patch.object(m,"write_once"),patch.object(m,"inspect_pg17_image",return_value={"id":m.DB_IMAGE}), \
+             patch.object(m,"_image_docker",return_value=q) as command, \
+             patch.object(m,"_image_helper_identity",side_effect=m.Hold("R4H_IMAGE_HELPER_IDENTITY")):
+            with self.assertRaisesRegex(m.Hold,"R4H_IMAGE_HELPER_IDENTITY"):
+                m.export_pg17_image({"source":"r4a_image","image":{"id":m.DB_IMAGE}})
+            self.assertEqual(command.call_count,1)
+            self.assertFalse((Path(t)/m.PG_IMAGE_TAR).exists())
+
 
 if __name__ == "__main__":
     unittest.main()
-
