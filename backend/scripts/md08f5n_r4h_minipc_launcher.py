@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import argparse
 import ast
+import fcntl
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -42,6 +44,18 @@ INBOX = EVIDENCE / "f5n-r4h-independent-inputs"
 STAGE = Path("/run/f5n-r4h-stage")
 STAGE_HOLD = Path("/var/tmp/f5n-r4h-stage-hold")
 HOST_STAGE = TOOLS / "r4h-stage"
+# This draft fixes the connection boundary, but does not have an independent
+# live Lab provisioning authority. Never enter the prior incomplete root path.
+# Removing this hold requires a reviewed implementation, not a CLI flag.
+REAL_PROVISIONING_LINKED = False
+CANDIDATE_ROOT = HOME / ".foliosentry-archive/candidate-f5n-r4b-r5-c384d75e"
+DB_IMAGE = "sha256:526f86d93c6ea08fd3f1fe5605650cacc781b2c6013169a0ad8f42c7d3d84f32"
+BASELINE_CATALOG_SHA = "9f64b93daff604ce9499298bbb6d97a61f35b7858c27ee62e3994d44aa013330"
+WATCH = HOME / ".local/state/folio-sentry-md08-watchdog"
+STATE = HOME / ".local/state/folio-sentry"
+LOCKS = (WATCH / "md08c4b-launcher.lock", STATE / "md08-progress/md08c4b-launcher.lock",
+         STATE / "kis-shared/md06-collector.lock")
+RESERVATION = EVIDENCE / "f5n-r4h-1281d148-once"
 R2_ROOT = EVIDENCE / "f5n-r4f-r2-3fa5cccf"
 R2_PIN = "eb1d0c72d83f1c21d9e284116265f246c51d327e356dcef0c58d52b9c473c4be"
 CANDIDATE_HISTORY = "38c386f68923f01e5361595fa2b91cee76ea6aa5d0eaec99cb9003e901134009"
@@ -67,6 +81,7 @@ SCENARIOS = (
 )
 NAMESPACES = ("mnt", "net", "pid", "user")
 UIDS = (0, 70, 1000)
+OPERATOR_UID = 1000
 PG_BIN_CANDIDATES = (
     Path("/usr/lib/postgresql/17/bin"),
     Path("/usr/lib/postgresql/17/bin/postgres").parent,
@@ -85,14 +100,9 @@ SHOW_PROPERTIES = (
     "Id", "ActiveState", "SubState", "UnitFileState",
     "NextElapseUSecRealtime", "NextElapseRealtime",
 )
-MD06_SOURCE_CANDIDATES = (
-    HOME / ".config/folio-sentry",
-    HOME / ".local/state/folio-sentry",
-)
-MD06_PROJECTION_CANDIDATES = (
-    HOME / ".local/state/folio-sentry/md06-ro",
-    Path("/run/md06-ro"),
-)
+MD06_SOURCE = HOME / ".config/folio-sentry"
+MD06_PROJECTION = STATE / "md06-ro-projection"
+MD06_SHARED = STATE / "kis-shared"
 SIX_SOURCES = (
     "md06-schedule.json",
     "md06-last-KR.json",
@@ -108,35 +118,6 @@ MERGED_GATES = (
     ("backend/app/md08_f5d_transition.py", "TRANSITION_ENABLED = False"),
 )
 FORBIDDEN_IMPORTS = ("unittest.mock", "mock", "docker")
-PROVISION_BLOCK = {
-    "R4H_NOT_MINIPC_HOST",
-    "R4H_NOT_MINIPC_USER",
-    "R4H_REPO_IS_OPERATING_TREE",
-    "R4H_OPERATING_GIT_MISSING",
-    "R4H_OPERATING_GIT_DRIFT",
-    "R4H_OPERATING_GIT_DIRTY",
-    "R4H_OPERATING_GIT_UNREADABLE",
-    "R4H_MERGED_GATE_NOT_OFF",
-    "R4H_MERGED_GATE_UNREADABLE",
-    "R4H_HOST_NAMESPACE_UNREADABLE",
-    "R4H_UID_MISSING",
-    "R4H_TOOL_MISSING",
-    "R4H_PG17_BINARIES_MISSING",
-    "R4H_ENGINE_PATH_ALREADY_PRESENT",
-    "R4H_TIMER_UNREADABLE",
-    "R4H_TIMER_NEXT_UNKNOWN",
-    "R4H_TIMER_MARGIN",
-    "R4H_TIMER_SERVICE_ACTIVE",
-    "R4H_MD06_SOURCE_MISSING",
-    "R4H_MD06_SOURCE_UNREADABLE",
-    "R4H_MD06_PROJECTION_MISSING",
-    "R4H_MD06_PROJECTION_UNREADABLE",
-    "R4H_MD06_SIX_SOURCE_INCOMPLETE",
-    "R4H_R2_JOURNAL_MISSING",
-    "R4H_R2_JOURNAL_PIN",
-    "R4H_R2_JOURNAL_UNREADABLE",
-    "R4H_LAUNCHER_FORBIDDEN_SOURCE",
-}
 INDEPENDENT_INPUTS = (
     "review.json",
     "review.sha256",
@@ -149,6 +130,7 @@ INDEPENDENT_INPUTS = (
 )
 HEX64 = re.compile(r"[0-9a-f]{64}")
 OWNED = {"pids": [], "mounts": [], "paths": [], "netns": []}
+OWNED_NS = None
 ACL_UNDEFINED = 0xFFFFFFFF
 ROOT_ACL = struct.pack(
     "<I", 2,
@@ -224,17 +206,20 @@ def now_utc():
     return datetime.now(timezone.utc)
 
 
-def read_bytes(path, cap, *, noatime=False):
+def read_bytes(path, cap, *, noatime=False, allow_empty=False):
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
     if noatime:
         flags |= os.O_NOATIME
     fd = os.open(path, flags)
     try:
         info = os.fstat(fd)
-        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and 0 < info.st_size <= cap,
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and (0 if allow_empty else 1) <= info.st_size <= cap,
                 "R4H_FILE")
-        data = os.read(fd, cap + 1)
-        require(len(data) == info.st_size, "R4H_FILE_DRIFT")
+        with os.fdopen(os.dup(fd), "rb") as stream:
+            data = stream.read(cap + 1)
+        require(len(data) == info.st_size and
+                _journal_signature(info) == _journal_signature(os.fstat(fd)) ==
+                _journal_signature(Path(path).lstat()), "R4H_FILE_DRIFT")
         return data, info
     finally:
         os.close(fd)
@@ -280,6 +265,13 @@ def observe_identity():
     return facts, holds
 
 
+def readonly_env():
+    return {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "HOME": str(HOME),
+            "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1",
+            "PYTHONDONTWRITEBYTECODE": "1", "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null"}
+
+
 def observe_operating_git():
     holds = []
     facts = {"path": str(OPERATING), "expected": OPERATING_GIT, "head": None, "clean": None}
@@ -289,12 +281,12 @@ def observe_operating_git():
         return facts, holds
     try:
         head = subprocess.run(
-            ["git", "-C", str(OPERATING), "rev-parse", "HEAD"],
-            check=False, capture_output=True, text=True, timeout=10,
+            ["/usr/bin/git", "-C", str(OPERATING), "rev-parse", "HEAD"],
+            env=readonly_env(), check=False, capture_output=True, text=True, timeout=10,
         )
         status = subprocess.run(
-            ["git", "-C", str(OPERATING), "status", "--porcelain"],
-            check=False, capture_output=True, text=True, timeout=10,
+            ["/usr/bin/git", "-C", str(OPERATING), "status", "--porcelain"],
+            env=readonly_env(), check=False, capture_output=True, text=True, timeout=10,
         )
         facts["head"] = (head.stdout or "").strip()
         facts["clean"] = status.returncode == 0 and status.stdout == ""
@@ -363,21 +355,39 @@ def observe_tools():
 
 def observe_pg17():
     holds = []
-    facts = {"bin": None, "postgres": None, "initdb": None, "psql": None}
+    facts = {"bin": None, "postgres": None, "initdb": None, "psql": None,
+             "pinned_local_image": DB_IMAGE, "local_image_present": False}
+    if hostname() == HOST:
+        try:
+            q = subprocess.run(["/usr/bin/docker", "--host", "unix:///var/run/docker.sock",
+                                "image", "inspect", "--format", "{{.Id}}", DB_IMAGE],
+                               env=readonly_env(), check=False, capture_output=True, text=True, timeout=5)
+            facts["local_image_present"] = q.returncode == 0 and q.stdout.strip() == DB_IMAGE
+        except (OSError, subprocess.SubprocessError):
+            pass
     for directory in PG_BIN_CANDIDATES:
         postgres = directory / "postgres"
         initdb = directory / "initdb"
         psql = directory / "psql"
         if postgres.is_file() and initdb.is_file() and psql.is_file():
-            facts = {
+            try:
+                q = subprocess.run([str(postgres), "--version"], env=readonly_env(),
+                                   check=False, capture_output=True, text=True, timeout=5)
+                if q.returncode != 0 or not re.search(r"PostgreSQL\) 17(?:\.|$)", q.stdout):
+                    continue
+            except (OSError, subprocess.SubprocessError):
+                continue
+            facts.update({
                 "bin": str(directory),
                 "postgres": str(postgres),
                 "initdb": str(initdb),
                 "psql": str(psql),
-            }
+            })
             break
     if facts["postgres"] is None:
         holds.append("R4H_PG17_BINARIES_MISSING")
+        if facts["local_image_present"]:
+            holds.append("R4H_DOCKER_PG17_NAMESPACE_LINK_NOT_IMPLEMENTED")
     return facts, holds
 
 
@@ -446,6 +456,16 @@ def observe_r2_journal():
                     files[name + "/" + key] = _read_journal_file(child, key, 16384)
             for name in sorted(records):
                 files[name] = _read_journal_file(root_fd, name, 1048576)
+            require(_journal_signature(os.fstat(root_fd)) == _journal_signature(first) ==
+                    _journal_signature(R2_ROOT.lstat()) and
+                    set(os.listdir(root_fd)) == records | set(archives), "R4H_R2_JOURNAL_DRIFT")
+            for name, child in children.items():
+                require(_journal_signature(os.fstat(child)) == dirs[name] ==
+                        _journal_signature((R2_ROOT / name).lstat()) and
+                        set(os.listdir(child)) == archives[name], "R4H_R2_JOURNAL_DRIFT")
+            for name, (signature, _sha, _raw) in files.items():
+                require(_journal_signature((R2_ROOT / name).lstat()) == signature,
+                        "R4H_R2_JOURNAL_DRIFT")
             snapshot = {
                 "directory": _journal_signature(first),
                 "dirs": dirs,
@@ -476,134 +496,179 @@ def _read_journal_file(dir_fd, name, cap):
                 and stat.S_IMODE(info.st_mode) == 0o600 and 0 < info.st_size <= cap,
                 "R4H_R2_JOURNAL_FILE")
         data = os.read(fd, cap + 1)
-        require(len(data) == info.st_size, "R4H_R2_JOURNAL_RACE")
+        require(len(data) == info.st_size and _journal_signature(info) ==
+                _journal_signature(os.fstat(fd)) == _journal_signature(os.stat(
+                    name, dir_fd=dir_fd, follow_symlinks=False)), "R4H_R2_JOURNAL_RACE")
         return _journal_signature(info), digest(data), data
     finally:
         os.close(fd)
 
 
+
 def observe_md06_sources():
-    holds = []
-    facts = {"source_dir": None, "projection_dir": None, "digests": {}}
-    source = next((path for path in MD06_SOURCE_CANDIDATES if path.is_dir()), None)
-    projection = next((path for path in MD06_PROJECTION_CANDIDATES if path.is_dir()), None)
-    facts["source_dir"] = str(source) if source else None
-    facts["projection_dir"] = str(projection) if projection else None
-    if source is None:
-        holds.append("R4H_MD06_SOURCE_MISSING")
-        return facts, holds
-    for name in ("md06-schedule.json", "md06-last-KR.json", "md06-last-US.json"):
-        path = source / name
-        try:
-            raw, _info = read_bytes(path, 4096)
+    facts = {"source_dir": str(MD06_SOURCE), "projection_dir": str(MD06_PROJECTION),
+             "shared_dir": str(MD06_SHARED), "digests": {}}
+    try:
+        for directory in (MD06_SOURCE, MD06_PROJECTION, MD06_SHARED):
+            s = directory.lstat()
+            require(directory.resolve(strict=True) == directory and
+                    stat.S_ISDIR(s.st_mode) and s.st_uid == 1000 and not s.st_mode & 0o022,
+                    "R4H_MD06_DIRECTORY")
+        for name in SIX_SOURCES:
+            parent = MD06_SHARED if name in ("md06-host-observation.json", "md06-ops-link.json") else MD06_PROJECTION
+            raw, info = read_bytes(parent / name, 65536, noatime=True)
+            require(info.st_uid == 1000 and not info.st_mode & 0o022, "R4H_MD06_FILE")
             facts["digests"][name] = digest(raw)
-        except (Hold, OSError):
-            holds.append("R4H_MD06_SOURCE_UNREADABLE")
-    if projection is None:
-        holds.append("R4H_MD06_PROJECTION_MISSING")
-    else:
-        for name in ("md06-ro-generation.json", "md06-host-observation.json", "md06-ops-link.json"):
-            path = projection / name
-            try:
-                raw, _info = read_bytes(path, 65536)
-                facts["digests"][name] = digest(raw)
-            except (Hold, OSError):
-                holds.append("R4H_MD06_PROJECTION_UNREADABLE")
-    missing = [name for name in SIX_SOURCES if name not in facts["digests"]]
-    if missing:
-        holds.append("R4H_MD06_SIX_SOURCE_INCOMPLETE")
-    return facts, holds
+            if name in SIX_SOURCES[:3]:
+                source, source_info = read_bytes(MD06_SOURCE / name, 65536, noatime=True)
+                require(source_info.st_uid == 1000 and not source_info.st_mode & 0o022 and source == raw,
+                        "R4H_MD06_SOURCE_DRIFT")
+        return facts, []
+    except (Hold, OSError):
+        return facts, ["R4H_MD06_SIX_SOURCE_INCOMPLETE"]
 
 
 def _parse_show(text):
     props = {}
     for line in text.splitlines():
-        if "=" in line:
-            key, value = line.split("=", 1)
-            props[key] = value
+        if not line:
+            continue
+        key, sep, value = line.partition("=")
+        require(bool(sep) and key in (*SHOW_PROPERTIES, "LoadState", "Unit") and key not in props,
+                "R4H_TIMER_PROPERTY")
+        props[key] = value
     return props
 
 
-def _systemctl_user_show(unit):
-    command = ["systemctl", "--user", "show", unit,
-               "--property=" + ",".join(SHOW_PROPERTIES), "--no-page"]
-    env = dict(os.environ)
+
+def _systemctl_user(*args):
+    command = ["/usr/bin/systemctl", "--user", *args]
+    env = {**readonly_env(), "XDG_RUNTIME_DIR": "/run/user/1000",
+           "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus", "TZ": "UTC"}
     if os.geteuid() == 0:
-        runtime = Path("/run/user/1000")
-        command = ["runuser", "-u", USER, "--", "env",
-                   "XDG_RUNTIME_DIR=" + str(runtime), *command]
+        command = ["/usr/sbin/runuser", "-u", USER, "--", "/usr/bin/env", "-i",
+                   *[k + "=" + v for k, v in env.items()], *command]
     return subprocess.run(command, check=False, capture_output=True, text=True,
-                          timeout=10, env=env)
+                          timeout=5, env=env)
+
+
+def _systemctl_user_show(unit):
+    return _systemctl_user("show", unit, "--property=" + ",".join(
+        (*SHOW_PROPERTIES, "LoadState", "Unit")), "--no-pager")
+
+
+def _timer_epoch(raw):
+    require(type(raw) is str and raw and "\n" not in raw and raw not in ("n/a", "infinity", "0"),
+            "R4H_TIMER_NEXT_UNKNOWN")
+    if raw.isdigit():
+        return int(raw) // 1_000_000
+    require(re.fullmatch(r"[A-Za-z]{3} [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} [A-Za-z0-9_+:/-]+", raw)
+            is not None, "R4H_TIMER_NEXT_UNKNOWN")
+    result = subprocess.run(["/usr/bin/date", "--date=" + raw, "+%s"], env=readonly_env(),
+                            check=False, capture_output=True, text=True, timeout=5)
+    require(result.returncode == 0 and result.stdout.strip().isdigit(), "R4H_TIMER_NEXT_UNKNOWN")
+    return int(result.stdout.strip())
 
 
 def observe_timers():
-    holds = []
     facts = {"units": {}, "due": None, "margin": None}
-    now = time.time()
-    dues = []
-    for unit in TIMER_UNITS + SERVICE_UNITS:
-        try:
-            completed = _systemctl_user_show(unit)
-            props = _parse_show(completed.stdout or "")
-            facts["units"][unit] = props
-            if completed.returncode != 0 or props.get("Id") != unit:
-                holds.append("R4H_TIMER_UNREADABLE")
-                continue
-            if unit.endswith(".service"):
-                if props.get("ActiveState") != "inactive" or props.get("SubState") != "dead":
-                    holds.append("R4H_TIMER_SERVICE_ACTIVE")
+    try:
+        def jobs_empty():
+            q = _systemctl_user("list-jobs", "--no-legend", "--no-pager")
+            require(q.returncode == 0 and not q.stdout.strip() and not q.stderr.strip(), "R4H_SYSTEMD_JOBS")
+        jobs_empty()
+        dues = []
+        for timer, service in zip(TIMER_UNITS, SERVICE_UNITS):
+            for unit, active, sub in ((timer, "active", "waiting"), (service, "inactive", "dead")):
+                q = _systemctl_user_show(unit)
+                props = _parse_show(q.stdout or "")
+                require(q.returncode == 0 and not q.stderr.strip() and
+                        tuple(props.get(x) for x in ("Id", "LoadState", "ActiveState", "SubState")) ==
+                        (unit, "loaded", active, sub), "R4H_TIMER_UNIT_STATE")
+                if unit == timer:
+                    require(props.get("Unit") == service, "R4H_TIMER_TARGET")
+                    due = _timer_epoch(props.get("NextElapseUSecRealtime") or props.get("NextElapseRealtime"))
+                    dues.append(due)
+                facts["units"][unit] = {k: props.get(k, "") for k in SHOW_PROPERTIES}
+        jobs_empty()
+        now = time.time()
+        facts.update({"checked": int(now), "due": min(dues), "margin": int(min(dues) - now)})
+        require(facts["margin"] >= TIMER_MARGIN, "R4H_TIMER_MARGIN")
+        return facts, []
+    except (Hold, OSError, subprocess.SubprocessError, ValueError) as exc:
+        code = str(exc) if isinstance(exc, Hold) else "R4H_TIMER_UNREADABLE"
+        return facts, [code]
+
+
+def verify_candidate(root, expected):
+    require(root.resolve(strict=True) == root, "R4H_CANDIDATE_PATH")
+    for path in (root, root / "venv"):
+        st = path.lstat()
+        require(stat.S_ISDIR(st.st_mode) and st.st_uid == OPERATOR_UID and
+                stat.S_IMODE(st.st_mode) == 0o700, "R4H_CANDIDATE_DIRECTORY")
+    require(set(os.listdir(root)) == {"run-start.json", "candidate-manifest.json",
+                                     "result.json", "venv"}, "R4H_CANDIDATE_SET")
+    raw, info = read_bytes(root / "candidate-manifest.json", 4 * 1024 * 1024, noatime=True)
+    require(info.st_uid == OPERATOR_UID and stat.S_IMODE(info.st_mode) == 0o600 and
+            digest(raw) == expected, "R4H_CANDIDATE_MANIFEST")
+    original = json.loads(raw)
+    require(type(original) is dict and encode_journal(original) == raw, "R4H_CANDIDATE_ENCODING")
+    venv = root / "venv"
+    first = _journal_signature(venv.lstat())
+    root_first = _journal_signature(root.lstat())
+    records = {}
+    total = 0
+    for folder, dirs, files in os.walk(venv, followlinks=False):
+        directory = Path(folder)
+        d = directory.lstat()
+        require(directory.resolve() == directory and d.st_uid == OPERATOR_UID and
+                stat.S_ISDIR(d.st_mode) and not d.st_mode & 0o022, "R4H_CANDIDATE_DIRECTORY")
+        for name in sorted(dirs + files):
+            q = directory / name
+            st = q.lstat()
+            rel = str(q.relative_to(venv))
+            require(st.st_uid == OPERATOR_UID and len(records) < 100000, "R4H_CANDIDATE_OWNER")
+            if stat.S_ISLNK(st.st_mode):
+                dest = os.readlink(q)
+                require(not os.path.isabs(dest) and q.resolve(strict=True).is_relative_to(venv),
+                        "R4H_CANDIDATE_LINK")
+                record = [_journal_signature(st), "link", digest(os.fsencode(dest))]
+            elif stat.S_ISDIR(st.st_mode):
+                require(not st.st_mode & 0o022, "R4H_CANDIDATE_DIRECTORY")
+                record = [_journal_signature(st), "dir", None]
             else:
-                raw = props.get("NextElapseUSecRealtime") or ""
-                if not raw.isdigit():
-                    holds.append("R4H_TIMER_NEXT_UNKNOWN")
-                    continue
-                due = int(raw) / 1_000_000
-                dues.append(due)
-                if due - now < TIMER_MARGIN:
-                    holds.append("R4H_TIMER_MARGIN")
-        except (OSError, subprocess.TimeoutExpired):
-            holds.append("R4H_TIMER_UNREADABLE")
-    if dues:
-        facts["due"] = int(min(dues))
-        facts["margin"] = int(min(dues) - now)
-        if facts["margin"] < TIMER_MARGIN:
-            holds.append("R4H_TIMER_MARGIN")
-    else:
-        holds.append("R4H_TIMER_NEXT_UNKNOWN")
-    return facts, holds
+                data, checked = read_bytes(q, 64 * 1024 * 1024, noatime=True, allow_empty=True)
+                require(checked.st_uid == OPERATOR_UID and not checked.st_mode & 0o022 and
+                        _journal_signature(st) == _journal_signature(checked), "R4H_CANDIDATE_FILE")
+                total += len(data)
+                require(total <= 768 * 1024 * 1024, "R4H_CANDIDATE_SIZE")
+                record = [_journal_signature(checked), "file", digest(data)]
+            require(record == original.get(rel), "R4H_CANDIDATE_FILE_DRIFT")
+            records[rel] = record
+    require(records == original and _journal_signature(venv.lstat()) == first and
+            _journal_signature(root.lstat()) == root_first and
+            all(_journal_signature((venv / name).lstat()) == item[0] for name, item in records.items()),
+            "R4H_CANDIDATE_TREE_DRIFT")
+    require(read_bytes(root / "candidate-manifest.json", 4 * 1024 * 1024, noatime=True)[0] == raw,
+            "R4H_CANDIDATE_MANIFEST_DRIFT")
+    return records
 
 
 def observe_candidate_venv():
-    holds = []
-    facts = {"path": None, "expected": CANDIDATE_HISTORY, "present": False, "pin_verified": False}
-    candidates = (
-        INBOX / "runtime-tree" / "venv",
-        INBOX / "candidate-venv",
-        TOOLS / "candidate-venv",
-        ENGINE_RUNTIME / "venv",
-        PRODUCTION_RUNTIME / "venv",
-    )
-    for path in candidates:
-        if path.is_dir():
-            facts["path"] = str(path)
-            facts["present"] = True
-            break
+    facts = {"path": str(CANDIDATE_ROOT / "venv"), "expected": CANDIDATE_HISTORY,
+             "present": CANDIDATE_ROOT.is_dir(), "pin_verified": False}
     if not facts["present"]:
-        holds.append("R4H_CANDIDATE_VENV_MISSING")
-        return facts, holds
-    tree_root = Path(facts["path"]).parent if Path(facts["path"]).name == "venv" else Path(facts["path"])
-    if os.geteuid() == 0:
-        try:
-            facts["tree"] = immutable_tree_digest(tree_root)
-            facts["pin_verified"] = facts["tree"] == CANDIDATE_HISTORY
-        except (Hold, OSError):
-            holds.append("R4H_CANDIDATE_VENV_PIN_UNVERIFIED")
-        else:
-            if facts["pin_verified"] is not True:
-                holds.append("R4H_CANDIDATE_VENV_PIN_UNVERIFIED")
-    else:
-        holds.append("R4H_CANDIDATE_VENV_PIN_UNVERIFIED")
-    return facts, holds
+        return facts, ["R4H_CANDIDATE_VENV_MISSING"]
+    try:
+        records = verify_candidate(CANDIDATE_ROOT, CANDIDATE_HISTORY)
+        files = sum(item[1] == "file" for item in records.values())
+        pycs = sum(item[1] == "file" and name.endswith(".pyc") for name, item in records.items())
+        require((files, pycs) == (1732, 779), "R4H_CANDIDATE_FILE_COUNT")
+        facts.update({"pin_verified": True, "tree": CANDIDATE_HISTORY,
+                      "files": files, "pycs": pycs})
+        return facts, []
+    except (Hold, OSError, ValueError):
+        return facts, ["R4H_CANDIDATE_VENV_PIN_UNVERIFIED"]
 
 
 def immutable_tree_digest(path):
@@ -718,6 +783,39 @@ def observe_repo(repo):
         holds.append("R4H_REPO_IS_OPERATING_TREE")
     if not (resolved / "backend/app/md08_f5n_r4g_validation.py").is_file():
         holds.append("R4H_REPO_UNREADABLE")
+    if resolved == OPERATING or OPERATING in resolved.parents:
+        return facts, holds
+    if hostname() != HOST:
+        return facts, holds
+    try:
+        def git(*args):
+            q = subprocess.run(["/usr/bin/git", "-c", "safe.directory=" + str(resolved),
+                                "-C", str(resolved), *args], env=readonly_env(), check=False,
+                               capture_output=True, timeout=10)
+            require(q.returncode == 0 and not q.stderr, "R4H_REVIEWED_SOURCE_GIT")
+            return q.stdout
+        require(git("rev-parse", "HEAD").strip().decode() == REVIEWED_MAIN, "R4H_REVIEWED_SOURCE_COMMIT")
+        files = {}
+        for row in git("ls-tree", "-rz", REVIEWED_MAIN, "--", "backend/app").split(b"\0"):
+            if not row:
+                continue
+            meta, name = row.split(b"\t", 1)
+            mode, kind, sha = meta.decode().split()
+            path = name.decode()
+            require(mode in ("100644", "100755") and kind == "blob" and
+                    path.startswith("backend/app/") and path not in files, "R4H_SOURCE_TREE")
+            q = resolved / path
+            require(q.resolve(strict=True) == q, "R4H_SOURCE_ALIAS")
+            raw, info = read_bytes(q, 8 * 1024 * 1024, noatime=True, allow_empty=True)
+            actual = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+            require(actual == sha, "R4H_SOURCE_BLOB_DRIFT")
+            files[path] = sha
+        actual = {str(path.relative_to(resolved)) for path in (resolved / "backend/app").rglob("*")
+                  if path.is_file() or path.is_symlink()}
+        require(bool(files) and actual == set(files), "R4H_SOURCE_TREE_EXTRA")
+        facts["app_blobs_verified"] = len(files)
+    except (Hold, OSError, ValueError, subprocess.SubprocessError):
+        holds.append("R4H_REVIEWED_SOURCE_NOT_VERIFIED")
     return facts, holds
 
 
@@ -750,7 +848,10 @@ def collect_preflight(repo):
     for code in holds:
         if code not in unique:
             unique.append(code)
-    provision_holds = [code for code in unique if code in PROVISION_BLOCK]
+    if not REAL_PROVISIONING_LINKED:
+        unique.append("R4H_LIVE_PROVISIONING_LINK_NOT_IMPLEMENTED")
+    # No missing independent input or unresolved observation may enter preparation.
+    provision_holds = list(unique)
     return {
         "purpose": PURPOSE,
         "mode": "preflight",
@@ -771,6 +872,54 @@ def collect_preflight(repo):
         },
         "automatic_retry": False,
     }
+
+
+@contextmanager
+def operating_locks():
+    held = []
+    try:
+        for path in LOCKS:
+            parent = path.parent.lstat()
+            require(path.parent.resolve(strict=True) == path.parent and
+                    stat.S_ISDIR(parent.st_mode) and parent.st_uid == OPERATOR_UID and
+                    stat.S_IMODE(parent.st_mode) == 0o700, "R4H_LOCK_PARENT")
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            try:
+                info = os.fstat(fd)
+                sig = _journal_signature(info)
+                require(stat.S_ISREG(info.st_mode) and info.st_uid == OPERATOR_UID and
+                        info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600 and
+                        sig == _journal_signature(path.lstat()), "R4H_LOCK_IDENTITY")
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BaseException:
+                os.close(fd)
+                raise
+            held.append((path, fd, sig))
+        require(len({(x[2][0], x[2][1]) for x in held}) == len(LOCKS), "R4H_LOCK_ALIAS")
+        def check():
+            rows = Path("/proc/locks").read_text().splitlines()
+            for path, fd, sig in held:
+                require(_journal_signature(os.fstat(fd)) == sig == _journal_signature(path.lstat()),
+                        "R4H_LOCK_DRIFT")
+                target = (os.major(sig[0]), os.minor(sig[0]), sig[1])
+                owners = []
+                for row in rows:
+                    fields = row.split()
+                    if len(fields) >= 8 and fields[1:4] == ["FLOCK", "ADVISORY", "WRITE"]:
+                        major, minor, ino = fields[5].split(":")
+                        if (int(major, 16), int(minor, 16), int(ino)) == target:
+                            owners.append(int(fields[4]))
+                require(owners == [os.getpid()], "R4H_LOCK_OWNER")
+            require(not any(n == "pending.json" or n.startswith("f5n-db-") for n in os.listdir(WATCH)),
+                    "R4H_WATCHDOG_PENDING")
+            facts, holds = observe_timers()
+            require(not holds, holds[0] if holds else "R4H_TIMER_MARGIN")
+            return facts
+        check()
+        yield check
+    finally:
+        for _, fd, _ in reversed(held):
+            os.close(fd)
 
 
 def ensure_archive_dirs():
@@ -812,12 +961,12 @@ def stage_launcher_copy():
 
 
 def prepare(repo, preflight):
+    require(REAL_PROVISIONING_LINKED and not preflight["holds"], "R4H_LIVE_PROVISIONING_LINK_NOT_IMPLEMENTED")
     require(hostname() == HOST, "R4H_NOT_MINIPC_HOST")
     require(os.geteuid() == 0, "R4H_ROOT_REQUIRED")
     ensure_archive_dirs()
     staged = stage_launcher_copy()
-    stamp = now_utc().strftime("%Y%m%dT%H%M%SZ")
-    evidence = EVIDENCE / ("f5n-r4h-" + stamp)
+    evidence = RESERVATION
     require(not lexists(evidence), "R4H_EVIDENCE_EXISTS")
     evidence.mkdir(mode=0o700)
     write_once(evidence / "preflight.json", encode(preflight) + b"\n")
@@ -869,38 +1018,72 @@ def _run(cmd, timeout=15):
     return subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=timeout)
 
 
+
+def _path_identity(path):
+    st = Path(path).lstat()
+    return (st.st_dev, st.st_ino, stat.S_IFMT(st.st_mode), st.st_uid)
+
+
+def _mount_identity(path):
+    fd = os.open(path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        rows = Path("/proc/self/fdinfo/" + str(fd)).read_text().splitlines()
+        ids = [row.split(":", 1)[1].strip() for row in rows if row.startswith("mnt_id:")]
+        require(len(ids) == 1 and ids[0].isdigit(), "R4H_MOUNT_IDENTITY")
+        return (int(ids[0]), st.st_dev, st.st_ino)
+    finally:
+        os.close(fd)
+
+
 def cleanup_owned():
-    """Stop only resources recorded in OWNED. Never touch production paths."""
+    """Reap only direct owned children; refuse changed mount/netns identities."""
     errors = []
-    for pid in list(OWNED["pids"]):
+    if any(OWNED[k] for k in ("pids", "mounts", "netns")):
+        if OWNED_NS is None or _namespaces() != OWNED_NS:
+            return ["R4H_CLEANUP_NAMESPACE_DRIFT"]
+    pending = []
+    for proc in OWNED["pids"]:
         try:
-            os.kill(pid, 15)
-        except OSError:
-            pass
-    deadline = time.time() + 5
-    for pid in list(OWNED["pids"]):
-        while time.time() < deadline:
+            if proc.poll() is None:
+                proc.terminate()
             try:
-                os.kill(pid, 0)
-            except OSError:
-                break
-            time.sleep(0.05)
-        else:
-            try:
-                os.kill(pid, 9)
-            except OSError:
-                errors.append("R4H_CLEANUP_PID_REMAIN")
-    for target in reversed(OWNED["mounts"]):
-        result = _run(["umount", target], timeout=10)
-        if result.returncode != 0:
-            errors.append("R4H_CLEANUP_MOUNT")
-    for name in list(OWNED["netns"]):
-        result = _run(["ip", "netns", "delete", name], timeout=10)
-        if result.returncode != 0:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            pending.append(proc)
+            errors.append("R4H_CLEANUP_PID_REMAIN")
+    OWNED["pids"][:] = pending
+    if pending:
+        return errors
+    # Netns handle lives under isolated /run, so remove before its mount.
+    remaining = []
+    for name, ident in reversed(OWNED["netns"]):
+        try:
+            require(_path_identity(Path("/run/netns") / name) == ident, "R4H_CLEANUP_NETNS_DRIFT")
+            require(_run(["ip", "netns", "delete", name], timeout=10).returncode == 0,
+                    "R4H_CLEANUP_NETNS")
+        except (Hold, OSError, subprocess.SubprocessError):
             errors.append("R4H_CLEANUP_NETNS")
-    OWNED["pids"].clear()
-    OWNED["mounts"].clear()
-    OWNED["netns"].clear()
+            remaining.append((name, ident))
+    OWNED["netns"][:] = list(reversed(remaining))
+    if remaining:
+        return errors
+    pending_mounts = []
+    for target, ident in reversed(OWNED["mounts"]):
+        try:
+            require(_mount_identity(target) == ident, "R4H_CLEANUP_MOUNT_DRIFT")
+            require(_run(["umount", target], timeout=10).returncode == 0, "R4H_CLEANUP_MOUNT")
+        except (Hold, OSError, subprocess.SubprocessError):
+            errors.append("R4H_CLEANUP_MOUNT")
+            pending_mounts.append((target, ident))
+            # Do not unmount ancestors of a resource whose identity is unknown.
+            index = OWNED["mounts"].index((target, ident))
+            pending_mounts.extend(reversed(OWNED["mounts"][:index]))
+            break
+    OWNED["mounts"][:] = list(reversed(pending_mounts))
     return errors
 
 
@@ -917,15 +1100,13 @@ def install_identity_maps():
 def _mount(args, target):
     result = _run(["mount", *args], timeout=15)
     require(result.returncode == 0, "R4H_MOUNT_FAILED")
-    OWNED["mounts"].append(str(target))
+    OWNED["mounts"].append((str(target), _mount_identity(target)))
 
 
 def stage_host_inputs(repo):
     """Copy reviewed sources and independent inbox into archive staging before overlays."""
     require(TOOLS.is_dir(), "R4H_ARCHIVE_DIR")
-    if HOST_STAGE.exists():
-        require(HOST_STAGE.is_dir() and not HOST_STAGE.is_symlink(), "R4H_STAGE_DRIFT")
-        shutil.rmtree(HOST_STAGE)
+    require(not lexists(HOST_STAGE), "R4H_STAGE_ALREADY_EXISTS")
     HOST_STAGE.mkdir(mode=0o700)
     app_src = repo / "backend/app"
     require(app_src.is_dir(), "R4H_LAB_SOURCE_MISSING")
@@ -944,6 +1125,8 @@ def stage_host_inputs(repo):
 
 
 def isolate_mounts():
+    require(REAL_PROVISIONING_LINKED and OWNED_NS is not None and _namespaces() == OWNED_NS,
+            "R4H_NAMESPACE_NOT_ISOLATED")
     require(_run(["mount", "--make-rprivate", "/"]).returncode == 0, "R4H_MOUNT_PRIVATE")
     for parent in (Path("/opt"), Path("/var/lib"), Path("/etc"), Path("/run"), Path("/home")):
         require(parent.is_dir(), "R4H_OVERLAY_PARENT_MISSING")
@@ -981,12 +1164,14 @@ def isolate_mounts():
 
 
 def isolate_network():
+    require(REAL_PROVISIONING_LINKED and OWNED_NS is not None and _namespaces() == OWNED_NS,
+            "R4H_NAMESPACE_NOT_ISOLATED")
     require(_run(["ip", "link", "set", "lo", "up"]).returncode == 0, "R4H_LOOPBACK")
     names = set(os.listdir("/sys/class/net"))
     require(names == {"lo"}, "R4H_NETWORK_NOT_LOOPBACK")
     added = _run(["ip", "netns", "add", PEER_NETNS])
     require(added.returncode == 0, "R4H_PEER_NETNS")
-    OWNED["netns"].append(PEER_NETNS)
+    OWNED["netns"].append((PEER_NETNS, _path_identity(Path("/run/netns") / PEER_NETNS)))
     peer_lo = _run(["ip", "netns", "exec", PEER_NETNS, "ip", "link", "set", "lo", "up"])
     require(peer_lo.returncode == 0, "R4H_PEER_LOOPBACK")
     runner_net = os.readlink("/proc/self/ns/net")
@@ -1017,7 +1202,7 @@ def start_dedicated_pg17(pg):
          "-c", "listen_addresses=", "-c", "unix_socket_permissions=0700"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
-    OWNED["pids"].append(proc.pid)
+    OWNED["pids"].append(proc)
     deadline = time.time() + 15
     while time.time() < deadline:
         if ENGINE_SOCKET.exists():
@@ -1030,23 +1215,34 @@ def start_dedicated_pg17(pg):
     raise Hold("R4H_PG_START_TIMEOUT")
 
 
+
+def baseline_catalog(rows):
+    require(type(rows) is list and len(rows) == 189 and
+            all(type(row) is list and len(row) == 3 and
+                all(type(item) is str or item is None for item in row) for row in rows),
+            "R4H_CATALOG_BASELINE_ROWS")
+    encoded = encode(rows)
+    require(len(encoded) <= 2097152 and digest(encoded) == BASELINE_CATALOG_SHA,
+            "R4H_CATALOG_BASELINE_DIGEST")
+    return {"observed_rows": len(rows), "catalog_sha256": digest(encoded),
+            "required_baseline_rows": 189, "production_admission": "HOLD"}
+
+
 def observe_lab_catalog(pg):
-    psql = Path(pg["psql"])
-    sql_text = CATALOG_SQL
-    require("md08_restricted" in sql_text and "folio_md08_writer" in sql_text,
-            "R4H_CATALOG_SQL_CONTRACT")
+    sql = ("BEGIN READ ONLY; SET LOCAL statement_timeout='5s'; "
+           "SET LOCAL search_path=pg_catalog,pg_temp; "
+           "SELECT coalesce(json_agg(json_build_array(kind,name,material) "
+           "ORDER BY kind COLLATE \"C\",name COLLATE \"C\",material COLLATE \"C\"),'[]'::json) FROM ("
+           + CATALOG_SQL + ") reviewed; ROLLBACK;")
     completed = subprocess.run(
-        [str(psql), "-h", str(LAB_PG), "-p", "55432", "-U", "folio", "-d", "folio",
-         "-Atc", "SELECT count(*) FROM (" + sql_text + ") s"],
+        [str(pg["psql"]), "-X", "-w", "-qAt", "-v", "ON_ERROR_STOP=1",
+         "-h", str(LAB_PG), "-p", "55432", "-U", "folio", "-d", "folio", "-c", sql],
         check=False, capture_output=True, text=True, timeout=10,
-        env={**os.environ, "PGPASSFILE": "/dev/null"},
+        env={"PATH": "/usr/bin:/bin", "LC_ALL": "C", "PGPASSFILE": "/nonexistent/r4h-passfile"},
     )
-    require(completed.returncode == 0, "R4H_CATALOG_UNREADABLE")
-    text = (completed.stdout or "").strip()
-    require(text.isdigit(), "R4H_CATALOG_UNREADABLE")
-    rows = int(text)
-    return {"observed_rows": rows, "required_baseline_rows": 189,
-            "production_admission": "HOLD"}
+    require(completed.returncode == 0 and not completed.stderr and
+            len(completed.stdout.encode()) <= 2097152, "R4H_CATALOG_UNREADABLE")
+    return baseline_catalog(json.loads(completed.stdout))
 
 
 def apply_independent_schema(pg):
@@ -1066,6 +1262,8 @@ def apply_independent_schema(pg):
 
 
 def stage_lab_runtime(repo):
+    require(REAL_PROVISIONING_LINKED and OWNED_NS is not None and _namespaces() == OWNED_NS,
+            "R4H_NAMESPACE_NOT_ISOLATED")
     source_app = STAGE / "app"
     require(source_app.is_dir(), "R4H_LAB_SOURCE_MISSING")
     runtime_app = ENGINE_RUNTIME / "app"
@@ -1094,10 +1292,9 @@ def stage_lab_runtime(repo):
         elif path.is_file():
             os.chmod(path, 0o555 if os.access(path, os.X_OK) else 0o444)
     os.chmod(ENGINE_RUNTIME, 0o555)
-    require(_run(["mount", "-o", "remount,ro,bind", str(ENGINE_RUNTIME)]).returncode == 0
-            or _run(["mount", "--bind", str(ENGINE_RUNTIME), str(ENGINE_RUNTIME)]).returncode == 0,
-            "R4H_RUNTIME_RO")
-    _run(["mount", "-o", "remount,ro,bind", str(ENGINE_RUNTIME)])
+    _mount(["--bind", str(ENGINE_RUNTIME), str(ENGINE_RUNTIME)], ENGINE_RUNTIME)
+    require(_run(["mount", "-o", "remount,ro,bind", str(ENGINE_RUNTIME)]).returncode == 0 and
+            bool(os.statvfs(ENGINE_RUNTIME).f_flag & os.ST_RDONLY), "R4H_RUNTIME_RO")
     return digest(validation.read_bytes())
 
 
@@ -1109,8 +1306,8 @@ def independent_engine_ready(preflight, catalog):
         missing.extend(pins["missing_inputs"])
     if venv.get("pin_verified") is not True:
         missing.append("candidate_venv_pin")
-    if catalog.get("observed_rows") != 189:
-        missing.append("catalog_baseline_189")
+    if catalog.get("observed_rows") != 189 or catalog.get("catalog_sha256") != BASELINE_CATALOG_SHA:
+        missing.append("catalog_baseline_189_exact_digest")
     inbox = STAGE / "inbox"
     if not lexists(inbox / "review.json") or not lexists(inbox / "review.sha256"):
         missing.append("review_anchor")
@@ -1142,36 +1339,49 @@ def invoke_existing_engine(scenario):
     require(python.is_file(), "R4H_LAB_PYTHON_MISSING")
     env = {
         "PATH": "/usr/bin:/bin",
-        "PYTHONPATH": str(ENGINE_RUNTIME),
         "PYTHONDONTWRITEBYTECODE": "1",
     }
     completed = subprocess.run(
         ["setpriv", "--no-new-privs", "--bounding-set=-all", "--inh-caps=-all",
          "--ambient-caps=-all", str(python), "-I", "-B", "-c",
-         "from app.md08_f5n_r4g_validation import run_validation; print(run_validation())"],
+         "import sys; sys.path.insert(0, '/opt/folio-sentry/f5n-r4g-validation'); "
+          "from app.md08_f5n_r4g_validation import run_validation; print(run_validation())"],
         check=False, capture_output=True, text=True, timeout=R7_TOTAL + 5, env=env,
     )
     return {
         "scenario": scenario,
         "returncode": completed.returncode,
-        "stdout": (completed.stdout or "")[-2000:],
-        "stderr": (completed.stderr or "")[-2000:],
+        "stdout_sha256": digest((completed.stdout or "").encode()),
+        "stderr_sha256": digest((completed.stderr or "").encode()),
         "production_admission": "HOLD",
     }
 
 
+
 def prior_closure_present(run):
-    closure = ENGINE_ROOT / ("reviewed-closure-" + run + ".json")
-    pin = ENGINE_ROOT / ("reviewed-closure-" + run + ".sha256")
-    return lexists(closure) and lexists(pin)
+    require(type(run) is str and HEX64.fullmatch(run) is not None, "R4H_RUN_ID")
+    # Reuse the unchanged engine's strict archive auditor. Presence alone is
+    # insufficient; this function does not issue closure or archive pins.
+    command = ("import sys; sys.path.insert(0, '/opt/folio-sentry/f5n-r4g-validation'); "
+               "from app import md08_f5n_r4g_validation as v; "
+               "v._prior_complete(v.ROOT / ('run-' + sys.argv[1]))")
+    result = subprocess.run(
+        ["setpriv", "--no-new-privs", "--bounding-set=-all", "--inh-caps=-all",
+         "--ambient-caps=-all", str(ENGINE_RUNTIME / "venv/bin/python"),
+         "-I", "-B", "-c", command, run], check=False, capture_output=True,
+        timeout=10, env={"PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1"})
+    return result.returncode == 0
 
 
-def provision_and_execute(repo, preflight, host_namespaces):
+def provision_and_execute(repo, preflight, host_namespaces, attempted):
+    global OWNED_NS
+    require(REAL_PROVISIONING_LINKED, "R4H_LIVE_PROVISIONING_LINK_NOT_IMPLEMENTED")
     require(os.environ.get("FOLIOSENTRY_R4H_ISOLATED") == "1", "R4H_NAMESPACE_REEXEC_REQUIRED")
-    install_identity_maps()
     current = _namespaces()
-    require(all(current[key] != host_namespaces[key] for key in NAMESPACES),
+    require(os.getpid() == 1 and all(current[key] != host_namespaces[key] for key in NAMESPACES),
             "R4H_NAMESPACE_NOT_ISOLATED")
+    install_identity_maps()
+    OWNED_NS = current
     stage_host_inputs(repo)
     isolate_mounts()
     network = isolate_network()
@@ -1207,21 +1417,22 @@ def provision_and_execute(repo, preflight, host_namespaces):
         check=False, capture_output=True, text=True, timeout=10,
     )
     require(drop.returncode == 0, "R4H_CAP_DROP")
-    attempted = []
     for scenario in SCENARIOS:
         review = json.loads((ENGINE_ROOT / "review.json").read_text(encoding="utf-8"))
         require(review.get("scenario") == scenario, "R4H_SCENARIO_MANIFEST_MISMATCH")
+        record = {"scenario": scenario, "status": "ATTEMPTED_NO_RESULT"}
+        attempted.append(record)
         result = invoke_existing_engine(scenario)
-        attempted.append(result)
+        record.update(result)
         if result["returncode"] != 0:
             raise Hold("R4H_SCENARIO_HOLD")
         run = review.get("run")
         require(type(run) is str and HEX64.fullmatch(run) is not None, "R4H_RUN_ID")
         if scenario != SCENARIOS[-1]:
             require(prior_closure_present(run), "R4H_INDEPENDENT_CLOSURE_NOT_PREISSUED")
-            nxt = STAGE / "inbox" / ("review-" + SCENARIOS[SCENARIOS.index(scenario) + 1] + ".json")
-            require(nxt.is_file(), "R4H_NEXT_SCENARIO_MANIFEST_MISSING")
-            shutil.copy2(nxt, ENGINE_ROOT / "review.json")
+            # Next review has to bind a fresh cluster baseline, live roles
+            # and source generation. A pre-copied review is not authority.
+            raise Hold("R4H_NEXT_DYNAMIC_REVIEW_NOT_CONNECTED")
     return {
         "purpose": PURPOSE,
         "mode": "execute",
@@ -1235,34 +1446,35 @@ def provision_and_execute(repo, preflight, host_namespaces):
     }
 
 
-def execute(repo, preflight, prepared):
-    """Real MiniPC path. Any missing observation or merged conflict stops.
 
-    This function does not invent catalog/launch/peer/timer/MD06 originals.
-    Independent archive/closure pins are required between scenarios.
-    """
+def execute(repo, preflight, prepared):
+    """Never treat a child return code, timeout or cleanup failure as PASS."""
     require(hostname() == HOST, "R4H_NOT_MINIPC_HOST")
     require(os.geteuid() == 0, "R4H_ROOT_REQUIRED")
+    require(REAL_PROVISIONING_LINKED, "R4H_LIVE_PROVISIONING_LINK_NOT_IMPLEMENTED")
     if preflight["provision_holds"]:
         return execute_blocked(preflight, preflight["provision_holds"][0])
     host_ns = preflight["observations"]["host_namespaces"]
     evidence = Path(prepared["evidence"])
     attempted = []
     try:
-        result = provision_and_execute(repo, preflight, host_ns)
-        result["holds"] = preflight["holds"]
-        result["evidence"] = str(evidence)
-        return result
-    except Hold as exc:
-        cleanup_errors = cleanup_owned()
-        code = exc.args[0] if exc.args and type(exc.args[0]) is str else "R4H_HOLD"
+        result = provision_and_execute(repo, preflight, host_ns, attempted)
+    except (Hold, OSError, subprocess.SubprocessError) as exc:
+        code = str(exc) if isinstance(exc, Hold) else type(exc).__name__
         result = execute_blocked(preflight, code)
         result["scenarios_attempted"] = attempted
-        result["cleanup_errors"] = cleanup_errors
-        result["evidence"] = str(evidence)
-        return result
     finally:
-        cleanup_owned()
+        try:
+            cleanup_errors = cleanup_owned()
+        except (Hold, OSError, subprocess.SubprocessError):
+            cleanup_errors = ["R4H_CLEANUP_UNVERIFIED"]
+    result["cleanup_errors"] = cleanup_errors
+    if cleanup_errors:
+        result["status"] = "HOLD"
+        result["actual_pass_claimed"] = False
+    result["holds"] = preflight["holds"]
+    result["evidence"] = str(evidence)
+    return result
 
 
 def parse_args(argv):
@@ -1292,6 +1504,7 @@ def main(argv=None):
         return 0
     repo = Path(args.repo) if args.repo else default_repo()
     if args.isolated_child:
+        require(REAL_PROVISIONING_LINKED, "R4H_LIVE_PROVISIONING_LINK_NOT_IMPLEMENTED")
         require(os.environ.get("FOLIOSENTRY_R4H_ISOLATED") == "1", "R4H_NAMESPACE_REEXEC_REQUIRED")
         require(hostname() == HOST and os.geteuid() == 0, "R4H_ROOT_REQUIRED")
         preflight = json.loads(os.environ["FOLIOSENTRY_R4H_PREFLIGHT"])
@@ -1311,20 +1524,29 @@ def main(argv=None):
         result = execute_blocked(preflight, "R4H_ROOT_REQUIRED")
         print(json.dumps(result, sort_keys=True, indent=2))
         return 2
-    prepared = prepare(repo, preflight)
-    if preflight["provision_holds"]:
-        result = execute_blocked(preflight, preflight["provision_holds"][0])
-        result["prepare"] = prepared
-        print(json.dumps(result, sort_keys=True, indent=2))
+    # Do not reserve, stage, unshare or create any resource on a preflight HOLD.
+    if preflight["provision_holds"] or not REAL_PROVISIONING_LINKED:
+        reason = preflight["provision_holds"][0] if preflight["provision_holds"] else "R4H_LIVE_PROVISIONING_LINK_NOT_IMPLEMENTED"
+        print(json.dumps(execute_blocked(preflight, reason), sort_keys=True, indent=2))
         return 2
+    with operating_locks() as check:
+        check()
+        return _execute_confirmed(repo, preflight, check)
+
+
+def _execute_confirmed(repo, preflight, check):
+    require(REAL_PROVISIONING_LINKED, "R4H_LIVE_PROVISIONING_LINK_NOT_IMPLEMENTED")
+    check()
+    prepared = prepare(repo, preflight)
     host_ns = preflight["observations"]["host_namespaces"]
     env = dict(os.environ)
     env["FOLIOSENTRY_R4H_ISOLATED"] = "1"
     env["FOLIOSENTRY_R4H_HOST_NS"] = json.dumps(host_ns, sort_keys=True)
     env["FOLIOSENTRY_R4H_PREFLIGHT"] = json.dumps(preflight, sort_keys=True)
+    check()
     completed = subprocess.run(
         ["unshare", "--mount", "--net", "--pid", "--user", "--fork",
-         "--propagation", "private", sys.executable, "-I", "-B",
+         "--propagation", "private", "--mount-proc", "--kill-child=KILL", sys.executable, "-I", "-B",
          str(Path(__file__).resolve()), "--isolated-child",
          "--repo", str(repo), "--confirm", CONFIRM, "--evidence", prepared["evidence"]],
         check=False, capture_output=True, text=True, timeout=300, env=env,
@@ -1333,7 +1555,13 @@ def main(argv=None):
         result = json.loads(completed.stdout or "{}")
     except json.JSONDecodeError:
         result = execute_blocked(preflight, "R4H_ISOLATED_CHILD_UNREADABLE")
-        result["stderr"] = (completed.stderr or "")[-2000:]
+        result["stderr_sha256"] = digest((completed.stderr or "").encode())
+    try:
+        check()
+    except (Hold, OSError, subprocess.SubprocessError):
+        result["status"] = "HOLD"
+        result["actual_pass_claimed"] = False
+        result["postcheck"] = "HOLD"
     result["prepare"] = prepared
     evidence = Path(prepared["evidence"])
     try:
@@ -1353,3 +1581,4 @@ if __name__ == "__main__":
         code = exc.args[0] if exc.args and type(exc.args[0]) is str else "R4H_HOLD"
         print(json.dumps(hold_record(code), sort_keys=True, indent=2))
         raise SystemExit(2)
+
