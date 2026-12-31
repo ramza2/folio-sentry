@@ -5,6 +5,11 @@ import importlib.util
 import io
 import os
 import sys
+import json
+import fcntl
+import tempfile
+from types import SimpleNamespace
+from unittest.mock import patch
 import unittest
 from contextlib import redirect_stdout
 
@@ -136,6 +141,167 @@ class LauncherOffline(unittest.TestCase):
         gates = report["observations"]["merged_gates"]
         self.assertTrue(all(gates.values()))
 
+class LauncherR1Connections(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.m = load()
+
+    def report(self, *, holds=()):
+        return {"holds": list(holds), "provision_holds": list(holds), "observations": {}}
+
+    def test_confirm_with_missing_independent_inputs_creates_no_resources(self):
+        m = self.m
+        with patch.object(m, "hostname", return_value=m.HOST), patch.object(m.os, "geteuid", return_value=0), \
+             patch.object(m, "collect_preflight", return_value=self.report(holds=["R4H_INDEPENDENT_INPUTS_MISSING"])), \
+             patch.object(m, "prepare") as prepare, patch.object(m, "_execute_confirmed") as execute, \
+             redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(m.main(["--repo", str(ROOT), "--confirm", m.CONFIRM]), 2)
+        self.assertEqual(json.loads(out.getvalue())["code"], "R4H_INDEPENDENT_INPUTS_MISSING")
+        prepare.assert_not_called()
+        execute.assert_not_called()
+
+    def test_link_not_implemented_never_promotes_clean_preflight(self):
+        m = self.m
+        with patch.object(m, "hostname", return_value=m.HOST), patch.object(m.os, "geteuid", return_value=0), \
+             patch.object(m, "collect_preflight", return_value=self.report()), \
+             patch.object(m, "prepare") as prepare, redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(m.main(["--repo", str(ROOT), "--confirm", m.CONFIRM]), 2)
+        self.assertEqual(json.loads(out.getvalue())["code"], "R4H_LIVE_PROVISIONING_LINK_NOT_IMPLEMENTED")
+        prepare.assert_not_called()
+
+    def test_internal_child_flag_and_env_do_not_bypass_hold(self):
+        m = self.m
+        with patch.dict(os.environ, {"FOLIOSENTRY_R4H_ISOLATED": "1"}), \
+             patch.object(m, "hostname", return_value=m.HOST), patch.object(m.os, "geteuid", return_value=0), \
+             patch.object(m, "execute") as execute:
+            with self.assertRaisesRegex(m.Hold, "R4H_LIVE_PROVISIONING_LINK_NOT_IMPLEMENTED"):
+                m.main(["--isolated-child", "--confirm", m.CONFIRM])
+        execute.assert_not_called()
+
+    def timer_fixture(self, *, wrong_target=False, job=False, due=2000):
+        m = self.m
+        def command(*args):
+            if args[0] == "list-jobs":
+                return SimpleNamespace(returncode=0, stdout="1 collect.service start running" if job else "", stderr="")
+            unit = args[1]
+            timer = unit in m.TIMER_UNITS
+            data = {"Id": unit, "LoadState": "loaded", "ActiveState": "active" if timer else "inactive",
+                    "SubState": "waiting" if timer else "dead", "UnitFileState": "enabled" if timer else "static",
+                    "NextElapseUSecRealtime": str(due * 1000000) if timer else "",
+                    "NextElapseRealtime": "", "Unit": (m.SERVICE_UNITS[m.TIMER_UNITS.index(unit)]
+                                                       if timer and not wrong_target else "")}
+            return SimpleNamespace(returncode=0, stdout="\n".join(k+"="+v for k,v in data.items()), stderr="")
+        return command
+
+    def test_timers_require_exact_mapping_and_margin_and_no_jobs(self):
+        m = self.m
+        with patch.object(m.time, "time", return_value=1000):
+            for kwargs, hold in (({}, None), ({"wrong_target": True}, "R4H_TIMER_TARGET"),
+                                 ({"job": True}, "R4H_SYSTEMD_JOBS"),
+                                 ({"due": 1599}, "R4H_TIMER_MARGIN")):
+                with self.subTest(kwargs=kwargs), patch.object(m, "_systemctl_user", side_effect=self.timer_fixture(**kwargs)):
+                    facts, errors = m.observe_timers()
+                    self.assertEqual(errors, [hold] if hold else [])
+                    if not hold:
+                        self.assertEqual(facts["margin"], 1000)
+                        self.assertEqual(len(facts["units"]), 6)
+
+    def test_human_timer_timestamp_uses_exact_date_not_relative(self):
+        m = self.m
+        self.assertEqual(m._timer_epoch("Thu 2026-12-31 00:00:00 UTC"), 1798675200)
+        with self.assertRaisesRegex(m.Hold, "R4H_TIMER_NEXT_UNKNOWN"):
+            m._timer_epoch("tomorrow")
+
+    def test_catalog_count_without_exact_digest_is_hold(self):
+        m = self.m
+        rows = [["kind", str(i), None] for i in range(189)]
+        expected = m.digest(m.encode(rows))
+        with patch.object(m, "BASELINE_CATALOG_SHA", expected):
+            self.assertEqual(m.baseline_catalog(rows)["catalog_sha256"], expected)
+            with self.assertRaisesRegex(m.Hold, "R4H_CATALOG_BASELINE_ROWS"):
+                m.baseline_catalog(rows[:-1])
+            rows[-1][1] = "different"
+            with self.assertRaisesRegex(m.Hold, "R4H_CATALOG_BASELINE_DIGEST"):
+                m.baseline_catalog(rows)
+
+    def test_candidate_original_manifest_not_root_runtime_digest(self):
+        m = self.m
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            root.chmod(0o700)
+            venv = root / "venv"; venv.mkdir(mode=0o700)
+            data = venv / "empty.py"; data.write_bytes(b"")
+            item = [m._journal_signature(data.lstat()), "file", m.digest(b"")]
+            manifest = m.encode_journal({"empty.py": item})
+            for name, content in (("run-start.json", b"{}"), ("result.json", b"{}"),
+                                  ("candidate-manifest.json", manifest)):
+                f = root / name; f.write_bytes(content); f.chmod(0o600)
+            with patch.object(m, "OPERATOR_UID", os.geteuid()):
+                self.assertEqual(m.verify_candidate(root, m.digest(manifest)), {"empty.py": item})
+                data.write_bytes(b"changed")
+                with self.assertRaisesRegex(m.Hold, "R4H_CANDIDATE_FILE_DRIFT"):
+                    m.verify_candidate(root, m.digest(manifest))
+
+    def test_candidate_symlink_cannot_escape(self):
+        m = self.m
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve(); root.chmod(0o700)
+            venv = root / "venv"; venv.mkdir(mode=0o700)
+            link = venv / "link"; link.symlink_to("/etc/passwd")
+            manifest = m.encode_journal({"link": [m._journal_signature(link.lstat()), "link",
+                                                 m.digest(b"/etc/passwd")]})
+            for name, content in (("run-start.json", b"{}"), ("result.json", b"{}"),
+                                  ("candidate-manifest.json", manifest)):
+                f = root / name; f.write_bytes(content); f.chmod(0o600)
+            with patch.object(m, "OPERATOR_UID", os.geteuid()), self.assertRaisesRegex(m.Hold, "R4H_CANDIDATE_LINK"):
+                m.verify_candidate(root, m.digest(manifest))
+
+    def test_existing_stage_is_not_deleted(self):
+        m = self.m
+        with tempfile.TemporaryDirectory() as temp:
+            tools = Path(temp).resolve(); stage = tools / "r4h-stage"; stage.mkdir()
+            old = stage / "old-hold"; old.write_bytes(b"retained")
+            with patch.object(m, "TOOLS", tools), patch.object(m, "HOST_STAGE", stage):
+                with self.assertRaisesRegex(m.Hold, "R4H_STAGE_ALREADY_EXISTS"):
+                    m.stage_host_inputs(ROOT)
+            self.assertEqual(old.read_bytes(), b"retained")
+
+    def test_local_image_check_is_inspect_only_and_not_pg_ready(self):
+        m = self.m
+        q = SimpleNamespace(returncode=0, stdout=m.DB_IMAGE+"\n", stderr="")
+        with patch.object(m, "hostname", return_value=m.HOST), patch.object(m, "PG_BIN_CANDIDATES", ()), \
+             patch.object(m.subprocess, "run", return_value=q) as call:
+            facts, holds = m.observe_pg17()
+        self.assertTrue(facts["local_image_present"])
+        self.assertIn("R4H_DOCKER_PG17_NAMESPACE_LINK_NOT_IMPLEMENTED", holds)
+        self.assertEqual(call.call_count, 1)
+        self.assertEqual(call.call_args.args[0][-4:], ["inspect", "--format", "{{.Id}}", m.DB_IMAGE])
+
+    def test_lock_contention_does_not_create_or_mutate_locks(self):
+        m = self.m
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve(); root.chmod(0o700)
+            lock = root / "lock"; lock.write_bytes(b"existing"); lock.chmod(0o600)
+            before = m._journal_signature(lock.lstat())
+            with lock.open("rb") as owner:
+                fcntl.flock(owner.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with patch.object(m, "LOCKS", (lock,)), patch.object(m, "OPERATOR_UID", os.geteuid()):
+                    with self.assertRaises(BlockingIOError):
+                        with m.operating_locks():
+                            self.fail("contended lock acquired")
+            self.assertEqual(m._journal_signature(lock.lstat()), before)
+
+    def test_archive_closure_checks_existing_engine_not_file_presence(self):
+        m = self.m
+        with patch.object(m.subprocess, "run", return_value=SimpleNamespace(returncode=1)) as run:
+            self.assertFalse(m.prior_closure_present("a"*64))
+        argv = run.call_args.args[0]
+        self.assertIn("-I", argv)
+        self.assertTrue(any("v._prior_complete" in arg for arg in argv))
+        self.assertEqual(argv[-1], "a"*64)
+
+
 
 if __name__ == "__main__":
     unittest.main()
+
