@@ -522,6 +522,171 @@ class LabR2LinkBoundary(unittest.TestCase):
         with self.assertRaisesRegex(m.Hold,"R4H_DYNAMIC_REVIEW_ROLE_PUBLICATION_REQUIRED"):
             m.copy_independent_inputs()
 
+class LauncherRehearsalConnections(unittest.TestCase):
+    def setUp(self):
+        self.m=load()
+
+    def toc(self):
+        return (b";     dbname: folio\n"
+                b"1; 1262 1 DATABASE - folio folio\n"
+                b"2; 0 0 ACL - DATABASE folio folio\n"
+                b"3; 2615 2 SCHEMA - public pg_database_owner\n"
+                b"4; 1259 3 TABLE public price_bar folio\n")
+
+    def test_reuses_r4a_split_toc_and_preserves_entries(self):
+        plan=self.m.split_restore_toc(self.toc())
+        self.assertEqual((plan["database_count"],plan["schema_count"]), (2,2))
+        self.assertIn(b"DATABASE - folio folio",plan["database"])
+        self.assertIn(b"SCHEMA - public pg_database_owner",plan["schema"])
+
+    def test_toc_rejects_data_foreign_database_duplicate_and_missing_public(self):
+        m=self.m
+        for raw in (self.toc()+b"5; 0 3 TABLE DATA public price_bar folio\n",
+                    self.toc().replace(b"DATABASE - folio folio",b"DATABASE - other folio"),
+                    self.toc().replace(b"4; 1259",b"3; 1259"),
+                    self.toc().replace(b"SCHEMA - public",b"SCHEMA - other")):
+            with self.subTest(raw=raw),self.assertRaises(m.Hold):
+                m.split_restore_toc(raw)
+
+    def test_reused_acl_plan_refuses_non_acl_or_unknown_principal(self):
+        m=self.m
+        def snap(acl,rls=False):
+            return {"rows":[["relation","public.price_bar",json.dumps(["folio",acl,rls])]],
+                    "relations":[["public.price_bar","r","folio"]],"database_owner":"folio"}
+        desired=snap(["folio=arwdDxt/folio"])
+        self.assertEqual(len(m.catalog_repair_plan(desired,snap(None))),1)
+        for other in (snap(None,True),snap(["stranger=r/folio"])):
+            with self.assertRaises(m.Hold):
+                m.catalog_repair_plan(desired,other)
+
+    def timer(self):
+        m=self.m
+        facts={"checked":1000,"due":2000,"margin":1000,"units":{}}
+        for name in (*m.TIMER_UNITS,*m.SERVICE_UNITS):
+            timer=name in m.TIMER_UNITS
+            facts["units"][name]={k:"" for k in m.SHOW_PROPERTIES}
+            facts["units"][name].update(Id=name,ActiveState="active" if timer else "inactive",
+                SubState="waiting" if timer else "dead",NextElapseUSecRealtime="2000000000" if timer else "")
+        return facts
+
+    def test_exact_timer_and_stale_fractional_boundary(self):
+        m=self.m; facts=self.timer()
+        self.assertEqual(m.fresh_timer_material(facts,1000.4),facts)
+        for clock in (999.9,1005.1,1400.1):
+            with self.assertRaises(m.Hold):m.fresh_timer_material(facts,clock)
+        facts["margin"]=999
+        with self.assertRaises(m.Hold):m.fresh_timer_material(facts,1000.)
+
+    def test_timer_live_service_and_due_mismatch_hold(self):
+        m=self.m; facts=self.timer()
+        facts["units"][m.SERVICE_UNITS[0]]["ActiveState"]="active"
+        with self.assertRaises(m.Hold):m.fresh_timer_material(facts,1000.)
+        facts=self.timer()
+        facts["units"][m.TIMER_UNITS[0]]["NextElapseUSecRealtime"]="1999000000"
+        with self.assertRaises(m.Hold):m.fresh_timer_material(facts,1000.)
+
+    def export(self):
+        m=self.m; import base64
+        raw=b"complete"
+        capture=b"capture"
+        run="a"*64
+        return {"run":run,"original_archive_sha256":"b"*64,
+                "closure":{"run":run,"archive_sha":"b"*64,"complete_sha":m.digest(raw)},
+                "files":{name:{"sha256":m.digest(value),"base64":base64.b64encode(value).decode()}
+                         for name,value in (("validation-complete.json",raw),("validation-capture.json",capture))}}
+
+    def test_archive_copy_retains_exact_bytes_no_overwrite_or_inode_claim(self):
+        m=self.m
+        with tempfile.TemporaryDirectory() as td,patch.object(m,"EVIDENCE",Path(td)):
+            root=Path(td)/"new";root.mkdir()
+            value=self.export()
+            self.assertEqual(m.retain_archives(root,[value]),1)
+            self.assertEqual((root/("archive-"+"a"*64)/"validation-complete.json").read_bytes(),b"complete")
+            record=json.loads((root/("archive-copy-"+"a"*64+".json")).read_text())
+            self.assertFalse(record["copy_preserves_original_inode"])
+            with self.assertRaises(FileExistsError):m.retain_archives(root,[value])
+
+    def test_archive_copy_bad_hash_and_traversal_no_directory(self):
+        m=self.m
+        for kind in ("hash","path","hold"):
+            with tempfile.TemporaryDirectory() as td,patch.object(m,"EVIDENCE",Path(td)):
+                root=Path(td)/"new";root.mkdir();item=self.export()
+                if kind=="hash":item["files"]["validation-capture.json"]["sha256"]="c"*64
+                elif kind=="path":item["files"]["../escape"]=item["files"]["validation-capture.json"]
+                else:item["files"]["validation-hold.json"]=item["files"]["validation-capture.json"]
+                with self.assertRaises(m.Hold):m.retain_archives(root,[item])
+                self.assertEqual(list(root.iterdir()),[])
+
+    def test_host_channel_actual_local_ipc_only_locked_timer_and_archive(self):
+        import socket,threading,struct
+        m=self.m; facts=self.timer(); errors=[];retained=[]
+        a,b=socket.socketpair()
+        with tempfile.TemporaryDirectory() as td,patch.object(m,"EVIDENCE",Path(td)),patch.object(m.time,"time",return_value=1000):
+            root=Path(td)/"new";root.mkdir()
+            def server():
+                try:m.serve_host_timers(a,lambda:facts,root,retained)
+                except Exception as exc:errors.append(str(exc))
+            t=threading.Thread(target=server);t.start()
+            try:
+                b.sendall(b"T")
+                with b.makefile("rb") as stream:self.assertEqual(json.loads(stream.readline()),facts)
+                raw=m.encode(self.export());b.sendall(b"A"+struct.pack("!I",len(raw))+raw)
+                self.assertEqual(b.recv(1),b"R")
+            finally:b.close();t.join(5)
+            self.assertFalse(t.is_alive());self.assertEqual(errors,[])
+            self.assertEqual(retained,["a"*64])
+
+    def run_fake_pipeline(self,failure=None):
+        # OS/DB boundaries mocked; use actual launcher sequencing, no fake PASS
+        # in production code and no real PG17, Docker or namespaces.
+        from contextlib import ExitStack
+        m=self.m;seen=[];attempts=[];exports=[]
+        host={k:k+":[1]" for k in m.NAMESPACES}
+        local={k:k+":[2]" for k in m.NAMESPACES}
+        def start(pg,baseline):
+            seen.append("start");return object()
+        def restore(pg,archive,expected):
+            seen.append("restore");return {"schema":"receipt"}
+        def execute(pg,postmaster,scenario,*args):
+            seen.append(scenario)
+            if scenario==failure:raise m.Hold("INJECTED_ENGINE_HOLD")
+            return {"scenario":scenario,"run":scenario},{"scenario":scenario}
+        def relay(export):seen.append("archive:"+export["scenario"])
+        def retire(pg,postmaster,run,dirs):seen.append("retire:"+run)
+        replacements={"REAL_PROVISIONING_LINKED":True,"_namespaces":lambda:local,"install_identity_maps":lambda:None,
+            "capture_rehearsal_inputs":lambda:(b"archive",{},(b"hba",b"tls")),
+            "stage_host_inputs":lambda repo:None,"isolate_mounts":lambda:None,"isolate_network":lambda:{},
+            "stage_lab_md06":lambda:{},"stage_lab_runtime":lambda repo:None,"stage_lab_certificate":lambda:"pin",
+            "start_dedicated_pg17":start,"_path_identity":lambda path:("owned",),"apply_rehearsal_schema":restore,
+            "execute_lab_scenario":execute,"relay_archive_to_host":relay,"retire_scenario":retire}
+        with ExitStack() as stack:
+            for key,value in replacements.items():stack.enter_context(patch.object(m,key,value))
+            stack.enter_context(patch.object(m.os,"getpid",return_value=1))
+            stack.enter_context(patch.dict(m.os.environ,{"FOLIOSENTRY_R4H_ISOLATED":"1"}))
+            if failure:
+                with self.assertRaisesRegex(m.Hold,"INJECTED_ENGINE_HOLD"):
+                    m.provision_and_execute(ROOT,{"observations":{"pg17":{}}},host,attempts,exports)
+            else:
+                result=m.provision_and_execute(ROOT,{"observations":{"pg17":{}}},host,attempts,exports)
+                self.assertEqual(result["status"],"PASS")
+        return seen,attempts,exports
+
+    def test_three_scenarios_sequential_restore_archive_then_retire(self):
+        seen,attempts,exports=self.run_fake_pipeline()
+        expected=[]
+        for scenario in self.m.SCENARIOS:expected.extend(["start","restore",scenario,"archive:"+scenario,"retire:"+scenario])
+        self.assertEqual(seen,expected)
+        self.assertEqual(attempts,list(self.m.SCENARIOS))
+        self.assertEqual(exports,list(self.m.SCENARIOS))
+
+    def test_failure_stops_later_scenario_preserves_prior_archive(self):
+        m=self.m
+        seen,attempts,exports=self.run_fake_pipeline(m.SCENARIOS[1])
+        self.assertEqual(attempts,list(m.SCENARIOS[:2]))
+        self.assertEqual(exports,[m.SCENARIOS[0]])
+        self.assertNotIn(m.SCENARIOS[2],seen)
+
+
 if __name__ == "__main__":
     unittest.main()
 

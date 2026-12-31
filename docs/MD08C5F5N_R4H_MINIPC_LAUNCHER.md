@@ -91,3 +91,36 @@
 `R4H_LIVE_PROVISIONING_LINK_NOT_IMPLEMENTED` 유지. 실제 실행·병합 준비 PASS
 아니다. 기존 운영/증적 미변경, KIS·토큰·운영 승인 발급/소비 없음,
 격리 실행 없음, production admission HOLD.
+
+## R2 후속 — 기존 R4-A 리허설과 Launcher 연결 (Draft / HOLD)
+
+이 기록은 위의 이전 HOLD를 지우지 않는다. 기준 PR #115 HEAD
+`0632e8a95f443884353d93c3ec9de422ace3ff84`에서 Launcher·집중 테스트·이 문서만 수정했다.
+승인된 Lab 전용 SCRAM Peer를 포함한 #114 엔진 파일은 이번 변경에서 그대로 유지했다.
+
+- D01: R4-A의 schema-only TOC 분리, 빈 public schema의 제한적 처리, 정확한
+  189행 baseline 일치 및 허용 ACL 차이만 복원하는 기존 절차를 연결했다.
+  별도 승인된 실행 시에만 운영 카탈로그/스키마 메타데이터를 local socket
+  read-only로 읽고, 전용 Lab에만 복원한다. 운영 테이블 데이터는 복제하지 않는다.
+- D02: R4-A 저널 pin, 기존 6개 MD06 복사본 및 R7 linked refresh, host lock/timer
+  재검증, 실제 역할 PID/namespace 기반 owner·peer 연결과 #114 독립 archive
+  검증/발행 함수를 Launcher에 연결했다. 운영 MD06 파일은 쓰지 않는다.
+- D03: 세 시나리오별 별도 초기화 → 복원 → 엔진 1회 → 원본/독립 archive 확인
+  → 호스트 신규 전용 증적 폴더 보존 → 소유 프로세스 정상 회수 및 신규 Lab
+  경로 정리를 연결했다. 앞선 시나리오 증적은 다음 시나리오와 분리하며 실패
+  시 후속 시나리오/자동 재시도는 중단한다.
+
+검증: Launcher 43/43 PASS (기존 33 + 신규 10, 오프라인). 기존 변경 영향이
+없는 Peer R5 39 및 R8 20 검사는 재실행하지 않고 이전 PASS를 재사용한다.
+합계 102개의 PASS 증적(43 실측 + 59 재사용). 142개 및 합성 세 시나리오
+SUCCESS는 역사적 증적이며 이 Launcher의 실제 PG17 실행 성공이 아니다.
+신규 테스트는 fixture/IPC 및 모의 순차 실행 경로를 검증하며 실제 PostgreSQL,
+Docker 및 네임스페이스는 생성하지 않는다.
+
+**남아 있는 실행 차단:** native PG17 binary/namespace/UID 호환성은 MiniPC에서
+확인되지 않았다. 기존 R4-A의 로컬 고정 Docker 이미지가 존재하더라도 native
+PG17이 없으면 Docker-image-to-isolated-namespace 연결은 여전히 미완료다.
+새 연결의 실제 PG17 전환·원복·Archive 및 소요시간은 미검증이다.
+`REAL_PROVISIONING_LINKED=False` 및 기존 merged gate OFF를 유지한다.
+물리 실행 및 병합 준비 완료가 아니다. 운영 DB 변경, 실제 KIS/토큰/운영 승인,
+MD08 활성화, 이미지 pull/build, 이전 증적 변경·삭제는 수행하지 않았다.
