@@ -302,6 +302,81 @@ class LauncherR1Connections(unittest.TestCase):
 
 
 
+
+class FixedPeerAuthenticationContract(unittest.TestCase):
+    """Source-level reproduction against #114; no DB or network connection."""
+
+    def test_reviewed_seven_rule_hba_requires_scram_for_both_private_peers(self):
+        from ipaddress import ip_address, ip_network
+        with patch.object(sys, "path", [str(ROOT / "backend"), *sys.path]):
+            from app import md08_f5d_transition as tx, md08_f5f_prepare as prep
+            from app import md08_f5n_r4g_checker as checker
+
+        # Representative exact seven-rule structure from the fixed bootstrap
+        # contract. This is not a substitute for original production bytes.
+        hba = b"".join(
+            f"local {db} all trust\n"
+            f"host {db} all 127.0.0.1/32 trust\n"
+            f"host {db} all ::1/128 trust\n".encode()
+            for db in ("all", "replication")
+        ) + b"host all all all scram-sha-256\n"
+        before = tx.Config(hba, b"ssl = off\n")
+        review = {"source": "10.88.0.2", "db_ip": "10.88.0.1",
+                  "clients": {"backend": {"address": "10.88.0.3"}}}
+        addresses = (tx.private_address(review["source"]), checker._comparison(review))
+        self.assertNotEqual(*addresses)
+        for address in ("127.0.0.1", "::1"):
+            with self.assertRaises((tx.Hold, ValueError)):
+                tx.private_address(address)
+        plan = tx.Plan(before, review["source"], load().digest(hba), "a"*64, "b"*64)
+        candidate = prep.bootstrap(plan)["after"]
+
+        def first_method(config, address):
+            # Only the exact reviewed HBA subset, plain TCP, folio DB/user.
+            # Postgres selects the first matching row; local/hostssl,
+            # replication-only, and MD08 role-only rules cannot match.
+            for row in tx.hba_rows(config.hba):
+                if row[0] != b"host" or row[1] not in (b"all", b"folio"):
+                    continue
+                if row[2] not in (b"all", b"folio"):
+                    continue
+                if row[3] == b"all" or ip_address(address) in ip_network(row[3].decode()):
+                    return row[4]
+            self.fail("No matching reviewed HBA rule")
+
+        for phase, config in (("baseline", before), ("forward", candidate), ("inverse", before)):
+            for address in addresses:
+                with self.subTest(phase=phase, address=address):
+                    self.assertEqual(first_method(config, address), b"scram-sha-256")
+
+    def test_fixed_peer_connector_disallows_password_sources_and_launcher_holds(self):
+        peer_source = (APP / "md08_f5n_r4g_lab_peer.py").read_text()
+        tree = ast.parse(peer_source)
+        function = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+                        and n.name == "serve_phase_peer")
+        calls = [n for n in ast.walk(function) if isinstance(n, ast.Call)
+                 and isinstance(n.func, ast.Attribute) and n.func.attr == "connect"
+                 and isinstance(n.func.value, ast.Name) and n.func.value.id == "psycopg"]
+        self.assertEqual(len(calls), 1)
+        call = calls[0]
+        self.assertEqual(call.args, [])
+        kwargs = {kw.arg: kw.value for kw in call.keywords}
+        self.assertNotIn(None, kwargs)  # no hidden **kwargs credential source
+        self.assertNotIn("password", kwargs)
+        self.assertNotIn("service", kwargs)
+        self.assertEqual(ast.literal_eval(kwargs["passfile"]), "/dev/null")
+        self.assertEqual(ast.literal_eval(kwargs["user"]), "folio")
+        self.assertEqual(ast.literal_eval(kwargs["sslmode"]), "disable")
+        runtime = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+                       and n.name == "_peer_runtime")
+        self.assertIn('not any(k.startswith("PG") for k in os.environ)',
+                      ast.get_source_segment(peer_source, runtime))
+        module = load()
+        facts, holds = module.observe_merged_conflicts()
+        self.assertEqual(holds, ["R4H_FIXED_PEER_SCRAM_CREDENTIAL_UNAVAILABLE"])
+        self.assertFalse(module.REAL_PROVISIONING_LINKED)
+        self.assertEqual(facts["fixed_peer_authentication"]["actual_pg_connection_attempts"], 0)
+
 if __name__ == "__main__":
     unittest.main()
 
