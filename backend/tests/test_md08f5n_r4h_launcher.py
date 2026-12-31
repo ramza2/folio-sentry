@@ -386,6 +386,78 @@ class FixedPeerAuthenticationContract(unittest.TestCase):
         self.assertEqual(facts["fixed_peer_authentication"]["actual_pg_connection_attempts"], 0)
 
 
+class ReviewedAppSourcePins(unittest.TestCase):
+    """D01: actual candidate file bytes with a fixed reviewed Git tree."""
+    def setUp(self):
+        self.mod = load()
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.repo = Path(temp.name).resolve()
+        self.deadline = "backend/app/md08_f5n_deadline.py"
+        self.peer = "backend/app/md08_f5n_r4g_lab_peer.py"
+        self.other = "backend/app/md08_f5n_r4g_validation.py"
+        self.base = {
+            self.deadline: "adedb5fd71f2de4963dc1971b433eb16bb604a29",
+            self.peer: "59a251e991d5e67d78c6783f21471c923e9b5a73",
+            self.other: "517cf4a36e1b2c677579bfb61d0357c192db971a",
+        }
+        self.candidate = {
+            self.deadline: "807910d2f5d12c27219f3899f97007877cf3f50e",
+            self.peer: "22f301325f33c2edfc670e85e37dc6482338aee7",
+            self.other: self.base[self.other],
+        }
+        for path in self.base:
+            target = self.repo / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes((ROOT / path).read_bytes())
+
+    def observe(self):
+        m = self.mod
+        def git(args, **kwargs):
+            self.assertEqual(args[:5], ["/usr/bin/git", "-c",
+                             "safe.directory=" + str(self.repo), "-C", str(self.repo)])
+            commands = args[5:]
+            if commands == ["rev-parse", "HEAD"]:
+                raw = b"8558206537420a25b32ddf2847ac6449ddb6a9eb\n"
+            elif commands == ["merge-base", "8558206537420a25b32ddf2847ac6449ddb6a9eb", m.REVIEWED_MAIN]:
+                raw = (m.REVIEWED_MAIN + "\n").encode()
+            elif commands == ["ls-tree", "-rz", m.REVIEWED_MAIN, "--", "backend/app"]:
+                raw = b"".join(f"100644 blob {sha}\t{path}\0".encode()
+                               for path, sha in sorted(self.base.items()))
+            else:
+                self.fail(f"Unexpected Git command: {commands}")
+            return SimpleNamespace(returncode=0, stdout=raw, stderr=b"")
+        with patch.object(m, "hostname", return_value=m.HOST), \
+                patch.object(m.subprocess, "run", side_effect=git):
+            return m.observe_repo(self.repo)
+
+    def test_exact_approved_deadline_and_peer_blobs_pass(self):
+        facts, holds = self.observe()
+        self.assertEqual(holds, [])
+        self.assertEqual(facts["app_blobs_verified"], 3)
+        self.assertEqual(facts["app_tree_sha256"], self.mod.digest(self.mod.encode(self.candidate)))
+        self.assertFalse(self.mod.REAL_PROVISIONING_LINKED)
+
+    def test_deadline_baseline_pin_cannot_be_replaced_by_candidate(self):
+        self.base[self.deadline] = self.candidate[self.deadline]
+        facts, holds = self.observe()
+        self.assertEqual(holds, ["R4H_REVIEWED_SOURCE_NOT_VERIFIED"])
+        self.assertNotIn("app_tree_sha256", facts)
+
+    def test_any_unapproved_candidate_blob_drift_holds(self):
+        for path in (self.deadline, self.peer, self.other):
+            with self.subTest(path=path):
+                target = self.repo / path
+                raw = target.read_bytes()
+                try:
+                    target.write_bytes(raw + b"\n# unapproved drift\n")
+                    facts, holds = self.observe()
+                    self.assertEqual(holds, ["R4H_REVIEWED_SOURCE_NOT_VERIFIED"])
+                    self.assertNotIn("app_tree_sha256", facts)
+                finally:
+                    target.write_bytes(raw)
+
+
 class RunScopedLabScram(unittest.TestCase):
     def setUp(self):
         from app import md08_f5n_r4g_lab_peer as peer

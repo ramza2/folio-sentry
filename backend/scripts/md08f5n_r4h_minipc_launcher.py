@@ -51,7 +51,7 @@ INBOX = EVIDENCE / "f5n-r4h-independent-inputs"
 STAGE = Path("/run/f5n-r4h-stage")
 STAGE_HOLD = Path("/var/tmp/f5n-r4h-stage-hold")
 HOST_STAGE = TOOLS / "r4h-stage"
-# R2 permits only the fixed Lab-only peer connector delta from #114.
+# R2 permits only the fixed Lab-only peer and approved deadline deltas from #114.
 # Actual execution remains interlocked until the newly connected physical
 # PG17/runtime path is reviewed against MiniPC capabilities.
 REAL_PROVISIONING_LINKED = False
@@ -59,6 +59,9 @@ FIXED_PEER_AUTH_HOLD = "R4H_FIXED_PEER_SCRAM_CREDENTIAL_UNAVAILABLE"
 LAB_PEER_PATH = "backend/app/md08_f5n_r4g_lab_peer.py"
 LAB_PEER_BASE_BLOB = "59a251e991d5e67d78c6783f21471c923e9b5a73"
 LAB_PEER_R2_BLOB = "22f301325f33c2edfc670e85e37dc6482338aee7"
+DEADLINE_PATH = "backend/app/md08_f5n_deadline.py"
+DEADLINE_BASE_BLOB = "adedb5fd71f2de4963dc1971b433eb16bb604a29"
+DEADLINE_R2_FIX_BLOB = "807910d2f5d12c27219f3899f97007877cf3f50e"
 BASELINE_HBA_SHA = "af0fdb739b67d1a552cd82c19311b813e753d4f651a61e6b563f48b55dca5e74"
 BASELINE_TLS_SHA = "69177b088bdccce6952e1ffacde80acb1c751bb2984e9219a08da19d44f96c4d"
 CANDIDATE_ROOT = HOME / ".foliosentry-archive/candidate-f5n-r4b-r5-c384d75e"
@@ -896,6 +899,9 @@ def observe_repo(repo):
             if path == LAB_PEER_PATH:
                 require(sha == LAB_PEER_BASE_BLOB and actual == LAB_PEER_R2_BLOB,
                         "R4H_R2_PEER_BLOB_DRIFT")
+            elif path == DEADLINE_PATH:
+                require(sha == DEADLINE_BASE_BLOB and actual == DEADLINE_R2_FIX_BLOB,
+                        "R4H_R2_DEADLINE_BLOB_DRIFT")
             else:
                 require(actual == sha, "R4H_SOURCE_BLOB_DRIFT")
             files[path] = actual

@@ -178,3 +178,30 @@ They must remain within the reviewed Lab resource boundary at actual
 acceptance. **REAL_PROVISIONING_LINKED=False; all four merged gates OFF.
 No actual execution or merge readiness claimed.** No operating change,
 KIS, token/operational approval, activation or old evidence mutation.
+
+## R2-R1 — 승인된 기한 계산부 source pin 정합성 (Draft / HOLD)
+
+기준 PR #115 HEAD `8558206537420a25b32ddf2847ac6449ddb6a9eb`.
+기존 111개·35개 집중 PASS, Hosted CI 2,808개 PASS 및 424 subtests PASS
+(run 52888190326)와 기존 PASS/HOLD 이력은 그대로 보존한다.
+
+D01만 수정: `observe_repo()`는 PR #114 기준 Git blob
+`adedb5fd71f2de4963dc1971b433eb16bb604a29`과 승인된 기한 계산부
+`backend/app/md08_f5n_deadline.py` 신규 blob
+`807910d2f5d12c27219f3899f97007877cf3f50e`을 정확한 경로에서 모두
+대조한다. 기존 Lab Peer 예외는 그대로 유지하며 나머지 app 파일은
+기준 blob과 정확히 일치해야 한다. 미승인 source 변경은 HOLD이다.
+
+신규 회귀 테스트 3건: 승인된 실제 파일 바이트 및 원본/후보 pin 결합,
+기한 계산부의 기준 pin 대체 차단, 기한 계산부·Peer·다른 app 파일의
+미승인 바이트 변경 차단. 수정 전 정상 승인 후보와 기준 pin 대체 검사가
+실패한 것을 재현했고, 수정 후 Launcher 집중 55/55 PASS (기존 52 + 신규 3).
+Git 출력만 모의하며 파일 바이트는 실제 후보 복사본으로 비교한다.
+실제 PG17/Docker/운영 환경은 실행하지 않았다.
+
+기한 계산부·Peer 및 다른 엔진 파일 변경 없음.
+`REAL_PROVISIONING_LINKED=False`, merged Gate 4개 OFF, 600초 조건,
+기존 기한·일회성·소유권·증적 보호 유지. 실제 격리 실행, 운영 변경,
+KIS/토큰/운영 승인 발급·소비, MD08 활성화, 이미지 작업, 기존 증적
+변경·삭제 및 병합 없음. MiniPC PG17/격리 환경의 실제 호환성은 별도
+읽기 전용 확인 대상이며 이 개발 결과를 실제 수행 증적으로 승격하지 않는다.
