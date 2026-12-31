@@ -28,6 +28,18 @@
 2. **D02:** 실제 cluster/initial-state/launch authority/UID1000 owner 및 distinct peer, timer/MD06/catalog의 독립 관측에서 실행 시점 root 검토 원본을 발행하는 고정 경로 미완료. 실행 후 independent archive review/closure 발행과 다음 시나리오 초기 상태 복구·신규 세대 결합 미완료. R7 runner가 자체 발행한 증적을 독립 pin으로 대체하지 않는다.
 3. **D03:** 현재 오프라인 연결부 보완만 확인됨. 실제 namespace/PID 생성·격리 종료·잔여 리소스 회수·호스트 재검증 및 실행별 전체 시간 실측 미검증.
 
+## R1 후속 독립 검토 — 고정 엔진 인증 계약 충돌 (HOLD)
+
+기준 `1281d1484024dd8b324ebe2c478b29e3a0d594cf` 의 관련 엔진 6개 파일을 GitHub 원본 blob과 바이트 일치 확인했다. 기존 21개 오프라인 검사 및 신규 2개 소스 계약 재현 검사(23/23 PASS). 실제 PostgreSQL·Docker·TCP는 실행하지 않았다.
+
+- `md08_f5f_prepare.bootstrap` 은 정확한 7개 baseline HBA 행을 요구한다. `folio` 일반 TCP에서 RFC1918 주소가 일치하는 최초 행은 `host all all all scram-sha-256` 이다. `md08_f5d_transition.Plan.candidate` 의 prefix는 MD08 Writer·Definer 전용이므로 `folio`의 인증 방법은 forward/inverse 모두 동일하다.
+- `md08_f5n_r4g_checker._comparison` 및 `md08_f5n_r4g_lab_peer.validate_topology` 는 relay와 비교용 주소가 사설 IPv4이며 서로 구분되는 실제 PG 관측을 요구한다. loopback 또는 Unix socket으로 두 주소를 대체하면 계약 불일치다.
+- `md08_f5n_r4g_lab_peer.serve_phase_peer` 는 `user="folio"`, `passfile="/dev/null"`, `sslmode="disable"` 로 접속하고 비밀번호 또는 서비스 설정을 전달하지 않는다. `_peer_runtime` 은 모든 `PG*` 환경변수도 차단한다. 따라서 이 고정 소스의 인증 경로만으로 SCRAM을 충족할 수 없다.
+
+이것은 Launcher 사전 준비 누락만으로 설명되지 않는 **#114 고정 Peer 인증 계약 문제**다. 사전검증의 기존 `merged_conflicts` 항목에 `R4H_FIXED_PEER_SCRAM_CREDENTIAL_UNAVAILABLE` 를 기록한다. 실행 차단은 유지하며 실제 Lab 구성, 독립 증적 발행, 세 시나리오 연결 및 전체 프로세스 회수 완료를 주장하지 않는다. 기존 오프라인 테스트 성공은 실 DB 접속 성공이 아니다.
+
+권장 최소 변경(별도 승인 필요): Lab 전용 합성 PostgreSQL 자격의 발급·사용·회수 경로를 고정 Peer 접속부에만 연결. 운영 HBA 7개 규칙, 원본 카탈로그 digest, 실제 주소 독립 검증, PG 환경변수 차단, 600초 및 R7 실행 기한, 기존 생산 Gate와 나머지 엔진은 유지. 허용된 별도 Lab 자격만 사용하며 운영 DB/KIS 자격을 재사용하지 않는다. HBA trust 완화, /dev/null 대체, 위조 영수증, 엔진의 독립 검증 우회는 금지. 이 범위 변경 승인 전에는 더 이상의 실 Lab 실행 경로를 개발·활성화하지 않는다.
+
 ## 실행 제한
 
 이 Draft는 실제 인수검사에 사용하지 않는다. 운영 전환, KIS, 신규 토큰, 운영 승인 발급·소비, MD08 활성화, 이미지 pull/build, 자동 재시도, 기존 증적 삭제/덮어쓰기는 금지한다. 실제 격리 PG17 실행 없이 테스트한다. `PRODUCTION_ADMISSION=HOLD` 유지.
